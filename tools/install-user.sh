@@ -6,9 +6,9 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 to=${XDG_DATA_HOME:-$HOME/.local/share}/spatialhub/plugins/neural
 if [ "${1:-}" = "--remove" ]; then
-  rm -f -- "$to/plugin.conf" "$to/layer.so" "$to/viewer.so"
+  rm -f -- "$to/plugin.conf" "$to/layer.so" "$to/viewer.so" "$to/neural-models" "$to/models/index.conf"
   rm -rf -- "$to/nr" "$to/profiles"
-  rmdir -- "$to" 2>/dev/null || true
+  rmdir -- "$to/models" "$to" 2>/dev/null || true   # the user's own models stay
   echo "removed from $to"
   "$here/tools/dev-layer.sh" remove   # and the layer copy with the hook, if this user has one
   echo "the settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/spatialhub/plugins/neural.conf"
@@ -26,6 +26,12 @@ if [ -f "$from/viewer.so" ]; then
   mv -f -- "$to/viewer.so.new" "$to/viewer.so"
 fi
 cp -f -- "$from/plugin.conf" "$to/plugin.conf"
+# (0.3.0) the user's own models: the program that lists, imports and removes them, and the curated list (docs/MODELS.md)
+if [ -f "$from/neural-models" ]; then
+  cp -f -- "$from/neural-models" "$to/neural-models.new"
+  mv -f -- "$to/neural-models.new" "$to/neural-models"
+  mkdir -p "$to/models" && cp -f -- "$from/models/index.conf" "$to/models/index.conf"
+fi
 # the network's kernels (nr/shaders, nr/ptx): a new folder beside the old one, then swapped. No model goes with them:
 # the network runs on the user's own extraction, found where SpatialHub's `spatialhub neural status` finds it
 if [ -d "$from/nr" ]; then
