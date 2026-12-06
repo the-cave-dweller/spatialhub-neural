@@ -15,8 +15,10 @@
 #   3. else it says exactly what is missing and where to put it.
 # NOT BUILT YET: an extractor of our own (for a computer without Neural Forge) and extracting by itself when the file
 # appears in the import folder. Until then, without Neural Forge the DLL is found and nothing can be done with it.
+# SHN_FIND_MODEL_SHORT=1 (install.sh): one sentence for each outcome instead of the whole explanation.
 # Exit status: 0 a model is there · 1 none.
 set -eu
+short=${SHN_FIND_MODEL_SHORT:-0}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 import=$data/spatialhub/plugins/neural/import
 whole() {   # a folder with a manifest and every stage file it names, at its size
@@ -36,6 +38,7 @@ PY
 for d in "${SPATIALHUB_NEURAL_MODEL:-}" "$data/spatialhub/plugins/neural/model/full" "$data/odysseyvk/models/neural-rendering/full" "$data/neural-forge/model/full"; do
   [ -n "$d" ] || continue
   if whole "$d"; then
+    [ "$short" = 1 ] && { echo "Model found in $d."; exit 0; }
     echo "model: found, whole, in $d (extracted from your own nvngx_dlssnr.dll; \`spatialhub neural status --verify\` checks its SHA-256)"
     exit 0
   fi
@@ -48,8 +51,9 @@ done
 cli=${NEURAL_FORGE_CLI:-$data/neural-forge/bin/neural-forge-cli}
 [ -x "$cli" ] || cli=$(command -v neural-forge-cli 2>/dev/null || true)
 if [ -n "$dll" ] && [ -n "$cli" ]; then
-  echo "model: none extracted yet · found your $dll · extracting it with Neural Forge's command line ($cli)"
+  [ "$short" = 1 ] || echo "model: none extracted yet · found your $dll · extracting it with Neural Forge's command line ($cli)"
   if "$cli" extract-model "$dll" --network full >/dev/null 2>&1 && whole "$data/neural-forge/model/full"; then
+    [ "$short" = 1 ] && { echo "Model extracted from your $dll."; exit 0; }
     echo "model: extracted into $data/neural-forge/model/full (from $dll)"
     exit 0
   fi
@@ -57,11 +61,16 @@ if [ -n "$dll" ] && [ -n "$cli" ]; then
   exit 1
 fi
 if [ -n "$dll" ]; then
+  [ "$short" = 1 ] && { echo "Found your $dll; install Neural Forge to extract the model from it, then run $0 again."; exit 1; }
   echo "model: none extracted yet · found your $dll, but there is nothing here yet to extract it with:"
   echo "       install Neural Forge and run this again (its \`extract-model\` does it), until this project has an extractor of its own."
   exit 1
 fi
 mkdir -p "$import" 2>/dev/null || true
+if [ "$short" = 1 ]; then
+  echo "No model yet: put your own nvngx_dlssnr.dll in $import/ and run $0 (the plugin leaves frames untouched until then)."
+  exit 1
+fi
 cat <<TEXT
 model: none found. The network needs NVIDIA's DLSS 5 Neural Rendering model, which this project does not carry:
        you provide it from a file of your own, at your own risk (NVIDIA gives no licence to run it outside its program).

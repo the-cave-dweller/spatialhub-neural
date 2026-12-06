@@ -1255,5 +1255,9 @@ const ShnPlugin kPlugin = {sizeof(ShnPlugin), SHN_ABI_VERSION, "SpatialHub Neura
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) const ShnPlugin *shn_plugin_entry(uint32_t host_abi) {
-  return host_abi == SHN_ABI_VERSION ? &kPlugin : nullptr;
+  if (host_abi == SHN_ABI_VERSION) return &kPlugin;
+  /* the layer logs the refusal too; this line is for a host that does not */
+  std::fprintf(stderr, "[spatialhub-neural] this SpatialHub speaks plugin interface %u and this plugin %u: not loaded (it needs SpatialHub 2.7.5 or newer)\n",
+               host_abi, SHN_ABI_VERSION);
+  return nullptr;
 }
