@@ -18,6 +18,11 @@ finished frame it has captured: the desktop (Full 3D), videos, and any game, wit
 profiles of its own (`[desktop]`, `[video]`, `[viewer]`), and stands aside while a renderer inside the game acts on the
 same picture. Section 14 of the design says how it works, what it costs and what was not tested.
 
+**Also in 0.3.0:** the edit cache (`model_interval = 2`: the network on one frame of two, its edit carried along the
+motion in between; in Raji 47 → 57 frames a second at full size), and models of your own (`model = <name>`, a LoRA
+adapter merged onto your own extraction, a fine-tune, compared with the official one across the compare line): see
+[docs/MODELS.md](docs/MODELS.md) and section 16 of the design.
+
 - The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
   changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is

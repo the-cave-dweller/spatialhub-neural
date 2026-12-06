@@ -12,7 +12,8 @@ user's own extracted model, with its history, up to three passes, each at its ow
 itself. It runs in a game next to Neural Forge, with one of the two acting and a switch between them while the game runs.
 Section 13 is what was built and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as
 written except where marked. Since 0.3.0 the plugin has a second module, `viewer.so`, which runs the same network in
-SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that.
+SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that. Also in 0.3.0: the
+edit cache, models of the user's own and what each costs against Neural Forge (section 16, docs/MODELS.md).
 
 ## 1. The two halves
 
@@ -1017,8 +1018,7 @@ the module never gives it a history or a flow, whatever `history` says. A name t
 untouched and says so («the model «x» is not installed (looked in …)»): no name falls back to another model. Changing
 the name while the viewer runs retires the loaded model once nothing recorded can still use it.
 BUILT: the setting, the folder, `model.conf`, the no-history rule. MEASURED: a name that is not installed (`viewer_test`).
-NOT BUILT: the registry (listing, importing, downloading or deleting models; a page to choose one: the menu shows the
-name and says how to set it). NOT TESTED: a real single-frame model; there is none on this machine, and nothing here
+The registry (listing, importing, downloading, deleting, choosing per page and per profile) is BUILT since: docs/MODELS.md. NOT TESTED: a real single-frame model; there is none on this machine, and nothing here
 downloads weights.
 
 ### 14.7 Rule 1: the desktop and videos have their OWN settings and profiles
@@ -1075,8 +1075,7 @@ checked as a function of what its status says.
 - **Videos: one run per source frame.** MEASURED in the real viewer: a 24 frame source with Weft filling a 60 Hz screen:
   281 runs in 11.7 seconds, 24 a second, and the generated frames carry the edit.
 - **`model_resolution`**: the network on a part of the picture, its edit enlarged over the whole of it, as in a game.
-- NOT BUILT: a cap on runs per second with the edit carried in between (the edit cache of milestone 4, here with the
-  viewer's flow); a run on the changed region alone (per window, or the damage rounded up to the network's field); the
+- The edit cache with the viewer's flow (`model_interval`): BUILT since, section 16. NOT BUILT: a run on the changed region alone (per window, or the damage rounded up to the network's field); the
   VRAM guard.
 
 ### 14.10 What it costs: the module alone, per size (`viewer_test`, 40 frames each)
@@ -1392,3 +1391,75 @@ well hold (the lower part was real), but it is NOT VERIFIED until it is measured
 Not done here: nothing was looked at in motion (every number above is of a still view), no second game, no game with
 faces, D3D12 or HDR; the menu's new rows were painted on the CPU only (`tools/test_neural_section.sh` in SpatialHub),
 not seen on the real panel.
+
+## 16. Plugin 0.3.0: the edit cache, models of the user's own, and what costs what (6 Dec 2026)
+
+Rodolfo's points 3 and 4: models of the user's own (docs/MODELS.md has all of it), and the cost against Neural Forge.
+Everything here MEASURED on the development machine on 6 Dec 2026 unless marked; evidence in
+`/var/tmp/spatialhub-neural-030/` (`runs/R0-before`, `R1-new`, `R2-cache`: `perf.txt`, screenshots, logs; `viewer.txt`;
+`models-scan/`; `regress-final/`; `changes.log`).
+
+### 16.1 The edit cache (`model_interval = 1..4`, both modules)
+
+Neural Forge's `model_interval = 2`, ours: the network runs on one frame of N; on the frames between, `nr_cache.comp`
+reads the last answer and the proxy it stood on where each pixel was (the game's motion vectors; in the viewer, Weft's
+flow), and puts their difference, the network's EDIT, on this frame's own proxy. Where the carried proxy is farther
+than `cache_low`..`cache_high` (0.03..0.10 of the code range) from the new one, the edit fades out and the pixel is the
+picture as it came; the pass counts those pixels, and above `cache_drop_limit` (20 %) the next frame runs the network.
+What it writes is the next frame's history, as a run would. A settings change, a reset, a hold that does not follow
+the last, or no motion vectors: the network runs. With `model_interval = 1` (the default) nothing of it is made: no
+pipeline, no image, no buffer.
+
+- **Byte-identical without it**: «SpatialHub» on Raji's kept frame A, the same file as 0.2.0's and 0.3.0's
+  (`c2d723f5…`), before and after this work.
+- **Equal to the eye with it** (Raji's title screen, the camera drifting slowly, 3840x2160 captures): two captures
+  without the cache differ by 0.43; with it by 0.66; with against without 0.54 and 0.72 (of 255 a channel), where the
+  network's edit itself is 1.34 to 1.60 away from no model. Dropped: 1 to 5 % of the picture. NOT LOOKED AT: fast
+  motion, a cut, by Rodolfo's eye.
+- A first build counted the dropped pixels with atomics on host-visible memory: 3.5 ms a cache pass at 1920x1080 (the
+  atomics cross the bus). Counted on the card and copied after the pass: 0.13 ms.
+
+### 16.2 What it costs, in Raji, against Neural Forge
+
+Raji's title screen, before DLSS, input 1920x1080 into 3840x2160, RTX 5080 (the RTX 4090 had Rodolfo's Full 3D
+session), headless gamescope, each line the mean of eight readings a second apart; frames a second from a layer below
+both (`tests/spy_layer.cpp`). The game with no model: 71.6 to 71.8 frames a second.
+
+| Model resolution | 0.3.0 before this work: network ms / fps | now, every frame | now, `model_interval = 2`: fps (a carried frame's pass) | Neural Forge, its own settings (`model_interval = 2`): network ms / fps |
+|---|---|---|---|---|
+| 1 (1920x1080) | 6.73 / 47.4 | 6.71 / 47.2 | **56.8** (0.13 ms) | 7.38 / 43.6 |
+| 0.667 | 4.19 / 54.4 | 5.43 / 54.2 | **61.0** | 3.80 / 49.4 |
+| 0.5 | 3.10 / 58.2 | 3.01 / 58.2 | **63.6** | 2.86 / 52.2 |
+| 0.333 | 3.53 / 58.8 | 3.20 / 58.4 | **64.0** | 3.40 / 52.0 |
+| 1, `model_interval = 3` | | | **60.4** | |
+
+Reading it: the network itself costs the same in both (the same kernels); ours leaves the game 4 to 6 frames a second
+more at every size without the cache, and 12 to 13 more with it. Neural Forge's edit cache before DLSS carried 3 holds
+of about 1,500 per size here (`edit_cache: refresh_holds=… cached_holds=3`): on this screen it runs its network on
+every frame, so its `model_interval = 2` is not halving its cost before DLSS. Below about 3 ms the network stops
+getting cheaper with the size (0.333 is no cheaper than 0.5, for both).
+
+### 16.3 The launches and barriers
+
+The floor at small sizes is the 224 kernel launches and 25 dispatches with a barrier between each: in the hold test
+on the RTX 5080, 7.64 ms at 1920x1080, 3.40 ms at 960x540, 2.92 ms at 640x360. Tried: leaving out every barrier
+between two launches that name no buffer in common (the launches' parameters give their buffers' addresses). Not one
+of the 224 could go: each launch reads what the one before wrote. The network is a chain, so the code was taken out
+again. Chaining by device counters gave nothing either (section 13.1). FP8 paths: the network's matrices already run
+on FP8 cooperative matrices (`block32_e4m3`); there is no other precision to move to. NOT BUILT: running the viewer's
+network on a second queue so that it overlaps the viewer's own work (it is on the viewer's one queue, section 14.1).
+
+### 16.4 The viewer
+
+The module alone (`tests/viewer_test`, a 3840x2160 picture that moves with a flow, RTX 5080, 40 frames): the network at
+full size 21.3 ms a frame on average; with `model_interval = 2` 10.4 (a carried frame 0.6 ms); at half size 7.4, and
+3.9 with the cache. A page that has no `model_resolution` line now runs at half the picture (7.1 ms there; on the RTX
+4090 that drives the Odyssey, 9.2 against 28.8 at full size, section 14.10), and SpatialHub's pages start there too.
+Run on change was there already (14.9); the cache is what a video or a game through the viewer saves.
+
+### 16.5 Models
+
+docs/MODELS.md. In the game, measured in Raji with the user's models folder: switching `model` live (the official
+extraction, a renamed copy, a synthetic adapter merged onto it) reads the new model in 0.09 s and frees the one no
+graph uses; `compare_model` with the line in the middle runs both (13.5 ms at 1920x1080 against 6.7) and each side of
+the line is its model's; a name that is not installed leaves the frames untouched and the status file says why.
