@@ -450,6 +450,27 @@ notices: the
 model is NVIDIA's and the user's own extraction, and NVIDIA gives no licence to run it outside its own program, so it
 is at the user's own risk.
 
+**Editing live, and profiles.** Rodolfo: «debe mostrarse una parte para editar en vivo y guardar perfiles por juego»,
+«con tu pestaña en efectos», «con overlay también». All of it is the one section, Efectos › Renderizado neuronal, with
+the same rows whoever runs the model:
+
+- *Live.* Every row acts on the game that runs: ours through the settings file (within a second), Neural Forge's through
+  its command line (`nfctl::change` in SpatialHub: saved, and put in the running game's channel).
+- *Over the game.* The panel SpatialHub opens over a running game (the wheel's «Efectos», the pill, the shortcut) is
+  this same tab as a column next to the game's picture, opened on that game's page, with the controller. The section,
+  its compare rows and its profiles are there because they are the tab's rows; nothing separate was built.
+- *Profiles.* «Perfiles de este juego» and «Perfiles generales»: a button per profile (load; its cross twice deletes)
+  and a field that keeps what the page shows under a typed name. Files:
+  `~/.config/spatialhub/plugins/neural/profiles/<backend>/<owner>/<name>.conf`, with `backend` `spatialhub` or
+  `neural-forge` and `owner` a game's id or `default`. Ours hold our settings' look (placement, preset, intensity,
+  style, compare, debug). Neural Forge's are a snapshot of the 23 settings the section edits, put back through its
+  command line one change per value that differs: its own `profile` command keeps one list for the running game, not
+  one per game. A profile never carries whether the model is on, nor where it runs.
+- *Not there yet:* renaming from the menu (the store can); a Neural Forge profile does not hold its per-pass settings,
+  colour group or HUD regions, which the section does not edit either; none of this was tried on a real panel over a
+  game, only in the panel's CPU test (`tools/test_neural_section.sh` in SpatialHub: both backends, a game's page, the
+  column over a game).
+
 **Never both.** `launchdecision::ownNeural`: ours goes in where the plugin is installed, chosen, and the game has no
 anticheat; exactly there `NEURAL_FORGE_ENABLE` is taken out of that game's launch, whatever Integraciones says.
 `spatialhub game` applies it at each launch. The layer keeps the rule on its side too: with
