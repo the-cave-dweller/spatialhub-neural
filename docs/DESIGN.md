@@ -13,7 +13,9 @@ itself. It runs in a game next to Neural Forge, with one of the two acting and a
 Section 13 is what was built and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as
 written except where marked. Since 0.3.0 the plugin has a second module, `viewer.so`, which runs the same network in
 SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that. Also in 0.3.0: the
-edit cache, models of the user's own and what each costs against Neural Forge (section 16, docs/MODELS.md).
+edit cache, models of the user's own and what each costs against Neural Forge (section 16, docs/MODELS.md). Since
+0.4.0, foveation: the network whole where the viewer looks and lighter towards the sides, steered by the head or by what
+moves (section 17).
 
 ## 1. The two halves
 
@@ -1491,3 +1493,107 @@ docs/MODELS.md. In the game, measured in Raji with the user's models folder: swi
 extraction, a renamed copy, a synthetic adapter merged onto it) reads the new model in 0.09 s and frees the one no
 graph uses; `compare_model` with the line in the middle runs both (13.5 ms at 1920x1080 against 6.7) and each side of
 the line is its model's; a name that is not installed leaves the frames untouched and the status file says why.
+
+
+## 17. Plugin 0.4.0: foveation steered by the head (6 Dec 2026)
+
+Rodolfo: «sí, hazlo, y en usuarios con ultrawide que se use su cámara», «y mides el ahorro, y lo pones como opción»,
+«que sea sencilla de entender», «el borde no debe tener un corte tan seco, sería muy notorio».
+
+### 17.1 The warp
+
+After FoveatedDLSS5's foveation (MIT, Copyright (c) 2025 Carlos Lopez Jr.; the algorithm, none of its code;
+`third_party/FoveatedDLSS5/NOTICE.md`). Per axis and separable (`src/fovea.h`, `shaders/nr_frame.glsl`):
+
+| Zone | Density of the network's grid | The edit |
+|---|---|---|
+| Full, half width `a` around the centre | 1 (the pass's own size: `model_resolution` still applies) | whole |
+| Fall-off, the next `t = (b - a) / 2` | smoothstep from 1 down to `contour` (0.5) | fading |
+| Plateau, out to `b` | `contour` | fading |
+| Edge, past `b` | none: no grid there | none: the picture as it came |
+
+The grid is the density's integral over `[c - b, c + b]` (cut at the picture's edges) scaled to 0..1. Picture to grid is
+closed form (`nr_post.comp`: the stretch, and the edit enlarged joint-bilaterally as before); grid to picture is closed
+form on the full zone and the plateau and four Newton steps on the fall-off (`nr_pre.comp`, `nr_blend.comp`,
+`nr_cache.comp`: the squeeze). The motion vectors, Weft's flow and the depth are read through the same warp, so they land
+on the grid. The edit's STRENGTH fades by a quintic step (zero slope and curvature at both ends) from the full zone's edge
+to `b`: across the whole contour, at least 8 % of the axis (16 % of a 16:9 width at the medium size). There is no line or
+step of tone: measured on a still test picture with a strong look, the edit kept per column goes 0, 0.07, 0.23, 0.44,
+0.60, 0.69… over 2.5 % steps, and the largest step between neighbouring columns of the mean edit is smaller than the one
+the uniform pass has from the picture's own content (5.8 against 7.5 of 255).
+
+The zones are visual angles: cones of half angle 10°, 12.5° and 15° (small, medium, large) for the full zone and 18°, 22.5°
+and 28° for the contour, times the user's scale (`foveated_scale`, 0.5..2, 1 the recommended), turned into parts of the
+screen by the screen's size (`foveated_panel_cm`, which SpatialHub reads from the EDID; else the head's writer's; else a
+guess by the picture's shape: 32" 16:9, 34" 21:9, 49" 32:9) and the distance (the camera's, in steps of 15 % held for two
+seconds, else 60 cm). The full zone stays on the screen (its centre is held flush with the edge), is at least a tenth of
+it, and the foveation stands down when it would save under 5 % of the pixels. The grid's size is that of the zones
+CENTRED, the largest they can need: moving the centre never changes the size, so it never builds a new graph.
+
+### 17.2 What the area follows
+
+`foveated_follow`:
+- `head`: SpatialHub's headshare (`/spatialhub-head-UID`). SpatialHub 2.7.9 adds a second part to it, marked by its own
+  word: where the head POINTS on the panel and the panel's size. A file of the first part alone (an older SpatialHub) is
+  read as one and the head's place stands for where it points. The writer is the 3D session's viewer (the monitor's
+  camera) or `spatialhub headstream --share` (any webcam, or the monitor's camera while no viewer has it). The plugin
+  reads it without SpatialHub's code, inside Steam's container too, and does not look at the writer's pid (another
+  process space there): a pose older than half a second is no pose. Lost for a second, the area follows the motion.
+- `motion` (the default without a camera): `shaders/fov_saliency.comp` takes the mean motion of 32x18 cells (16 samples
+  each, the game's vectors or the viewer's flow), the host reads it a frame or two later, takes the camera's own motion
+  out (the cells' median) and puts the centre on the weighted centroid of what moves on its own, more surely the more
+  moves; smoothed over half a second, the middle when nothing moves on its own. Measured: a box moving right of the
+  middle pulled the centre to x = 0.66; a picture panning as a whole left it in the middle. Its cost is below what the
+  timestamps tell apart (Raji, medium: 18.5–21.8 ms against 19.5 with the area fixed).
+- `middle`.
+
+Hysteresis for all of them: still until the target is a third of the full zone away, then a glide (time constant 0.12 s)
+until it is a twentieth away. A clear turn of the head moves it; a sway does not.
+
+### 17.3 The history through a move
+
+FoveatedDLSS5 resets the history whenever the centre moves. Here a grid pixel goes to the picture by THIS frame's warp,
+back along the motion, and onto the PREVIOUS frame's grid by THAT frame's warp (`previousUv`, with `fovPrev*` in the
+parameters); a point that was outside the previous grid has no history, as a pixel that came in from off the picture.
+Only a new grid size (another size or quality, a new distance step) starts it again.
+
+Measured with `viewer_test --head sweep --shimmer` (a head turning 22 cm left, back, right, back over 160 frames, a still
+picture, 1920x1080, RTX 5080): 4 moves; with the history carried 159 frames of 160 kept their history and the frame to
+frame change was 0.252 of 255 (0.183 in the middle, worst frame 0.937); resetting on each move as FoveatedDLSS5 does, 57
+frames went without history and the change was 0.264 (0.224 in the middle, worst 1.037). The area fixed: 0.154. In Raji,
+3,269 holds kept their history and 4 started it (the four size changes of the run).
+
+### 17.4 Measured
+
+**In a game, after DLSS.** Raji (menu, 3840x2160 output, DLSS from 1920x1080), RTX 4090, 6 Dec 2026, model at full size,
+area in the middle, a 32" 16:9 screen at 60 cm; 20 s per row after 10 s to settle:
+
+| | Grid | Pixels | Network | Frames a second |
+|---|---|---|---|---|
+| Whole picture | 3840x2160 | 100 % | 30.6 ms (30.0 again at the end) | 23.8 (23.9) |
+| Small | 1753x1754 | 37 % | 15.5 ms (−49 %) | 36.6 (+54 %) |
+| Medium | 2227x1959 | 53 % | 19.5 ms (−36 %) | 32.5 (+37 %) |
+| Large | 2817x2124 | 72 % | 25.0 ms (−18 %) | 27.2 (+14 %) |
+
+**In the viewer.** `viewer_test` at 3840x2160 with the flow, RTX 5080 (no window; the 4090 had the user's 3D session):
+
+| | `model_resolution` 0.5 (the viewer's default) | 1 |
+|---|---|---|
+| Whole picture | 1920x1080, 8.11 ms | 3840x2160, 20.77 ms |
+| Small | 877x877, 4.06 ms (−50 %) | 1753x1754, 9.91 ms (−52 %) |
+| Medium | 1114x980, 4.99 ms (−38 %) | 2227x1959, 12.11 ms (−42 %) |
+| Large | 1409x1062, 6.11 ms (−25 %) | 2817x2124, 16.72 ms (−20 %) |
+
+The network's time follows the grid's pixels closely; the warp's own cost (Newton on the fall-off, the fade) is inside
+these numbers.
+
+### 17.5 What it does not do yet
+
+- **Faces.** Rodolfo asked for an extra full-detail box on every face. Not built: the plugin cannot run a face detector
+  inside a game (no OpenCV in Steam's container, and the network's own skin mask is internal to it), and a separable warp
+  has one plateau per axis: a face box needs either a band per axis (crossed bands make a grid of boxes: each 10 % band
+  adds about 5 % to the grid per axis at contour 0.5) or a second small pass on a crop with its own history. Both are
+  designs, not measured.
+- **Before DLSS** the warp works the same on the render-size grid (nothing in it is placement-specific), but it was
+  measured only after DLSS; the camera's jitter is still unknown from a layer (section 7).
+- A webcam's head direction (the face model on a pinhole camera of the assumed field) was not tried on a real webcam.

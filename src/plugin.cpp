@@ -271,6 +271,8 @@ struct Plugin {
   fovea::Zone fovZone;
   uint32_t fovUniform[2] = {0, 0};
   long fovHistoryKept = 0, fovFresh = 0;   /* foveated holds that carried the history, and those that started it again */
+  long presents = 0;
+  double presentsSince = 0.0, fps = 0.0;   /* the game's frames a second (present) */
 
   /* each hold's four timestamps (start, before the network, after it, end): when all are there, the card ran it */
   struct Slot {
@@ -1383,7 +1385,7 @@ void writeStatus(Plugin *p, bool closing) {
              "placement_reason = %s\nhistory = %d\npasses = %d\npass_ms = %.3f,%.3f,%.3f\nmodel_resolution = %.3f\n"
              "model = %s\ncompare_model = %s\nmodel_reason = %s\nmodel_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n"
              "foveated = %s\nfoveated_follow = %s\nfoveated_size = %s\nfoveated_share = %.3f\nfoveated_uniform_size = %ux%u\nfoveated_center = %.3f %.3f\nfoveated_head = %s\n"
-             "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\n",
+             "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\nfps = %.1f\n",
           (int)getpid(), p->appId.c_str(), p->deviceName.c_str(), closing ? 1 : 0, p->enabled ? 1 : 0, holding ? 1 : 0, p->network ? "network" : "test", net.c_str(),
           why.c_str(), p->netSize[0], p->netSize[1], p->netLast, p->lastStage ? p->gpuLast[1] : p->gpuLast[0], p->held[0] + p->held[1],
           p->ran[0] + p->ran[1], p->netSkipped, p->autoPlacement ? "auto" : "fixed", p->lastStage ? "after" : "before",
@@ -1391,7 +1393,7 @@ void writeStatus(Plugin *p, bool closing) {
           p->passLast[2], (double)p->modelResolution, p->model.c_str(), p->compareModel.c_str(), p->modelOff.c_str(), p->modelInterval, p->cachedHolds,
           p->cacheLast, p->droppedLast, !p->fov.on ? "off" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : "waiting", fovea::kFollowNames[p->fov.follow],
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
-          p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh);
+          p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
   fclose(f);
   rename(tmp, path);
 }
@@ -1400,6 +1402,12 @@ void present(void *self, uint64_t frame) {
   Plugin *p = (Plugin *)self;
   p->frame = frame;
   const double t = now();
+  /* (0.4.0) the game's frames a second, over the last two seconds: what the foveation's saving is worth */
+  p->presents++;
+  if (t - p->presentsSince >= 2.0) {
+    if (p->presentsSince > 0.0) p->fps = (double)p->presents / (t - p->presentsSince);
+    p->presents = 0, p->presentsSince = t;
+  }
   /* which holds the card has run: all of their timestamps are there */
   for (uint32_t i = 0; i < kSlots; i++) {
     Plugin::Slot &s = p->slots[i];
