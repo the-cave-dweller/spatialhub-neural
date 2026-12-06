@@ -16,10 +16,13 @@
 
    Usage: viewer_test MODULE.so [--gpu INDEX|NAME] [--size WxH] [--image FILE.ppm] [--frames N] [--content desktop|video|game]
                       [--set "key = value"]... [--split 0..1] [--flow none|zero|shift] [--hdr] [--aside REASON]
-                      [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet]
+                      [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]...
    --image is a binary PPM (P6, 8 bits); without it a picture is drawn here (blocks, ramps and a grid of fine lines).
    --flow shift moves the picture four pixels a frame and hands over the flow that says so, as Weft's last two channels.
-   --set lines are the content's settings, as the viewer would hand them; `enabled = 1` comes first by itself. */
+   --set lines are the content's settings, as the viewer would hand them; `enabled = 1` comes first by itself.
+   --then N "key = value": after the N-th frame offered the line is added to the settings and they are handed over again, as
+   the panel does when the user changes one (a size, off and on). Every frame must come back from the card within 5 s, or
+   the run fails as a freeze. */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -197,6 +200,7 @@ int main(int argc, char **argv) {
   int frames = 30;
   float split = 0.5f;
   bool hdr = false;
+  std::vector<std::pair<int, std::string>> later;   /* --then */
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
     const auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : ""; };
@@ -214,6 +218,10 @@ int main(int argc, char **argv) {
     else if (a == "--expect") expect = next();
     else if (a == "--state") stateDir = next();
     else if (a == "--quiet") g_quiet = true;
+    else if (a == "--then") {
+      const int at = std::atoi(next());
+      later.emplace_back(at, std::string(next()) + "\n");
+    }
     else {
       std::fprintf(stderr, "viewer_test: unknown option %s\n", a.c_str());
       return 2;
@@ -388,7 +396,12 @@ int main(int argc, char **argv) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1, si.pCommandBuffers = &cb;
     CHECK(vkQueueSubmit(queue, 1, &si, fence));
-    CHECK(vkWaitForFences(g_device, 1, &fence, VK_TRUE, UINT64_MAX));
+    /* a frame that does not come back is the video freezing in the viewer: said, and the run ends there */
+    if (vkWaitForFences(g_device, 1, &fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+      std::printf("viewer_test: FAILED: a frame did not come back from the card in 5 s: the video would freeze\n");
+      std::fflush(stdout);
+      _exit(1);
+    }
     CHECK(vkResetFences(g_device, 1, &fence));
   };
   const auto begin = [&] {
@@ -442,6 +455,11 @@ int main(int argc, char **argv) {
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 1);
     submit();
     plugin->tick(self, (uint64_t)offered);
+    for (const auto &[at, line] : later)
+      if (at == offered) {
+        settings += line;
+        plugin->configure(self, content, settings.c_str());
+      }
     if (did == SHV_RECORD_DONE) {
       uint64_t v[2] = {};
       CHECK(vkGetQueryPoolResults(g_device, stamps, 0, 2, sizeof v, v, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));

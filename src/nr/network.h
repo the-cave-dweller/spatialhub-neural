@@ -68,6 +68,9 @@ class Network {
   bool busy() const { return state_.load(std::memory_order_acquire) == kLoading; }
   bool failed() const { return state_.load(std::memory_order_acquire) == kFailed; }
   std::string failure();           /* why the last build failed; empty when none did */
+  /* the settings changed (the user turned it off and on, or picked another size): what failed may be tried again at once
+     instead of after its 30 s. Never after a lost device */
+  void retry();
   const std::string &modelName() const { return model_; }
   std::string said();              /* one line: what is loaded */
   float blendScale() const { return blendScale_; }

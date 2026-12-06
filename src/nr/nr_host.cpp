@@ -541,6 +541,14 @@ Buffer Context::createBuffer(VkDeviceSize size, bool hostVisible, const char *la
 }
 
 void Context::destroyBuffer(Buffer &buffer) {
+  if (buffer.buffer) {
+    /* a copy or a zero fill still waiting for a command buffer must not name a buffer that is gone: a graph whose build
+       failed is destroyed before its uploads were flushed, and the next frame would record them into a dead handle (the
+       viewer froze so, 0.3.0 on a 4K video: its fence never signalled) */
+    std::lock_guard<std::mutex> lock(g.mutex);
+    g.pending.erase(std::remove_if(g.pending.begin(), g.pending.end(), [&](const nrhost::Upload &u) { return u.target == buffer.buffer; }),
+                    g.pending.end());
+  }
   if (buffer.buffer) g.fn.DestroyBuffer(device_, buffer.buffer, nullptr);
   if (buffer.memory) g.fn.FreeMemory(device_, buffer.memory, nullptr);   /* unmaps it */
   if (buffer.buffer && !buffer.hostVisible) g.deviceBytes -= std::min<uint64_t>(g.deviceBytes.load(), buffer.size);

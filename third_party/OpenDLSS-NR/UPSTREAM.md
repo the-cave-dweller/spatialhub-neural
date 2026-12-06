@@ -18,11 +18,16 @@ What was left out: the rest of `demo/` (the Filament demo and its patch), `ports
 
 ## Changes made for SpatialHub Neural
 
-One line, and nothing else:
+Two, and nothing else:
 
 - `src/kernels.h`: `Kernels::Chain` gets an empty default constructor (`Chain() {}`). GCC and Clang refuse `= Chain()`
   as a default argument inside the enclosing class while the struct's member initializers are still pending; MSVC, which
   upstream builds with, accepts it. Nothing behaves differently.
+- `src/kernels.h`, `src/kernels.cpp` (0.3.0): the split-K scratch grows (`ensureSplitScratch`). Upstream sizes it once, from
+  the first split GEMM it records, because one tool run records one size. Here one `Kernels` serves every size a viewer or
+  a game asks for, and a 3840x2160 graph built after a 1920x1080 one stopped with «split-K partials exceed the scratch
+  buffer (gemmv)». A larger shape now gets a new, larger scratch; the old one stays alive for the graphs recorded against
+  it (their launches hold its address) until the kernels go. The arithmetic is the same.
 
 ## How it is built and run here, without changing it
 

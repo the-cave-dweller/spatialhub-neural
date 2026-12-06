@@ -38,6 +38,17 @@ run "no flow and no history" --size 1280x720 --frames 6 --flow none --set "histo
 run "an HDR capture, through the game's proxy" --size 1280x720 --frames 6 --hdr
 run "standing aside for a renderer in the game" --size 640x360 --frames 3 --aside "SpatialHub's renderer acts inside game 4242" --expect nothing
 run "switched off" --size 640x360 --frames 3 --set "enabled = 0" --expect nothing
+run "a larger size after a smaller one, then off and on, then back" --size 1280x720 --frames 24 --content video --split -1 \
+  --set "model_resolution = 0.5" --then 10 "model_resolution = 1.0" --then 18 "enabled = 0" --then 21 "enabled = 1" --then 30 "model_resolution = 0.5"
+# a build that fails after its graph queued uploads: the frames flow, the reason is said, and nothing freezes going back
+export SHN_TEST_FAIL_BUILD=1280x720
+run "a build that fails, off and on, then back to a size that runs" --size 1280x720 --frames 24 --content video --split -1 \
+  --set "model_resolution = 0.5" --then 10 "model_resolution = 1.0" --then 18 "enabled = 0" --then 21 "enabled = 1" --then 30 "model_resolution = 0.5"
+rm -f -- "$tmp"/neural-viewer-status-*
+run "a build that fails: the status file says why" --size 1280x720 --frames 3 --content video --set "model_resolution = 1.0" --expect nothing
+grep -q "network = failed" "$tmp"/neural-viewer-status-* && grep -q "reason = a failure asked for" "$tmp"/neural-viewer-status-* ||
+  { echo "FAILED  the status file does not say the build failed and why"; failed=1; }
+unset SHN_TEST_FAIL_BUILD
 run "a model that is not installed" --size 640x360 --frames 3 --set "model = not-there" --expect nothing
 grep -q "the model «not-there» is not installed" "$tmp"/neural-viewer-status-* || { echo "FAILED  the status file does not say why the model is missing"; failed=1; }
 if [ -n "${VIEWER_TEST_REFUSAL:-}" ]; then

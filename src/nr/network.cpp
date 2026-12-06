@@ -249,6 +249,11 @@ Network::~Network() {
   nrhost::unbind();
 }
 
+void Network::retry() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!failedForGood_) failedAt_ = 0.0;
+}
+
 std::string Network::failure() {
   std::lock_guard<std::mutex> lock(mutex_);
   return failure_;
@@ -277,11 +282,17 @@ Entry *Network::want(uint32_t width, uint32_t height, int chain, uint32_t queueF
   const int state = state_.load(std::memory_order_acquire);
   if (state == kLoading) return nullptr;
   for (auto &e : entries_)
-    if (e->width == width && e->height == height && e->chain == chain && e->model == model) return e.get();
+    if (e->width == width && e->height == height && e->chain == chain && e->model == model) {
+      /* a size that runs: the failure was another size's (or model's), and the menu should not say it any more. When that
+         one is asked for again, the 30 s rule below still holds it back */
+      if (state == kFailed && !failedForGood_) state_.store(kIdle, std::memory_order_release);
+      return e.get();
+    }
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state == kFailed) {
-      /* the same thing is not tried again at once; another size, model, or the settings changed, is */
+    if (failedAt_ > 0.0) {
+      /* the same thing is not tried again at once (even after another size ran in between); another size, model, or the
+         settings changed (retry), is */
       const bool same = failedWidth_ == width && failedHeight_ == height && failedChain_ == chain && failedModel_ == model;
       if (failedForGood_ || (same && now() - failedAt_ < 30.0)) return nullptr;
     }
@@ -404,6 +415,9 @@ void Network::build(uint32_t width, uint32_t height, int chain, const std::strin
   nrhost::Tape *tape = nrhost::newTape();
   try {
     graph->record(nrhost::handleOf(tape), *features);
+    /* the tests' way to a build that fails after the graph queued its uploads (tests/run_viewer_test.sh): SHN_TEST_FAIL_BUILD=WxH */
+    if (const char *fail = getenv("SHN_TEST_FAIL_BUILD"); fail && std::to_string(width) + "x" + std::to_string(height) == fail)
+      throw std::runtime_error("a failure asked for by SHN_TEST_FAIL_BUILD");
   } catch (...) {
     nrhost::freeTape(tape);
     throw;

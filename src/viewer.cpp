@@ -697,6 +697,7 @@ void configure(void *self, uint32_t content, const char *text) {
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
   m->settings[content] = s;
   m->forceRun = true;
+  if (m->net) m->net->retry();   /* a build that failed is tried again with the new settings, not 30 s later */
   m->log("%s: %s · the network at %.0f %% of the picture · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s» · history %s · "
          "model «%s»%s%s",
          kContentNames[content], s.enabled ? "on" : "off", s.modelResolution * 100.0, presets::kStrengths[s.strengthPreset].name, s.intensity, s.localTone,
