@@ -5,7 +5,7 @@ inside the game, on the picture DLSS is about to read ("before DLSS") or on the 
 DLSS"). SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls this plugin there; the
 plugin records its work into that same command buffer.
 
-Status: early development, private. **Milestone 2:** the network runs in the hold. NVIDIA's DLSS 5 Neural Rendering
+Status: early development. **Milestone 2:** the network runs in the hold. NVIDIA's DLSS 5 Neural Rendering
 network, as [OpenDLSS-NR](third_party/OpenDLSS-NR) (MIT) implements it, on the model the user extracted from their own
 files: before DLSS at the render size (and after it), with its history, at a model resolution of its own, up to three
 passes, and a placement that moves after DLSS by itself where it cannot work before. Measured in one real game (Raji,
@@ -20,7 +20,24 @@ two acting, switched while the game runs. The design, what is measured and what 
   is at the user's own risk.
 - Our own code is under CC BY-NC-SA 4.0, as SpatialHub is (`LICENSE`).
 
-## Build
+## Install
+
+Needs SpatialHub 2.7.5 or newer, an x86_64 computer and an NVIDIA RTX 40 or newer. One command, for your user only (no
+root):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/main/install.sh | sh
+```
+
+It downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks its SHA-256,
+puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for the model: an extraction already on the
+computer (Neural Forge's, for example), or your own `nvngx_dlssnr.dll` to extract. If there is none, it says in one
+sentence where to put the DLL. A downloaded release works the same: unpack it and run `sh install.sh` inside.
+
+**Remove:** `sh ~/.local/share/spatialhub/plugins/neural/install.sh --remove` (your settings and your model stay). To only
+switch it off, set `enabled = 0` in the settings below.
+
+## Build (developers)
 
 Needs a C++20 compiler, CMake, the Vulkan headers and loader, `glslc`, `glslangValidator` 16 or newer (the network's
 kernels use FP8 cooperative matrices) and Python 3 (its PTX kernels are generated).
@@ -28,29 +45,24 @@ kernels use FP8 cooperative matrices) and Python 3 (its PTX kernels are generate
 ```sh
 cmake -S . -B build -G Ninja
 ninja -C build
-```
-
-`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest), `layer.so` (the module
-SpatialHub's Vulkan layer opens) and `nr/` (the network's kernels). `tools/install-user.sh` also looks for the model
-once (`tools/find-model.sh`: an extraction already on the computer, or your own `nvngx_dlssnr.dll` to extract; it says
-what is missing otherwise). Install it for your user, without root:
-
-```sh
 tools/install-user.sh            # copies build/plugin to ~/.local/share/spatialhub/plugins/neural/
 tools/install-user.sh --remove
 ```
 
-or system-wide with `cmake --install build --prefix /usr` (to `/usr/lib/spatialhub/plugins/neural/`). It needs a
-SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for now). Until the
-installed SpatialHub has it, `tools/dev-layer.sh install /path/to/VkLayer_odysseyvk_capa.so` makes this user's games
-load a build of that branch's layer instead (`tools/dev-layer.sh status` and `remove`).
+`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest), `layer.so` (the module
+SpatialHub's Vulkan layer opens) and `nr/` (the network's kernels). System-wide: `cmake --install build --prefix /usr`
+(to `/usr/lib/spatialhub/plugins/neural/`). `tools/make-release.sh` makes the release package
+(`dist/spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256`); `.github/workflows/release.yml` builds it on
+each `v*` tag. No NVIDIA file is involved in any of it.
 
-**Uninstall, one command:** `tools/install-user.sh --remove` takes out the plugin and that layer copy and puts the
-layer manifests back. To only switch it off, set `enabled = 0` in the settings below.
+The plugin talks to SpatialHub's layer through a versioned C interface (`include/spatialhub/neural_plugin.h`, version
+1): a SpatialHub without the hook, or with another version, does not load it and says so in its log.
+`tools/dev-layer.sh install /path/to/VkLayer_odysseyvk_capa.so` makes this user's games load a development build of
+SpatialHub's layer instead of the installed one (`tools/dev-layer.sh status` and `remove`).
 
 ## Try it
 
-With the plugin installed, Efectos › Renderizado neuronal › «Dónde corre» offers «En el juego · SpatialHub». Chosen for
+With the plugin installed, Effects › Neural rendering › «Where it runs» offers «In the game · SpatialHub». Chosen for
 a game, the next launch of that game through SpatialHub carries it, and Neural Forge stays out of that game. The
 settings are a small text file, `~/.config/spatialhub/plugins/neural.conf`, read again within a second while the game
 runs: `[default]` for every game, `[<Steam app id>]` for a game's own.

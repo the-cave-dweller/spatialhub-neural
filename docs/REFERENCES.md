@@ -1,4 +1,4 @@
-# External references (from Rodolfo, 2026-12-06)
+# External references (2026-12-06)
 
 ## GITC Uplift — https://github.com/ghostinthecamera/GITC-Uplift (MIT, with THIRD_PARTY_NOTICES)
 ReShade add-on (Windows) that runs NVIDIA's DLSS NR (user-supplied nvngx_dlssnr.dll) for virtual photography. D3D9–12,
@@ -8,7 +8,7 @@ effects, exposure from DLSS with a meter fallback; NR mask texture (red channel)
 device removal, VRAM budget checks, game state restoration.
 Useful for us:
 - The "On Present" stage = our viewer-side pass for the desktop and videos (DESIGN.md §14): NR applied to the finished
-  frame like a shader. Rodolfo: «ayudará a inyectarlo en el escritorio y vídeos como un shader».
+  frame like a shader. It would help to apply it to the desktop and to videos like a shader.
 - NGX input capture, motion-vector sign/scale handling, exposure fallback, state restoration, auto-disable after a crash.
 - Windows port of SpatialHub (ReShade integration, Present-stage post-processing).
 MIT: code may be reused with attribution (keep its notice in third_party/). It does not cover depth or jitter as NR inputs.
