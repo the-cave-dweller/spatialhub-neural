@@ -76,6 +76,8 @@ typedef struct ShnImage {
 #define SHN_FRAME_MOTION_SCALE 2u   /* `motion_scale` is the game's */
 #define SHN_FRAME_RESET 4u          /* the game resets the upscaler's history on this frame */
 #define SHN_FRAME_INFERRED 8u       /* the images' roles were worked out from the kernels' parameters, not told by the game */
+#define SHN_FRAME_GUIDED 16u        /* the evaluate reads guide images of the input's size besides colour, depth and vectors (albedo, normals…), as
+                                       Ray Reconstruction does: its colour input is the noisy frame, not a picture to edit before the upscaler */
 
 typedef struct ShnFrame {
   uint32_t struct_size;
@@ -155,7 +157,8 @@ typedef struct ShnPlugin {
   /* the running game's settings, when the file is first read and whenever it changes (looked at once a second): lines
      of `key = value`, the default ones first and the game's own after them, so that a later line rules. The layer
      itself reads `enabled` (0, 1) and `placement` (before, after, both); the rest is the plugin's: strength, preset,
-     model_resolution, compare, compare_split, debug... */
+     model_resolution, compare, compare_split, debug... `placement = auto` offers the plugin BOTH stages: it does its work
+     at one of them (before the upscaler where it can; see SHN_FRAME_GUIDED) and returns SHN_RECORD_NOTHING at the other */
   void (*configure)(void *self, const char *settings);
   /* see the top of this file. Returns SHN_RECORD_* */
   uint32_t (*record)(void *self, const ShnFrame *frame);

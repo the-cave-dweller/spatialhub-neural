@@ -36,7 +36,12 @@
    its own, so the first frames go untouched; `--frames` must outlast that.
 
    Usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none]
-                    [--descriptor-buffer] [--no-present] [--network [--size WxH] [--image FILE.rgba16f]] */
+                    [--descriptor-buffer] [--no-present] [--network [--size WxH] [--image FILE.rgba16f]]
+                    [--guides N [--guides-until FRAME]]
+   `--guides 3` makes the first launch name three more colour images of the input's size, as Ray Reconstruction's does
+   (albedos, normals): with `placement = auto` the plugin must then leave the input alone and edit the output instead,
+   and go back to the input from frame `--guides-until` on, when the launch stops naming them. `--expect after` then
+   means: at the end, the output edited and the colour untouched. */
 #include <vulkan/vulkan.h>
 
 #include <unistd.h>
@@ -158,6 +163,7 @@ int main(int argc, char **argv) {
   bool descriptorBuffer = false, presents = true, network = false;
   uint32_t W = 320, H = 180;
   std::string imagePath;
+  int guides = 0, guidesUntil = 1 << 30;   /* guide images the first launch names, as Ray Reconstruction's does, and until which frame */
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     if (a == "--gpu" && i + 1 < argc) gpu = argv[++i];
@@ -169,9 +175,11 @@ int main(int argc, char **argv) {
     else if (a == "--network") network = true;
     else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%ux%u", &W, &H) == 2 && W >= 64 && H >= 64) {
     } else if (a == "--image" && i + 1 < argc) imagePath = argv[++i];
+    else if (a == "--guides" && i + 1 < argc) guides = std::max(0, std::min(3, std::atoi(argv[++i])));
+    else if (a == "--guides-until" && i + 1 < argc) guidesUntil = std::atoi(argv[++i]);
     else {
       std::fprintf(stderr, "usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none] [--descriptor-buffer] [--no-present] "
-                           "[--network [--size WxH] [--image FILE.rgba16f]]\n");
+                           "[--network [--size WxH] [--image FILE.rgba16f] [--guides N [--guides-until FRAME]]]\n");
       return 2;
     }
   }
@@ -255,6 +263,8 @@ int main(int argc, char **argv) {
   Img history = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   Img output = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   Img readColor = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, W, H, kCopy, VK_IMAGE_ASPECT_COLOR_BIT);
+  Img guide[3];
+  for (int i = 0; i < 3; i++) guide[i] = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, W, H, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   /* with the network: the picture the «game» draws each frame, kept here as halves */
   Img source = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, network ? W : 8, network ? H : 8, kCopy, VK_IMAGE_ASPECT_COLOR_BIT);
   std::vector<uint16_t> picture;
@@ -448,9 +458,13 @@ int main(int argc, char **argv) {
   struct KernelParams {
     uint64_t a, b, c, d;
     int32_t width, height;
+    uint64_t e, f, g;   /* guide images, when the «game» has them */
   };
-  KernelParams k0{hColor, hDepth, hMotion, hHistoryT, (int32_t)W, (int32_t)H}, k1{hOutput, 0, 0, 0, (int32_t)OW, (int32_t)OH},
-      k2{hOutputT, hHistoryS, 0, 0, (int32_t)OW, (int32_t)OH};
+  uint64_t hGuide[3] = {0, 0, 0};
+  for (int i = 0; i < guides; i++) hGuide[i] = handle(guide[i], VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  KernelParams k0{hColor, hDepth, hMotion, hHistoryT, (int32_t)W, (int32_t)H, hGuide[0], hGuide[1], hGuide[2]}, k1{hOutput, 0, 0, 0, (int32_t)OW, (int32_t)OH, 0, 0, 0},
+      k2{hOutputT, hHistoryS, 0, 0, (int32_t)OW, (int32_t)OH, 0, 0, 0};
+  const KernelParams k0Plain{hColor, hDepth, hMotion, hHistoryT, (int32_t)W, (int32_t)H, 0, 0, 0};
   size_t ksize = sizeof(KernelParams);
   const void *extras0[5] = {(void *)1, &k0, (void *)2, &ksize, nullptr}, *extras1[5] = {(void *)1, &k1, (void *)2, &ksize, nullptr},
              *extras2[5] = {(void *)1, &k2, (void *)2, &ksize, nullptr};
@@ -513,6 +527,8 @@ int main(int argc, char **argv) {
     vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &index);
     wait(cb);
     /* the «evaluate» */
+    if (frame == guidesUntil) k0 = k0Plain;
+    for (int i = 0; i < 3; i++) toGeneral(cb, guide[i], VK_IMAGE_ASPECT_COLOR_BIT);
     li.pExtras = extras0;
     launch(cb, &li);
     wait(cb);
@@ -549,35 +565,52 @@ int main(int argc, char **argv) {
 
     const uint32_t *pr = (const uint32_t *)probe.mapped;
     if (network) {
-      /* the left half against the picture: changed and finite, or (while the network loads) as it was; the right half as it was */
+      /* the left half against the picture: changed and finite, or (while the network loads) as it was; the right half as it
+         was. In the colour (edited before the «upscaler») and in the output (which carries that edit, or its own) */
       const float tolerance = colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0.002f : 0.03f;
-      double leftSum = 0.0, rightMax = 0.0;
-      size_t leftN = 0, bad = 0;
-      const uint16_t *got = (const uint16_t *)outColor.mapped;
-      for (uint32_t y = 0; y < H; y += 3)
-        for (uint32_t x = 0; x < W; x += 3) {
-          const bool isLeft = x + 8 < W / 2, isRight = x > W / 2 + 8;
-          if (!isLeft && !isRight) continue;
-          for (int c = 0; c < 3; c++) {
-            const float a = halfToFloat(got[((size_t)y * W + x) * 4 + c]), b = halfToFloat(picture[((size_t)y * W + x) * 4 + c]);
-            if (!(a == a) || std::fabs(a) > 60000.0f) bad++;
-            const double d = std::fabs((double)a - (double)b) / (1.0 + std::fabs((double)b));
-            if (isLeft) leftSum += d, leftN++;
-            else rightMax = std::fmax(rightMax, d);
+      struct Half {
+        double leftMean = 0.0, rightMax = 0.0;
+        size_t bad = 0;
+      } seen[2];
+      for (int which = 0; which < 2; which++) {
+        const uint16_t *got = (const uint16_t *)(which ? outOutput.mapped : outColor.mapped);
+        double leftSum = 0.0;
+        size_t leftN = 0;
+        for (uint32_t y = 0; y < H; y += 3)
+          for (uint32_t x = 0; x < W; x += 3) {
+            const bool isLeft = x + 8 < W / 2, isRight = x > W / 2 + 8;
+            if (!isLeft && !isRight) continue;
+            for (int c = 0; c < 3; c++) {
+              const float a = halfToFloat(got[((size_t)y * W + x) * 4 + c]), b = halfToFloat(picture[((size_t)y * W + x) * 4 + c]);
+              if (!(a == a) || std::fabs(a) > 60000.0f) seen[which].bad++;
+              const double d = std::fabs((double)a - (double)b) / (1.0 + std::fabs((double)b));
+              if (isLeft) leftSum += d, leftN++;
+              else seen[which].rightMax = std::fmax(seen[which].rightMax, d);
+            }
           }
-        }
-      const double leftMean = leftN ? leftSum / (double)leftN : 0.0;
-      const bool edited = leftMean > 2.0 * tolerance, stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = rightMax <= tolerance * 4.0;
+        seen[which].leftMean = leftN ? leftSum / (double)leftN : 0.0;
+      }
+      const bool edited = seen[0].leftMean > 2.0 * tolerance, editedOut = seen[1].leftMean > 2.0 * tolerance;
+      const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = seen[0].rightMax <= tolerance * 4.0 && seen[1].rightMax <= tolerance * 4.0;
+      const size_t bad = seen[0].bad + seen[1].bad;
       static int shown = 0;
-      static bool was = false;
-      if (edited) held++;
-      if (frame < 2 || edited != was || !stateOk || !rightOk || bad || shown++ % 100 == 0)
-        std::printf("hold_test: frame %d: left half %s (mean change %.4f) · right half %s (largest change %.4f) · values not finite %zu · game's markers %s\n", frame,
-                    edited ? "EDITED by the network" : "untouched", leftMean, rightOk ? "untouched" : "CHANGED", rightMax, bad, stateOk ? "ok" : "WRONG");
-      was = edited;
+      static int was = -1;
+      const int now = (edited ? 1 : 0) | (editedOut ? 2 : 0);
+      if (now) held++;
+      if (frame < 2 || now != was || !stateOk || !rightOk || bad || shown++ % 100 == 0)
+        std::printf("hold_test: frame %d: colour's left half %s (mean change %.4f) · output's %s (%.4f) · right halves %s (largest change %.4f) · values not finite "
+                    "%zu · game's markers %s\n",
+                    frame, edited ? "EDITED before the upscaler" : "untouched", seen[0].leftMean,
+                    editedOut ? (edited ? "carries it" : "EDITED after the upscaler") : "untouched", seen[1].leftMean, rightOk ? "untouched" : "CHANGED",
+                    std::fmax(seen[0].rightMax, seen[1].rightMax), bad, stateOk ? "ok" : "WRONG");
+      was = now;
       if (!stateOk || !rightOk || bad) failures++;
-      if (frame == 0 && edited) failures++, std::printf("hold_test:   the first evaluate must go untouched\n");
-      if (frame == frames - 1 && expectBefore && !held) failures++, std::printf("hold_test:   the network never ran in %d frames\n", frames);
+      if (frame == 0 && now) failures++, std::printf("hold_test:   the first evaluate must go untouched\n");
+      if (frame == frames - 1) {
+        if (expect != "none" && !held) failures++, std::printf("hold_test:   the network never ran in %d frames\n", frames);
+        if (expect == "before" && !edited) failures++, std::printf("hold_test:   at the end the colour should be edited before the upscaler\n");
+        if (expect == "after" && (edited || !editedOut)) failures++, std::printf("hold_test:   at the end the output should be edited after the upscaler, and the colour untouched\n");
+      }
       if (present) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         present(queue, &pi);

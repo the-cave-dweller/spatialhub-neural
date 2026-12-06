@@ -1,0 +1,29 @@
+#version 460
+/* nr_blend.comp — the network's answer for this frame, at the network's own size: its residual on the display proxy,
+   blended with the previous frame's answer where this pixel was then, by the weight the network itself gives (its fourth
+   channel) under the model's own cap. What it writes is the next frame's history, and what nr_post.comp carries back to
+   the game's picture.
+
+   After the first half of OpenDLSS-NR's demo/shaders/nr_composite.comp (MIT, Copyright (c) 2026 maan). */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "nr_frame.glsl"
+layout(std430, set = 0, binding = 5) readonly buffer Head { float head[]; };   /* f32 [fullHeight][fullWidth][4] */
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uHistoryNext;
+
+void main() {
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= int(p.validWidth) || q.y >= int(p.validHeight)) return;
+  vec3 proxyCode = proxyOf(sceneAt(q));
+  uint at = (uint(q.y) * p.fullWidth + uint(q.x)) * 4u;
+  vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
+  vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
+  vec2 was = previousUv(q);
+  if (hasHistory(was)) {
+    float scale = clamp(p.blendScale, 0.0, 1.0);
+    float weight = clamp((1.0 / (1.0 + exp2(head[at + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
+    neural = fma(vec3(weight), historySample(was) - neural, neural);
+  }
+  /* kept on the half grid by truncation, as the network's own runtime keeps it: the next frame's lanes depend on it */
+  imageStore(uHistoryNext, q, vec4(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b), 1.0));
+}

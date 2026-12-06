@@ -1,23 +1,23 @@
 #version 460
 /* nr_post.comp — from the network's answer back to the game's picture, in the game's own scene values.
 
-   The network answers in display code values (a residual over the proxy). This pass puts the answer on the proxy, applies
-   the style's grade and the intensity, and carries the result back to the scene's range by matching luminance ratios and
-   taking the hue in Oklab, so that what the proxy's shoulder clipped is kept as the game drew it. What it writes goes
-   back over the upscaler's input: no display transform here, the game's own comes later.
+   The network answers in display code values; nr_blend.comp has put its answer on the proxy and blended it with the
+   history, and this pass reads that (as uHistory: the image just written). It applies the style's grade and the
+   intensity, and carries the result back to the scene's range by matching luminance ratios and taking the hue in Oklab,
+   so that what the proxy's shoulder clipped is kept as the game drew it. What it writes goes back over the upscaler's
+   input: no display transform here, the game's own comes later.
 
    With model_resolution below one the network ran on a smaller picture: its EDIT (answer minus proxy, at its own size) is
    what is enlarged, and it is added to the proxy of the full picture, so the game's own detail stays.
 
    The compare line: on the other side of it the picture is written back exactly as it was read.
 
-   After OpenDLSS-NR's demo/shaders/nr_composite.comp (MIT, Copyright (c) 2026 maan): its composition, style operator and
-   tone upgrade, without its history blend (no history yet) and without its display transform. */
+   After the second half of OpenDLSS-NR's demo/shaders/nr_composite.comp (MIT, Copyright (c) 2026 maan): its style
+   operator, intensity and tone upgrade, without its display transform. */
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "nr_frame.glsl"
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOut;
-layout(std430, set = 0, binding = 5) readonly buffer Head { float head[]; };   /* f32 [fullHeight][fullWidth][4] */
 
 vec3 row3(vec3 a, vec3 b, vec3 c, vec3 value) { return vec3(dot(a, value), dot(b, value), dot(c, value)); }
 float luminance(vec3 color) { return dot(color, vec3(0.212639, 0.715169, 0.072192)); }
@@ -109,20 +109,14 @@ vec3 nrStyle(vec3 neural, float style, float tone) {
   return clamp(nrRgb(vec3(again.x, clamp(exp2(log2(again.y)), 0.0, 1.0), again.z)), vec3(0.0), vec3(1.0));
 }
 
-/* the network's answer at one of its pixels, as a display code value: its residual on that pixel's proxy, then the style
-   and the intensity */
+/* the network's answer at one of its pixels, as a display code value, with the style and the intensity on it */
 vec3 publishedAt(ivec2 q, vec3 proxyCode) {
-  uint at = (uint(q.y) * p.fullWidth + uint(q.x)) * 4u;
-  vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
-  vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
-  vec3 kept = vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b));
+  vec3 kept = texelFetch(uHistory, q, 0).rgb;
   bool stylized = p.style != 0.0;
-  vec3 styled = stylized ? nrStyle(kept, p.style, p.localTone) : neural;
+  if (!stylized && p.intensity == 1.0) return kept;
+  vec3 styled = stylized ? nrStyle(kept, p.style, p.localTone) : kept;
   vec3 published;
-  for (int c = 0; c < 3; c++) {
-    if (!stylized && p.intensity == 1.0) published[c] = kept[c];
-    else published[c] = truncateHalf(clamp(fma(p.intensity, styled[c] - proxyCode[c], proxyCode[c]), 0.0, 1.0));
-  }
+  for (int c = 0; c < 3; c++) published[c] = truncateHalf(clamp(fma(p.intensity, styled[c] - proxyCode[c], proxyCode[c]), 0.0, 1.0));
   return published;
 }
 

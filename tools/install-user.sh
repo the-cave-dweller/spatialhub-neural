@@ -7,6 +7,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 to=${XDG_DATA_HOME:-$HOME/.local/share}/spatialhub/plugins/neural
 if [ "${1:-}" = "--remove" ]; then
   rm -f -- "$to/plugin.conf" "$to/layer.so"
+  rm -rf -- "$to/nr"
   rmdir -- "$to" 2>/dev/null || true
   echo "removed from $to"
   "$here/tools/dev-layer.sh" remove   # and the layer copy with the hook, if this user has one
@@ -20,5 +21,16 @@ mkdir -p "$to"
 cp -f -- "$from/layer.so" "$to/layer.so.new"
 mv -f -- "$to/layer.so.new" "$to/layer.so"
 cp -f -- "$from/plugin.conf" "$to/plugin.conf"
+# the network's kernels (nr/shaders, nr/ptx): a new folder beside the old one, then swapped. No model goes with them:
+# the network runs on the user's own extraction, found where SpatialHub's `spatialhub neural status` finds it
+if [ -d "$from/nr" ]; then
+  rm -rf -- "$to/nr.new"
+  cp -r -- "$from/nr" "$to/nr.new"
+  rm -f -- "$to/nr.new/kernels.stamp"
+  rm -rf -- "$to/nr.old"
+  [ -d "$to/nr" ] && mv -- "$to/nr" "$to/nr.old"
+  mv -- "$to/nr.new" "$to/nr"
+  rm -rf -- "$to/nr.old"
+fi
 echo "installed in $to"
 sed -n 's/^version = /version /p' "$to/plugin.conf"

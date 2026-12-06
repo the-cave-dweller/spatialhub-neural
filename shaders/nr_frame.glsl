@@ -30,10 +30,16 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float skinStructure;
   float style;       /* 0 default · 1 natural · 2 cinematic */
   uint scaled;       /* 1: valid is smaller than the colour */
-  uint reserved0;
+  uint historyValid; /* 1: the history image holds the previous frame's answer */
+  float blendScale;  /* the model's own cap on how much history is kept */
+  float motionScaleX;   /* the game's stored vector times this is where the pixel was, as a part of the picture (y down) */
+  float motionScaleY;
+  float reserved0;
   float reserved1;
 } p;
+layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */
+layout(set = 0, binding = 7) uniform sampler2D uHistory;        /* the network's answers kept from frame to frame, at its own size (linear) */
 
 /* float -> half round trips at the bit level: NVIDIA's GLSL compiler elides float(float16_t(x)) */
 float roundF16(float value) {
@@ -95,4 +101,50 @@ vec3 proxyOf(vec3 scene) { return vec3(proxyComponent(scene.r, p.paperWhite), pr
 vec3 sceneAt(ivec2 q) {
   vec3 raw = p.scaled != 0u ? textureLod(uColorLinear, (vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight), 0.0).rgb : texelFetch(uColor, q, 0).rgb;
   return finiteNonnegative3(raw);
+}
+
+/* ---- the history: the previous frame's answer, where this pixel was then ----
+   After OpenDLSS-NR's demo/shaders/nr_common.glsl. The game's vectors are not unpacked there but here: stored value times
+   motionScale is the step from this pixel to its place in the previous frame, in parts of the picture. A pixel whose
+   previous place is off the picture has no history. The camera's jitter is not known from here, so the sample is off by a
+   part of a pixel: the five-tap filter and the network's own blend weight live with that. */
+vec2 previousUv(ivec2 q) {
+  vec2 uv = (vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight);
+  vec2 stored = textureLod(uMotion, uv, 0.0).rg;
+  if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);
+  return uv + stored * vec2(p.motionScaleX, p.motionScaleY);
+}
+bool hasHistory(vec2 uv) { return p.historyValid != 0u && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
+/* five-tap Catmull-Rom (the four axis taps and the centre, with the bilinear-weight trick): a box or bilinear filter here
+   softens the picture frame over frame, because the history goes back into the network */
+vec3 historySample(vec2 uv) {
+  vec2 valid = vec2(p.validWidth, p.validHeight);
+  vec2 position = uv * valid;
+  vec2 base = floor(position - 0.5) + 0.5;
+  vec2 f = clamp(position - base, vec2(0.0), vec2(1.0));
+  vec2 square = f * f;
+  vec2 cube = f * square;
+  vec2 w0 = fma(f + cube, vec2(-0.5), square);
+  vec2 w1 = (cube * 1.5 - square * 2.5) + 1.0;
+  vec2 w3 = (cube - square) * 0.5;
+  vec2 w2 = ((1.0 - w0) - w1) - w3;
+  vec2 middle = w1 + w2;
+  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
+  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec3 left = textureLod(uHistory, vec2(low.x, center.y), 0.0).rgb;
+  vec3 top = textureLod(uHistory, vec2(center.x, low.y), 0.0).rgb;
+  vec3 mid = textureLod(uHistory, center, 0.0).rgb;
+  vec3 bottom = textureLod(uHistory, vec2(center.x, high.y), 0.0).rgb;
+  vec3 right = textureLod(uHistory, vec2(high.x, center.y), 0.0).rgb;
+  float a = w0.x * middle.y;
+  float b = w0.y * middle.x;
+  float c = middle.x * middle.y;
+  float d = w3.y * middle.x;
+  float e = w3.x * middle.y;
+  vec3 value = fma(left, vec3(a), top * b);
+  value = fma(mid, vec3(c), value);
+  value = fma(bottom, vec3(d), value);
+  value = fma(right, vec3(e), value);
+  return clamp(value * (1.0 / (e + (d + (c + (a + b))))), vec3(0.0), vec3(1.0));
 }

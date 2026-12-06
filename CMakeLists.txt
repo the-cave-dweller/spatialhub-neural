@@ -27,6 +27,7 @@ function(shn_shader name source symbol)
 endfunction()
 shn_shader(test_pass shaders/test_pass.comp kTestPassSpv)
 shn_shader(nr_pre shaders/nr_pre.comp kNrPreSpv)
+shn_shader(nr_blend shaders/nr_blend.comp kNrBlendSpv)
 shn_shader(nr_post shaders/nr_post.comp kNrPostSpv)
 
 # The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
@@ -36,7 +37,7 @@ set(NR ${CMAKE_SOURCE_DIR}/third_party/OpenDLSS-NR)
 set(NR_SOURCES ${NR}/src/kernels.cpp ${NR}/src/nr_graph.cpp ${NR}/src/nr_model.cpp ${NR}/src/reference.cpp)
 set_source_files_properties(${NR_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 add_library(spatialhub_neural SHARED src/plugin.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
-            ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_post_spv.h)
+            ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_blend_spv.h ${GEN}/nr_post_spv.h)
 # src/nr first: <volk.h> must be ours
 target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
@@ -76,4 +77,26 @@ if(SHN_BUILD_TESTS)
   target_include_directories(hold_test PRIVATE include ${GEN} ${Vulkan_INCLUDE_DIRS})
   target_link_libraries(hold_test PRIVATE Vulkan::Vulkan)
   target_compile_definitions(hold_test PRIVATE SHN_TEST_PTX="${CMAKE_SOURCE_DIR}/tests/mock_upscaler.ptx")
+  # a layer that only looks at what reaches the driver around the upscaler's evaluate (tests/spy_layer.cpp says how to
+  # use it): build/spy/ is its folder, with its manifest
+  add_library(shn_spy SHARED tests/spy_layer.cpp)
+  target_include_directories(shn_spy PRIVATE ${Vulkan_INCLUDE_DIRS})
+  target_compile_definitions(shn_spy PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+  target_compile_options(shn_spy PRIVATE -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -O2)
+  set_target_properties(shn_spy PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/spy)
+  target_link_options(shn_spy PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined)
+  file(WRITE ${CMAKE_BINARY_DIR}/spy/spy_layer.json
+"{
+  \"file_format_version\": \"1.2.0\",
+  \"layer\": {
+    \"name\": \"VK_LAYER_SHN_spy\",
+    \"type\": \"GLOBAL\",
+    \"library_path\": \"./libshn_spy.so\",
+    \"api_version\": \"1.3.0\",
+    \"implementation_version\": \"1\",
+    \"description\": \"SpatialHub Neural's test layer: what reaches the driver around the upscaler's evaluate\",
+    \"functions\": { \"vkNegotiateLoaderLayerInterfaceVersion\": \"vkNegotiateLoaderLayerInterfaceVersion\" }
+  }
+}
+")
 endif()

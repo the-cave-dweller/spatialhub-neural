@@ -5,8 +5,7 @@
    7-9 the previous answer reprojected (without a history, the proxy again, as on a first frame), 10 the style over 128,
    11 the local tone, 12-14 structure, skin and auto mask, 15 zero. The padding outside the picture is its mirror.
 
-   After OpenDLSS-NR's demo/shaders/nr_preprocess.comp (MIT, Copyright (c) 2026 maan). No history yet: the camera's
-   jitter and the vectors' units are not known from here (docs/DESIGN.md, section 7). */
+   After OpenDLSS-NR's demo/shaders/nr_preprocess.comp (MIT, Copyright (c) 2026 maan). */
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "nr_frame.glsl"
@@ -46,7 +45,14 @@ void main() {
   vec3 noise = gaussian3(id.x, id.y, p.seed);
   uint base = (id.y * p.fullWidth + id.x) * 4u;
   features[base + 0u] = vec4(noise, 1.0);
+  /* lanes 7-9: the previous answer where this pixel was, centred like the proxy; without one (the first frame, a pixel that
+     came in from outside the picture) the proxy stands in */
   vec3 history = centered;
+  vec2 was = previousUv(q);
+  if (hasHistory(was)) {
+    vec3 h = historySample(was);
+    history = vec3(roundF16(roundF16(roundF16(h.r) - 0.5) * 0.125), roundF16(roundF16(roundF16(h.g) - 0.5) * 0.125), roundF16(roundF16(roundF16(h.b) - 0.5) * 0.125));
+  }
   features[base + 1u] = vec4(centered, history.r);
   features[base + 2u] = vec4(history.g, history.b, p.style / 128.0, roundF16(p.localTone));
   features[base + 3u] = vec4(roundF16(p.autoMask > 0.0 ? 1.0 : p.localStructure),

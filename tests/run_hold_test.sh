@@ -14,7 +14,9 @@
 # HOLD_TEST_KEEP=1 keeps the folder, makes PNGs of the dumps and says where ·
 # HOLD_TEST_NETWORK=1 runs the network in the hold instead of the test pass (pass `-- --network --frames 600 …` too):
 # it needs an RTX 40 or newer and the user's own model, taken from HOLD_TEST_MODEL or from where the user has it
-# (~/.local/share/neural-forge/model/full); HOLD_TEST_SETTINGS adds lines to the game's settings (\n between them).
+# (~/.local/share/neural-forge/model/full); HOLD_TEST_SETTINGS adds lines to the game's settings (\n between them);
+# HOLD_TEST_EXPECT says what hold_test should find when that is not the placement's own name (with
+# HOLD_TEST_PLACEMENT=auto: before, or after when the «game» names guide images).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 layer=${1:?usage: run_hold_test.sh LAYER.so [PLUGIN.so] [-- options]}
@@ -67,7 +69,7 @@ env -u ODYSSEYVK_DISABLE -u NEURAL_FORGE_ENABLE -u SPATIALHUB_NEURAL_PLUGIN -u S
   VK_IMPLICIT_LAYER_PATH="$tmp/layers" ODYSSEYVK=1 ODYSSEYVK_PROFUNDIDAD_SHM="/shn-hold-test-$$" \
   SPATIALHUB_NEURAL=$neural SPATIALHUB_NEURAL_DUMP_DIR="$tmp" SPATIALHUB_NEURAL_MODEL="$model" \
   SPATIALHUB_NEURAL_DUMP_AT="${HOLD_TEST_DUMP_AT:-1}" \
-  "$here/../build/hold_test" --expect "$placement" "$@" &
+  "$here/../build/hold_test" --expect "${HOLD_TEST_EXPECT:-$placement}" "$@" &
 pid=$!
 wait "$pid" || status=$?
 log=/tmp/odysseyvk-capa-$(id -u)/capa-$pid.log

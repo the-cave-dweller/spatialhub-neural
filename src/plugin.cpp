@@ -18,8 +18,15 @@
    Whatever keeps the network from running (no RTX 40, the extension not on in the game's device, no model, no memory, a
    size it cannot do) leaves the frame untouched and says why in the layer's log, once, and in the status line.
 
-   What is not here yet: the network's history (it needs the camera's jitter and the vectors' units, docs/DESIGN.md
-   section 7), the edit cache, the VRAM guard.
+   The network's history is here too: its previous answer, carried to where each pixel was by the game's motion vectors,
+   goes back into it and is blended with the new answer by the network's own weight (shaders/nr_blend.comp). Without
+   it every frame is invented afresh and what the network adds flickers as the picture moves. The camera's jitter is not
+   known from a layer, so the carried answer is off by a part of a pixel (docs/DESIGN.md, section 7).
+
+   `placement = auto`: before the upscaler where that can be done, and after it by itself where it cannot (the layer found
+   no input to hold, or the hold was refused, or the evaluate reads guide images as Ray Reconstruction does).
+
+   What is not here yet: the edit cache, the VRAM guard, a scene-cut detector.
 
    Rules this file keeps (the interface's): no push constants, nothing on the graphics bind point, the game's images back
    in the layout they came in, our writes visible to every later command; what the recorded commands use lives until the
@@ -41,6 +48,7 @@
 #include <vector>
 
 #include "nr/network.h"
+#include "nr_blend_spv.h"    /* generated from shaders/nr_blend.comp */
 #include "nr_post_spv.h"     /* generated from shaders/nr_post.comp */
 #include "nr_pre_spv.h"      /* generated from shaders/nr_pre.comp */
 #include "presets.h"
@@ -97,8 +105,8 @@ struct Params {
   float autoMask, paperWhite, colorStrength;
   float intensity, localTone, localStructure, skinStructure;
   float style;
-  uint32_t scaled, reserved0;
-  float reserved1;
+  uint32_t scaled, historyValid;
+  float blendScale, motionScaleX, motionScaleY, reserved0, reserved1;
 };
 
 /* what one stage works with at one size: made when a frame of that shape first comes, kept while they keep coming */
@@ -117,7 +125,13 @@ struct Shape {
 struct NetSets {
   uint64_t serial = 0;   /* nrnet::Entry::serial */
   VkDescriptorPool pool = VK_NULL_HANDLE;
-  VkDescriptorSet pre = VK_NULL_HANDLE, post = VK_NULL_HANDLE;
+  /* the network's answers kept from frame to frame, at its own size: one is read while the other is written, by turns */
+  Image history[2];
+  VkDescriptorSet sets[2][3] = {};   /* [which history is read][before the network · the blend · back to the picture] */
+  uint32_t turn = 0;
+  bool fresh = true;                 /* the history images have never been written */
+  uint64_t lastEvaluate = 0;
+  double lastAt = 0.0;
 };
 struct Work {
   Shape shape;
@@ -136,9 +150,12 @@ struct Dump {
   uint64_t hold = 0;
   VkExtent2D extent{};
   VkFormat format = VK_FORMAT_UNDEFINED;
-  Buffer in, out;
+  Buffer in, out, motion;   /* motion: the game's vectors as held (RG16F at the colour's size), when they were */
+  bool hasMotion = false;
+  float motionScale[2] = {0, 0};
   double at = 0.0;
 };
+constexpr int kDumps = 4;   /* holds in a row that one request may dump (the file's number) */
 
 constexpr uint32_t kSlots = 64;   /* holds whose timestamps may be pending at once */
 
@@ -155,7 +172,7 @@ struct Plugin {
   VkSampler sampler = VK_NULL_HANDLE, linearSampler = VK_NULL_HANDLE;
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
-  VkPipeline pipeline = VK_NULL_HANDLE, prePipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE, prePipeline = VK_NULL_HANDLE, blendPipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
   VkQueryPool queries = VK_NULL_HANDLE;
   std::vector<std::unique_ptr<Work>> works;
 
@@ -179,6 +196,15 @@ struct Plugin {
   bool chain = false;           /* the network's launches linked by device counters instead of barriers */
   bool autoMask = true, movingNoise = false;
   float modelResolution = 1.0f, exposure = 1.0f, colorStrength = 1.0f;
+  bool history = true;          /* the previous answer goes back into the network, carried by the game's motion vectors */
+  int motionUnits = 0;          /* what the game's stored vectors are: 0 render pixels · 1 pixels of their own image · 2 parts of the picture · 3 clip space */
+  float motionSign = 1.0f;      /* 1: they point from a pixel to where it was · -1: from where it was */
+  /* `placement = auto`: before the upscaler where it can be, after it where it cannot */
+  bool autoPlacement = false, actingAfter = false;
+  uint64_t beforeOffered = 0;   /* the last evaluate whose input could be held before the upscaler (ready or not) */
+  long beforeMissed = 0;        /* evaluates in a row without one */
+  std::string beforeWhy;        /* why the last one could not */
+  long historyHolds = 0, freshHolds = 0;
   int debug = 1;
   /* the compare: off, the whole picture is edited; on, only one side of the line at `split` (the left one, unless
      `compare_side = right`). SpatialHub's panel puts its own preview line here while it is over the game, with the edit
@@ -205,12 +231,16 @@ struct Plugin {
   double netSum = 0, netMax = 0, netMin = 1e9, netLast = 0, netAllSum = 0;
   long netN = 0, netRan = 0, netAllN = 0;
   double statusWritten = 0.0, lastRanAt = 0.0;
-  bool toldUsage = false, toldFormat = false, toldQueue = false, toldShape = false;
+  uint32_t lastStage = 0;   /* of the last hold the card ran: 0 before the upscaler · 1 after */
+  bool toldUsage = false, toldFormat = false, toldQueue = false, toldShape = false, toldGuided = false;
+  std::string lastRefusal;
+  double lastRecordedAt = 0.0;
+  bool wasHolding = false;
 
   /* a dump of one hold of each stage: SPATIALHUB_NEURAL_DUMP_AT=<hold>, or the file <state>/neural-dump */
   long dumpAt = -1;
-  bool dumpArmed[2] = {false, false};
-  Dump dumps[2];
+  int dumpArmed[2] = {0, 0};   /* holds of each stage still to dump */
+  Dump dumps[2 * kDumps];
   double dumpLooked = 0.0;
   int dumpsWritten = 0;
 
@@ -287,8 +317,10 @@ void freeBuffer(Plugin *p, Buffer *b) {
   *b = Buffer{};
 }
 void freeWork(Plugin *p, Work *w) {
-  for (NetSets &n : w->netSets)
+  for (NetSets &n : w->netSets) {
     if (n.pool) p->vk.DestroyDescriptorPool(p->dev, n.pool, nullptr);
+    freeImage(p, &n.history[0]), freeImage(p, &n.history[1]);
+  }
   w->netSets.clear();
   if (w->pool) p->vk.DestroyDescriptorPool(p->dev, w->pool, nullptr);
   freeImage(p, &w->in), freeImage(p, &w->out), freeImage(p, &w->motion);
@@ -304,7 +336,8 @@ Work *makeWork(Plugin *p, const Shape &s) {
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
             makeImage(p, &w->out, VK_FORMAT_R16G16B16A16_SFLOAT, s.extent,
                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
-            makeImage(p, &w->motion, VK_FORMAT_R16G16_SFLOAT, s.hasMotion ? s.extent : one, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
+            makeImage(p, &w->motion, VK_FORMAT_R16G16_SFLOAT, s.hasMotion ? s.extent : one,
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
             makeBuffer(p, &w->depth, (depthBytes + 3) & ~(VkDeviceSize)3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false) &&
             makeBuffer(p, &w->params, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
   if (ok) {
@@ -413,44 +446,58 @@ void transfer(Plugin *p, VkCommandBuffer cb, VkImage from, VkImageLayout fromLay
 }
 VkImageLayout layoutOf(const ShnImage &im) { return im.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : im.layout; }
 
-/* the network's two sets for this work and this size of the network: made once, never written again */
+/* what the network's passes use with one of its sizes: the two history images and the sets, made once and never written
+   again. The features and the answer are that size's buffers */
 NetSets *netSetsFor(Plugin *p, Work *w, const nrnet::Entry *e) {
   for (NetSets &n : w->netSets)
     if (n.serial == e->serial) return &n;
   NetSets n;
   n.serial = e->serial;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
-                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}};
+  const VkExtent2D size{e->width, e->height};
+  const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * 6},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 6},
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 6}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pi.maxSets = 2, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
-  if (p->vk.CreateDescriptorPool(p->dev, &pi, nullptr, &n.pool) != VK_SUCCESS) return nullptr;
-  const VkDescriptorSetLayout layouts[2] = {p->setLayout, p->setLayout};
-  VkDescriptorSet sets[2] = {};
+  pi.maxSets = 6, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
+  const VkDescriptorSetLayout layouts[6] = {p->setLayout, p->setLayout, p->setLayout, p->setLayout, p->setLayout, p->setLayout};
   VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ai.descriptorPool = n.pool, ai.descriptorSetCount = 2, ai.pSetLayouts = layouts;
-  if (p->vk.AllocateDescriptorSets(p->dev, &ai, sets) != VK_SUCCESS) {
-    p->vk.DestroyDescriptorPool(p->dev, n.pool, nullptr);
+  ai.descriptorSetCount = 6, ai.pSetLayouts = layouts;
+  bool ok = makeImage(p, &n.history[0], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) && makeImage(p, &n.history[1], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) &&
+            p->vk.CreateDescriptorPool(p->dev, &pi, nullptr, &n.pool) == VK_SUCCESS;
+  ai.descriptorPool = n.pool;
+  ok = ok && p->vk.AllocateDescriptorSets(p->dev, &ai, &n.sets[0][0]) == VK_SUCCESS;
+  if (!ok) {
+    if (n.pool) p->vk.DestroyDescriptorPool(p->dev, n.pool, nullptr);
+    freeImage(p, &n.history[0]), freeImage(p, &n.history[1]);
     return nullptr;
   }
-  n.pre = sets[0], n.post = sets[1];
   const VkDescriptorImageInfo in{p->sampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL}, out{VK_NULL_HANDLE, w->out.view, VK_IMAGE_LAYOUT_GENERAL},
       motion{p->sampler, w->motion.view, VK_IMAGE_LAYOUT_GENERAL}, inLinear{p->linearSampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorBufferInfo params{w->params.buffer, 0, VK_WHOLE_SIZE}, depth{w->depth.buffer, 0, VK_WHOLE_SIZE},
       features{e->features, 0, VK_WHOLE_SIZE}, answer{e->head, 0, VK_WHOLE_SIZE};
-  for (int k = 0; k < 2; k++) {
-    VkWriteDescriptorSet wr[7]{};
-    for (int i = 0; i < 7; i++)
-      wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, wr[i].dstSet = sets[k], wr[i].dstBinding = (uint32_t)i, wr[i].descriptorCount = 1;
-    wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[0].pImageInfo = &in;
-    wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[1].pImageInfo = &out;
-    wr[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wr[2].pBufferInfo = &params;
-    wr[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[3].pBufferInfo = &depth;
-    wr[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[4].pImageInfo = &motion;
-    wr[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[5].pBufferInfo = k ? &answer : &features;
-    wr[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[6].pImageInfo = &inLinear;
-    p->vk.UpdateDescriptorSets(p->dev, 7, wr, 0, nullptr);
+  for (int turn = 0; turn < 2; turn++) {
+    /* before the network and in the blend, the history read is the previous frame's and the blend writes the other;
+       back to the picture, what is read is what the blend has just written */
+    const VkDescriptorImageInfo read{p->linearSampler, n.history[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        written{p->linearSampler, n.history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL}, write{VK_NULL_HANDLE, n.history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        other{VK_NULL_HANDLE, n.history[turn].view, VK_IMAGE_LAYOUT_GENERAL};
+    for (int k = 0; k < 3; k++) {
+      VkWriteDescriptorSet wr[9]{};
+      for (int i = 0; i < 9; i++)
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, wr[i].dstSet = n.sets[turn][k], wr[i].dstBinding = (uint32_t)i, wr[i].descriptorCount = 1;
+      wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[0].pImageInfo = &in;
+      wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[1].pImageInfo = &out;
+      wr[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wr[2].pBufferInfo = &params;
+      wr[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[3].pBufferInfo = &depth;
+      wr[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[4].pImageInfo = &motion;
+      wr[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[5].pBufferInfo = k == 0 ? &features : &answer;
+      wr[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[6].pImageInfo = &inLinear;
+      wr[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[7].pImageInfo = k == 2 ? &written : &read;
+      wr[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[8].pImageInfo = k == 2 ? &other : &write;
+      p->vk.UpdateDescriptorSets(p->dev, 9, wr, 0, nullptr);
+    }
   }
   w->netSets.push_back(n);
   return &w->netSets.back();
@@ -559,17 +606,20 @@ void *create(const ShnHost *host, const ShnDeviceInfo *info) {
   si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   VkSamplerCreateInfo sl = si;
   sl.magFilter = sl.minFilter = VK_FILTER_LINEAR;
-  /* one layout for the three passes: 0 the held colour, 1 what the pass writes, 2 the parameters, 3 the depth, 4 the motion
-     vectors, 5 the network's features (before it) or its answer (after it), 6 the colour through a linear sampler */
+  /* one layout for every pass: 0 the held colour, 1 what the pass writes, 2 the parameters, 3 the depth, 4 the motion
+     vectors, 5 the network's features (before it) or its answer (after it), 6 the colour through a linear sampler, 7 the
+     history read, 8 the history written */
   const VkDescriptorSetLayoutBinding b[] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                                            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 7, li.pBindings = b;
+  li.bindingCount = 9, li.pBindings = b;
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = kSlots * 4;
@@ -580,8 +630,9 @@ void *create(const ShnHost *host, const ShnDeviceInfo *info) {
   if (ok) {
     p->pipeline = makePipeline(p.get(), kTestPassSpv, sizeof kTestPassSpv);
     p->prePipeline = makePipeline(p.get(), kNrPreSpv, sizeof kNrPreSpv);
+    p->blendPipeline = makePipeline(p.get(), kNrBlendSpv, sizeof kNrBlendSpv);
     p->postPipeline = makePipeline(p.get(), kNrPostSpv, sizeof kNrPostSpv);
-    ok = p->pipeline && p->prePipeline && p->postPipeline;
+    ok = p->pipeline && p->prePipeline && p->blendPipeline && p->postPipeline;
   }
   if (const char *e = std::getenv("SPATIALHUB_NEURAL_DUMP_AT")) p->dumpAt = std::atol(e);
   if (const char *e = std::getenv("SPATIALHUB_NEURAL_DUMP_DIR"); e && e[0]) p->dumpDir = e;
@@ -604,9 +655,9 @@ void destroyPlugin(void *self) {
   if (!p) return;
   p->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : p->works) freeWork(p, w.get());
-  for (Dump &d : p->dumps) freeBuffer(p, &d.in), freeBuffer(p, &d.out);
+  for (Dump &d : p->dumps) freeBuffer(p, &d.in), freeBuffer(p, &d.out), freeBuffer(p, &d.motion);
   if (p->queries) p->vk.DestroyQueryPool(p->dev, p->queries, nullptr);
-  for (VkPipeline pipeline : {p->pipeline, p->prePipeline, p->postPipeline})
+  for (VkPipeline pipeline : {p->pipeline, p->prePipeline, p->blendPipeline, p->postPipeline})
     if (pipeline) p->vk.DestroyPipeline(p->dev, pipeline, nullptr);
   if (p->layout) p->vk.DestroyPipelineLayout(p->dev, p->layout, nullptr);
   if (p->setLayout) p->vk.DestroyDescriptorSetLayout(p->dev, p->setLayout, nullptr);
@@ -635,6 +686,9 @@ void configure(void *self, const char *text) {
   Plugin *p = (Plugin *)self;
   p->enabled = true, p->debug = 1, p->split = 0.5f, p->compare = false, p->editRight = false;
   p->network = true, p->chain = false, p->autoMask = true, p->movingNoise = false, p->modelResolution = 1.0f, p->exposure = 1.0f, p->colorStrength = 1.0f;
+  p->history = true, p->motionUnits = 0, p->motionSign = 1.0f;
+  const bool wasAuto = p->autoPlacement;
+  p->autoPlacement = false;
   const auto preset = [&](int i) {
     const presets::Strength &k = presets::kStrengths[i];
     p->strengthPreset = i, p->intensity = k.intensity, p->localTone = k.localTone, p->localStructure = k.localStructure, p->skinStructure = k.skinStructure;
@@ -674,13 +728,21 @@ void configure(void *self, const char *text) {
     else if (k == "noise") p->movingNoise = v == "moving";
     else if (k == "exposure") p->exposure = number(v, 0.05f, 20.0f);
     else if (k == "color_strength") p->colorStrength = number(v, 0.0f, 1.0f);
+    else if (k == "history") p->history = yes(v);
+    else if (k == "motion_units") p->motionUnits = v == "output" ? 1 : v == "uv" ? 2 : v == "clip" ? 3 : 0;
+    else if (k == "motion_sign") p->motionSign = std::atof(v.c_str()) < 0.0 ? -1.0f : 1.0f;
+    /* the layer reads this line too: with `auto` it offers both stages and this plugin takes one */
+    else if (k == "placement") p->autoPlacement = v == "auto";
   }
+  if (p->autoPlacement != wasAuto) p->actingAfter = false, p->beforeMissed = 0, p->beforeOffered = 0;
   char line[64] = "compare off";
   if (p->compare) std::snprintf(line, sizeof line, "compare line at %.2f, the edit %s of it", p->split, p->editRight ? "right" : "left");
-  char pass[160];
+  char pass[260];
   if (p->network)
-    std::snprintf(pass, sizeof pass, "the network at %.0f %% of the picture, %s, exposure %.2f, %s noise", p->modelResolution * 100.0,
-                  p->chain ? "chained launches" : "barriers between launches", p->exposure, p->movingNoise ? "moving" : "still");
+    std::snprintf(pass, sizeof pass, "the network at %.0f %% of the picture, %s, exposure %.2f, %s%s", p->modelResolution * 100.0,
+                  p->chain ? "chained launches" : "barriers between launches", p->exposure,
+                  p->history ? "with its history" : p->movingNoise ? "no history, moving noise" : "no history, still noise",
+                  p->autoPlacement ? ", before the upscaler where it can be and after it where not" : "");
   else std::snprintf(pass, sizeof pass, "test pass %s", p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint");
   p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»", p->enabled ? "on" : "off", pass,
          line, presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure, presets::kStyles[p->style].name);
@@ -716,34 +778,69 @@ nrnet::Network *networkOf(Plugin *p) {
   return p->net.get();
 }
 
+/* the frame's colour cannot be held at all: said once per reason, counted */
+uint32_t refuse(Plugin *p, bool *told, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+uint32_t refuse(Plugin *p, bool *told, const char *fmt, ...) {
+  char why[300];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(why, sizeof why, fmt, ap);
+  va_end(ap);
+  p->refused++;
+  p->lastRefusal = why;
+  if (!*told) *told = true, p->log("refused: %s", why);
+  return SHN_RECORD_NOTHING;
+}
+
 uint32_t record(void *self, const ShnFrame *f) {
   Plugin *p = (Plugin *)self;
   if (!p->enabled || !f || f->struct_size < sizeof(ShnFrame) || f->color.image == VK_NULL_HANDLE) return SHN_RECORD_NOTHING;
   const uint32_t si = f->stage == SHN_STAGE_AFTER_UPSCALER ? 1 : 0;
   const VkCommandBuffer cb = f->command_buffer;
+
+  /* `placement = auto`: the layer offers both stages. After the upscaler nothing is done for an evaluate whose input
+     could be held before it; when that has not happened for a while (this mode gives no input to hold, or the hold is
+     refused), the work moves after the upscaler by itself, and back when the input can be held again */
+  if (p->autoPlacement && si == 1) {
+    if (p->beforeOffered == f->evaluate) return SHN_RECORD_NOTHING;
+    if (!p->actingAfter && ++p->beforeMissed >= 30) {
+      p->actingAfter = true;
+      if (p->beforeWhy.empty()) p->beforeWhy = "the layer found no input of the upscaler to hold in this mode";
+      p->log("placement: AFTER the upscaler by itself: before it is not possible now (%s)", p->beforeWhy.c_str());
+    }
+    if (!p->actingAfter) return SHN_RECORD_NOTHING;
+  }
+
   const VkImageUsageFlags both = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  if ((f->color.usage & both) != both || f->color.samples != VK_SAMPLE_COUNT_1_BIT) {
-    p->refused++;
-    if (!p->toldUsage) p->toldUsage = true, p->log("refused: the game's colour (format %d, usage 0x%x, %d samples) cannot be copied both ways", (int)f->color.format,
-                                                   (unsigned)f->color.usage, (int)f->color.samples);
-    return SHN_RECORD_NOTHING;
+  uint32_t no = 0;
+  bool refusedNow = true;
+  if ((f->color.usage & both) != both || f->color.samples != VK_SAMPLE_COUNT_1_BIT)
+    no = refuse(p, &p->toldUsage, "the game's colour (format %d, usage 0x%x, %d samples) cannot be copied both ways", (int)f->color.format, (unsigned)f->color.usage,
+                (int)f->color.samples);
+  else if (f->color.format != VK_FORMAT_R16G16B16A16_SFLOAT && f->queue_flags && !(f->queue_flags & VK_QUEUE_GRAPHICS_BIT))
+    /* a blit converts, and wants a queue that draws and a format that takes it */
+    no = refuse(p, &p->toldQueue, "the colour is format %d and this command buffer's queue cannot blit", (int)f->color.format);
+  else if (f->color.format != VK_FORMAT_R16G16B16A16_SFLOAT && !formatHas(p, f->color.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+    no = refuse(p, &p->toldFormat, "the card cannot blit to and from the colour's format %d", (int)f->color.format);
+  else if (p->autoPlacement && si == 0 && (f->flags & SHN_FRAME_GUIDED))
+    /* Ray Reconstruction's colour input is the noisy frame: a network must not see it. Only where there is an «after» to go to */
+    no = refuse(p, &p->toldGuided, "the upscaler reads guide images with its input, as Ray Reconstruction does: its input is not a finished picture");
+  else refusedNow = false;
+  if (refusedNow) {
+    if (si == 0) p->beforeWhy = p->lastRefusal;
+    return no;
   }
   const bool sameFormat = f->color.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-  if (!sameFormat) {
-    /* a blit converts, and wants a queue that draws and a format that takes it */
-    if (f->queue_flags && !(f->queue_flags & VK_QUEUE_GRAPHICS_BIT)) {
-      p->refused++;
-      if (!p->toldQueue) p->toldQueue = true, p->log("refused: the colour is format %d and this command buffer's queue cannot blit", (int)f->color.format);
-      return SHN_RECORD_NOTHING;
-    }
-    if (!formatHas(p, f->color.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
-      p->refused++;
-      if (!p->toldFormat) p->toldFormat = true, p->log("refused: the card cannot blit to and from the colour's format %d", (int)f->color.format);
-      return SHN_RECORD_NOTHING;
-    }
+  if (si == 0) {
+    /* this evaluate's input can be held: nothing is done after it, whether the network is ready or not */
+    p->beforeOffered = f->evaluate, p->beforeMissed = 0;
+    if (p->actingAfter) p->actingAfter = false, p->beforeWhy.clear(), p->log("placement: BEFORE the upscaler again: its input can be held");
   }
   Shape s;
   s.stage = f->stage, s.format = f->color.format, s.extent = f->color.extent;
+  s.hasMotion = f->motion.image != VK_NULL_HANDLE && (f->motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && f->motion.samples == VK_SAMPLE_COUNT_1_BIT &&
+                (!f->queue_flags || (f->queue_flags & VK_QUEUE_GRAPHICS_BIT)) && formatHas(p, f->motion.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                f->motion.extent.width > 1;
 
   /* the network, when this size of it is ready. Until then, and whenever it cannot run, the frame goes on as the game drew it */
   nrnet::Entry *entry = nullptr;
@@ -766,14 +863,12 @@ uint32_t record(void *self, const ShnFrame *f) {
     }
     p->netSaid.clear(), p->toldWaiting = false;
     p->netSize[0] = vw, p->netSize[1] = vh;
+    if (!p->history) s.hasMotion = false;   /* the vectors are only held for the history */
   } else {
-    /* the test pass shows the depth and the motion vectors too */
+    /* the test pass shows the depth too */
     const bool depthOk = f->depth.image != VK_NULL_HANDLE && (f->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && f->depth.samples == VK_SAMPLE_COUNT_1_BIT &&
                          depthModeOf(f->depth.format) != 0;
     if (depthOk) s.depthMode = depthModeOf(f->depth.format), s.depthExtent = f->depth.extent;
-    s.hasMotion = f->motion.image != VK_NULL_HANDLE && (f->motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && f->motion.samples == VK_SAMPLE_COUNT_1_BIT &&
-                  (!f->queue_flags || (f->queue_flags & VK_QUEUE_GRAPHICS_BIT)) && formatHas(p, f->motion.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                  f->motion.extent.width > 1;
   }
   Work *w = workFor(p, s);
   if (!w) return SHN_RECORD_NOTHING;
@@ -782,35 +877,64 @@ uint32_t record(void *self, const ShnFrame *f) {
   if (!p->toldShape || w->usedFrame == 0) {
     p->toldShape = true;
     if (entry)
-      p->log("%s the upscaler: colour %ux%u format %d (%s) · the network on %ux%u of it", si ? "after" : "before", s.extent.width, s.extent.height, (int)s.format,
-             sameFormat ? "copied" : "blitted to RGBA16F and back", entry->width, entry->height);
+      p->log("%s the upscaler: colour %ux%u format %d (%s) · the network on %ux%u of it · motion vectors %s", si ? "after" : "before", s.extent.width,
+             s.extent.height, (int)s.format, sameFormat ? "copied" : "blitted to RGBA16F and back", entry->width, entry->height,
+             s.hasMotion ? "held for its history" : p->history ? "none: no history" : "not held");
     else
       p->log("%s the upscaler: colour %ux%u format %d (%s) · depth %s · motion vectors %s", si ? "after" : "before", s.extent.width, s.extent.height, (int)s.format,
              sameFormat ? "copied" : "blitted to RGBA16F and back", s.depthMode ? "held" : "none", s.hasMotion ? "held" : "none");
   }
-  w->usedFrame = f->frame + 1, w->usedAt = now();
-  if (entry) entry->usedFrame = f->frame + 1, entry->usedAt = w->usedAt;
+  const double t = now();
+  w->usedFrame = f->frame + 1, w->usedAt = t;
+  if (entry) entry->usedFrame = f->frame + 1, entry->usedAt = t;
 
   const uint64_t hold = ++p->holds;
   const uint32_t slot = (uint32_t)(hold % kSlots);
   if (p->slots[slot].pending) p->lost++;   /* its command buffer never ran, or 64 holds later it still has not */
   p->slots[slot] = {true, entry != nullptr, si, hold};
+  p->lastRecordedAt = t;
+
+  /* the stored vector times this is the step to where the pixel was, in parts of the picture */
+  float motionScale[2] = {0.0f, 0.0f};
+  if (s.hasMotion) {
+    if (f->flags & SHN_FRAME_MOTION_SCALE) {   /* the game's own word: stored times this is render pixels */
+      motionScale[0] = f->motion_scale[0] / (float)std::max(1u, f->render_extent.width ? f->render_extent.width : s.extent.width);
+      motionScale[1] = f->motion_scale[1] / (float)std::max(1u, f->render_extent.height ? f->render_extent.height : s.extent.height);
+    } else if (p->motionUnits == 1) {
+      motionScale[0] = 1.0f / (float)f->motion.extent.width, motionScale[1] = 1.0f / (float)f->motion.extent.height;
+    } else if (p->motionUnits == 2) {
+      motionScale[0] = motionScale[1] = 1.0f;
+    } else if (p->motionUnits == 3) {
+      motionScale[0] = 0.5f, motionScale[1] = -0.5f;
+    } else {
+      const VkExtent2D render = f->render_extent.width ? f->render_extent : s.extent;
+      motionScale[0] = 1.0f / (float)render.width, motionScale[1] = 1.0f / (float)render.height;
+    }
+    motionScale[0] *= p->motionSign, motionScale[1] *= p->motionSign;
+  }
 
   /* a dump of this hold? */
-  Dump &dump = p->dumps[si];
-  bool dumping = false;
-  if (!dump.pending && (p->dumpArmed[si] || (p->dumpAt >= 0 && p->held[si] == p->dumpAt))) {
-    freeBuffer(p, &dump.in), freeBuffer(p, &dump.out);
-    const VkDeviceSize bytes = (VkDeviceSize)s.extent.width * s.extent.height * 8;
-    if (makeBuffer(p, &dump.in, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) && makeBuffer(p, &dump.out, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
-      dumping = true;
-      dump.pending = true, dump.stage = f->stage, dump.slot = slot, dump.hold = hold, dump.extent = s.extent, dump.format = s.format, dump.at = now();
+  Dump *dump = nullptr;
+  if (p->dumpArmed[si] > 0 || (p->dumpAt >= 0 && p->held[si] == p->dumpAt)) {
+    for (int k = 0; k < kDumps && !dump; k++)
+      if (!p->dumps[si * kDumps + k].pending) dump = &p->dumps[si * kDumps + k];
+    if (dump) {
+      freeBuffer(p, &dump->in), freeBuffer(p, &dump->out), freeBuffer(p, &dump->motion);
+      const VkDeviceSize pixels = (VkDeviceSize)s.extent.width * s.extent.height;
+      if (makeBuffer(p, &dump->in, pixels * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) && makeBuffer(p, &dump->out, pixels * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) &&
+          (!s.hasMotion || makeBuffer(p, &dump->motion, pixels * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))) {
+        dump->pending = true, dump->stage = f->stage, dump->slot = slot, dump->hold = hold, dump->extent = s.extent, dump->format = s.format, dump->at = t;
+        dump->hasMotion = s.hasMotion, dump->motionScale[0] = motionScale[0], dump->motionScale[1] = motionScale[1];
+      } else {
+        dump = nullptr;
+      }
     }
-    p->dumpArmed[si] = false;
+    if (p->dumpArmed[si] > 0) p->dumpArmed[si]--;
   }
 
   const VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kCopy = VK_PIPELINE_STAGE_TRANSFER_BIT, kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
   const VkPipelineStageFlagBits kDone = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+  const VkAccessFlags kReadWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   p->vk.CmdResetQueryPool(cb, p->queries, slot * 4, 4);
   p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * 4);
   /* whatever wrote the game's images has finished */
@@ -834,34 +958,52 @@ uint32_t record(void *self, const ShnFrame *f) {
   /* compare off: the line at the right edge with the edit on its left, which is the whole picture */
   params.split = p->compare ? p->split : 1.0f, params.side = p->compare && p->editRight ? 1.0f : 0.0f;
   params.white = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 2.0f : 1.0f;
+  uint32_t turn = 0;
   if (entry) {
+    /* the history holds the previous frame's answer only if the previous evaluate was held here too, a moment ago */
+    const bool follows = !sets->fresh && f->evaluate > sets->lastEvaluate && f->evaluate - sets->lastEvaluate <= 4 && t - sets->lastAt < 0.25;
+    const bool useHistory = p->history && s.hasMotion && follows && !(f->flags & SHN_FRAME_RESET);
+    turn = sets->turn;
     params.fullWidth = entry->fullWidth, params.fullHeight = entry->fullHeight, params.validWidth = entry->width, params.validHeight = entry->height;
-    /* without a history every frame is a first frame: the same noise each time keeps what the network invents still */
-    params.seed = p->movingNoise ? (uint32_t)hold : 0u;
+    /* with a history the noise is new every frame, as the network's own runtime has it; without one every frame is a
+       first frame, and the same noise each time keeps what the network invents still */
+    params.seed = p->history && s.hasMotion ? (uint32_t)hold : p->movingNoise ? (uint32_t)hold : 0u;
     params.autoMask = p->autoMask ? 1.0f : 0.0f;
     params.paperWhite = 1.0f / p->exposure, params.colorStrength = p->colorStrength;
     params.intensity = p->intensity, params.localTone = p->localTone, params.localStructure = p->localStructure, params.skinStructure = p->skinStructure;
     params.style = (float)p->style;
     params.scaled = entry->width != s.extent.width || entry->height != s.extent.height ? 1u : 0u;
+    params.historyValid = useHistory ? 1u : 0u;
+    params.blendScale = p->net->blendScale();
+    params.motionScaleX = motionScale[0], params.motionScaleY = motionScale[1];
+    (useHistory ? p->historyHolds : p->freshHolds)++;
   }
   p->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
   if (entry) {
     /* the weights, the first time (and whatever a new size made): copies in this same command buffer, before anything reads them */
     if (p->net->flush(cb)) p->uploadHold = hold, p->uploadRan = false;
-    sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+    if (sets->fresh) fresh(p, cb, sets->history[0].image), fresh(p, cb, sets->history[1].image), sets->fresh = false;
+    sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
     p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->prePipeline);
-    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &sets->pre, 0, nullptr);
+    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &sets->sets[turn][0], 0, nullptr);
     p->vk.CmdDispatch(cb, (entry->fullWidth + 7) / 8, (entry->fullHeight + 7) / 8, 1);
-    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
     p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * 4 + 1);
     p->net->play(entry, cb);
-    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
     p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * 4 + 2);
+    /* the answer on the proxy, with the history: the next frame's history */
+    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->blendPipeline);
+    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
+    p->vk.CmdDispatch(cb, (entry->width + 7) / 8, (entry->height + 7) / 8, 1);
+    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+    /* and back to the game's picture */
     p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->postPipeline);
-    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &sets->post, 0, nullptr);
+    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &sets->sets[turn][2], 0, nullptr);
     p->vk.CmdDispatch(cb, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
+    sets->turn = 1 - turn, sets->lastEvaluate = f->evaluate, sets->lastAt = t;
   } else {
-    sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+    sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
     p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * 4 + 1);
     p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * 4 + 2);
     p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
@@ -871,12 +1013,13 @@ uint32_t record(void *self, const ShnFrame *f) {
   sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
   /* back over the game's colour, in place */
   transfer(p, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, f->color.image, layoutOf(f->color), f->color.format, s.extent, s.extent);
-  if (dumping) {
+  if (dump) {
     VkBufferImageCopy r{};
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.imageExtent = {s.extent.width, s.extent.height, 1};
-    p->vk.CmdCopyImageToBuffer(cb, w->in.image, VK_IMAGE_LAYOUT_GENERAL, dump.in.buffer, 1, &r);
-    p->vk.CmdCopyImageToBuffer(cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, dump.out.buffer, 1, &r);
+    p->vk.CmdCopyImageToBuffer(cb, w->in.image, VK_IMAGE_LAYOUT_GENERAL, dump->in.buffer, 1, &r);
+    p->vk.CmdCopyImageToBuffer(cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, dump->out.buffer, 1, &r);
+    if (dump->hasMotion) p->vk.CmdCopyImageToBuffer(cb, w->motion.image, VK_IMAGE_LAYOUT_GENERAL, dump->motion.buffer, 1, &r);
   }
   /* and what comes next, the upscaler's kernels first, sees it */
   sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kAll, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -891,16 +1034,19 @@ void writeDump(Plugin *p, Dump &d) {
            (unsigned long long)d.hold);
   const size_t bytes = (size_t)d.extent.width * d.extent.height * 8;
   bool ok = true;
-  for (int k = 0; k < 2; k++) {
-    const std::string path = std::string(base) + (k ? "-out.rgba16f" : "-in.rgba16f");
+  for (int k = 0; k < 3; k++) {
+    if (k == 2 && !d.hasMotion) break;
+    const std::string path = std::string(base) + (k == 2 ? "-motion.rg16f" : k ? "-out.rgba16f" : "-in.rgba16f");
     FILE *f = fopen(path.c_str(), "wb");
-    ok = ok && f && fwrite(k ? d.out.mapped : d.in.mapped, 1, bytes, f) == bytes;
+    const size_t n = k == 2 ? bytes / 2 : bytes;
+    ok = ok && f && fwrite(k == 2 ? d.motion.mapped : k ? d.out.mapped : d.in.mapped, 1, n, f) == n;
     if (f) fclose(f);
   }
   if (FILE *f = fopen((std::string(base) + ".json").c_str(), "w")) {
     fprintf(f, "{\"format\": \"spatialhub-neural-dump\", \"version\": 1, \"stage\": \"%s\", \"hold\": %llu, \"width\": %u, \"height\": %u, "
-               "\"game_format\": %d, \"files\": {\"in\": \"in.rgba16f\", \"out\": \"out.rgba16f\"}}\n",
-            d.stage == SHN_STAGE_AFTER_UPSCALER ? "after" : "before", (unsigned long long)d.hold, d.extent.width, d.extent.height, (int)d.format);
+               "\"game_format\": %d, \"motion\": %s, \"motion_scale\": [%g, %g], \"files\": {\"in\": \"in.rgba16f\", \"out\": \"out.rgba16f\"}}\n",
+            d.stage == SHN_STAGE_AFTER_UPSCALER ? "after" : "before", (unsigned long long)d.hold, d.extent.width, d.extent.height, (int)d.format,
+            d.hasMotion ? "true" : "false", (double)d.motionScale[0], (double)d.motionScale[1]);
     fclose(f);
   }
   p->dumpsWritten++;
@@ -912,8 +1058,7 @@ void writeDump(Plugin *p, Dump &d) {
    `key = value` lines in the layer's folder, written whole and renamed into place, once a second. `holding` is the word
    that matters for a switch: 1 while this plugin edits the game's frames, 0 when it has stopped */
 void writeStatus(Plugin *p, bool closing) {
-  const double t = now();
-  const bool holding = !closing && p->enabled && t - p->lastRanAt < 1.5;
+  const bool holding = !closing && p->wasHolding;
   char path[600], tmp[620];
   snprintf(path, sizeof path, "%s/neural-status-%d", p->stateDir.c_str(), (int)getpid());
   snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -928,10 +1073,12 @@ void writeStatus(Plugin *p, bool closing) {
     else net = "ready";
   }
   fprintf(f, "pid = %d\napp = %s\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\nenabled = %d\nholding = %d\npass = %s\nnetwork = %s\nreason = %s\n"
-             "network_size = %ux%u\nnetwork_ms = %.3f\nhold_ms = %.3f\nheld = %ld\nran = %ld\nskipped = %ld\n",
+             "network_size = %ux%u\nnetwork_ms = %.3f\nhold_ms = %.3f\nheld = %ld\nran = %ld\nskipped = %ld\nplacement = %s\nplacement_now = %s\n"
+             "placement_reason = %s\nhistory = %d\n",
           (int)getpid(), p->appId.c_str(), p->deviceName.c_str(), closing ? 1 : 0, p->enabled ? 1 : 0, holding ? 1 : 0, p->network ? "network" : "test", net.c_str(),
-          why.c_str(), p->netSize[0], p->netSize[1], p->netLast, p->gpuLast[0] > 0.0 ? p->gpuLast[0] : p->gpuLast[1], p->held[0] + p->held[1],
-          p->ran[0] + p->ran[1], p->netSkipped);
+          why.c_str(), p->netSize[0], p->netSize[1], p->netLast, p->lastStage ? p->gpuLast[1] : p->gpuLast[0], p->held[0] + p->held[1],
+          p->ran[0] + p->ran[1], p->netSkipped, p->autoPlacement ? "auto" : "fixed", p->lastStage ? "after" : "before",
+          p->autoPlacement && p->actingAfter ? p->beforeWhy.c_str() : "", p->history && p->historyHolds > 0 ? 1 : 0);
   fclose(f);
   rename(tmp, path);
 }
@@ -950,7 +1097,7 @@ void present(void *self, uint64_t frame) {
     s.pending = false;
     const double ms = (double)(v[6] - v[0]) * p->nsPerTick * 1e-6;
     p->ran[s.stage]++;
-    p->lastRanAt = t;
+    p->lastRanAt = t, p->lastStage = s.stage;
     p->gpuSum[s.stage] += ms, p->gpuN[s.stage]++, p->gpuMax[s.stage] = std::max(p->gpuMax[s.stage], ms);
     p->gpuLast[s.stage] = ms;
     if (s.network) {
@@ -967,6 +1114,13 @@ void present(void *self, uint64_t frame) {
         d.pending = false;   /* its buffers are freed with the next dump, or at the end */
       }
   }
+  /* «holding»: this plugin has work in a command buffer that has not run, or recorded some a moment ago. Whoever switches
+     renderers while the game runs waits for this to be 0 before the other one is switched on */
+  bool pending = false;
+  for (uint32_t i = 0; i < kSlots; i++) pending = pending || p->slots[i].pending;
+  const bool holding = p->enabled && (pending || t - p->lastRecordedAt < 0.12);
+  const bool flipped = holding != p->wasHolding;
+  p->wasHolding = holding;
   if (p->net) {
     p->net->present(frame, p->uploadRan);
     p->uploadRan = false;
@@ -981,14 +1135,21 @@ void present(void *self, uint64_t frame) {
       d.pending = false;
       p->log("the dump of hold %llu was dropped: its command buffer did not run within 10 s", (unsigned long long)d.hold);
     }
-  if (t - p->statusWritten >= 1.0) p->statusWritten = t, writeStatus(p, false);
+  if (flipped || t - p->statusWritten >= 1.0) p->statusWritten = t, writeStatus(p, false);
   if (t - p->dumpLooked >= 1.0) {
     p->dumpLooked = t;
     const std::string trigger = p->stateDir + "/neural-dump";
     if (access(trigger.c_str(), F_OK) == 0) {
+      /* the file may say how many holds in a row (for looking at two frames that follow each other) */
+      int count = 1;
+      if (FILE *f = fopen(trigger.c_str(), "r")) {
+        if (fscanf(f, "%d", &count) != 1) count = 1;
+        fclose(f);
+      }
+      count = std::max(1, std::min(kDumps, count));
       unlink(trigger.c_str());
-      p->dumpArmed[0] = p->dumpArmed[1] = true;
-      p->log("dump asked for (%s): the next hold of each stage", trigger.c_str());
+      p->dumpArmed[0] = p->dumpArmed[1] = count;
+      p->log("dump asked for (%s): the next %d hold(s) of each stage", trigger.c_str(), count);
     }
     /* what no frame has used for a long while (another render size) goes; never anything a command buffer may still use */
     for (size_t i = 0; i < p->works.size();) {
@@ -1005,14 +1166,18 @@ void present(void *self, uint64_t frame) {
 
 int status(void *self, char *out, size_t size) {
   Plugin *p = (Plugin *)self;
-  char net[420] = "network: off (the test pass)";
+  char net[700] = "network: off (the test pass)";
   if (p->network) {
     if (!p->netOff.empty()) snprintf(net, sizeof net, "network: unavailable (%s)", p->netOff.c_str());
     else if (!p->net) snprintf(net, sizeof net, "network: not asked for yet");
     else if (p->net->failed()) snprintf(net, sizeof net, "network: failed (%s)", p->net->failure().c_str());
     else
-      snprintf(net, sizeof net, "network: %s · ran in %ld holds, on the GPU mean %.2f ms, min %.2f, max %.2f · untouched while not ready %ld", p->net->said().c_str(),
-               p->netN, p->netN ? p->netSum / (double)p->netN : 0.0, p->netN ? p->netMin : 0.0, p->netMax, p->netSkipped);
+      snprintf(net, sizeof net,
+               "network: %s · ran in %ld holds, on the GPU mean %.2f ms, min %.2f, max %.2f · with its history %ld, without %ld · untouched while not ready %ld%s%s",
+               p->net->said().c_str(), p->netN, p->netN ? p->netSum / (double)p->netN : 0.0, p->netN ? p->netMin : 0.0, p->netMax, p->historyHolds, p->freshHolds,
+               p->netSkipped, p->autoPlacement ? (p->actingAfter ? " · placement auto: AFTER the upscaler: " : " · placement auto: before the upscaler") : "",
+               p->autoPlacement && p->actingAfter ? p->beforeWhy.c_str() : "");
+  p->historyHolds = p->freshHolds = 0;
   }
   const int n = snprintf(out, size,
                          "plugin: held before %ld (the card ran %ld; hold on the GPU mean %.3f ms, max %.3f ms), after %ld (ran %ld; mean %.3f ms, max %.3f ms) · "
