@@ -5,7 +5,7 @@
 
        schema = 1                      this file's version; the plugin refuses a newer one
        name = <name>
-       format = extraction | lora | canonical
+       format = extraction | lora | canonical | logical
        source = <where it came from: a page, or «imported from <file>»>
        author = <who made it, when known>
        licence = <its terms, as its author gives them>
@@ -27,6 +27,9 @@
      - a CANONICAL model (musubi's model.safetensors with its model_config.json beside it: a full fine-tune, or a merged model):
        every canonical tensor put back into its record, starting from the official extraction's bytes for what the canonical
        form leaves out (padding). Native storage is copied byte for byte; FP32 storage is rounded to the record's own type.
+     - MLX-DLSS's LOGICAL weights (a .safetensors whose metadata says format = dlssnr-logical-v*, as Bambushu's «Neural
+       Re-Detailer» fine-tune is published): its 649 tensors put back into their records (importLogical), matrices rounded to
+       E4M3, f16 and f32 fields copied.
    A repacked nvngx_dlssnr.dll is not read: the inside of its weights resource is not documented.
 
    Commands (one line of output per fact, `key = value`; exit status 0 when it went well):
@@ -35,15 +38,18 @@
      import <path> [--name N] [--training T] [--source S] [--author A] [--licence L] [--multiplier M]
      remove <name> [--yes]       a model of the user's; `official` (the extraction the plugin keeps) needs --yes
      index                       the curated list (models/index.conf next to this program)
-     download <id>               an entry of that list that holds no NVIDIA weights: fetched with curl, its SHA-256 checked,
-                                 then imported
+     download <id> [--accept]    an entry of that list: fetched with curl from its author's own address, its SHA-256 checked,
+                                 then imported. An entry that holds a derivative of NVIDIA's weights (`download = notice`) is
+                                 fetched only with --accept: the panel passes it once the user has read its notice
      layout                      the network's weight matrices as this program places them (for checking against a reference) */
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -726,6 +732,232 @@ Conf importCanonical(const std::string &file, const std::string &configPath, con
   return c;
 }
 
+/* ---------- MLX-DLSS's «logical» weights (format dlssnr-logical-v*) ----------
+   MLX-DLSS (github.com/iamwavecut/MLX-DLSS, Apache-2.0) decodes the extraction's packed records into ordinary tensors: K-by-N
+   matrices (output = input @ weight) and f16/f32 vectors, 649 of them, named `blockN.layerM.<field>`; its fine-tunes (Bambushu's
+   «Neural Re-Detailer») are published that way, in f16. Written from the facts its unpacker states (tools/unpack_dlssnr_weights.py,
+   read for them, no code of it here): which field sits at which byte of a record, and how its matrices, f16 fragment matrices and
+   attention biases are ordered. Each logical element is put back into its packed place, starting from the official extraction's
+   bytes (the padding); matrices are rounded to E4M3 (nearest, ties to even; beyond 448 refused), f16 and f32 fields copied.
+   PROVEN (docs/MODELS.md): tests/mlx_logical.py, a decoder of its own written the other way round (gathering), reads every one of
+   the 649 tensors of the imported model back equal to the file's, and the official extraction decodes to the file's names and
+   shapes with every tensor correlated above 0.995 with the fine-tune's. */
+namespace logical {
+enum Kind { E4, F16, F32 };
+struct Field {
+  std::string name;
+  Kind kind = E4;
+  std::vector<int64_t> shape;
+  std::function<uint32_t(size_t)> at;   /* the byte in the record of the field's element i (row-major over `shape`) */
+};
+constexpr uint32_t kRowSource16[16] = {0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15};
+/* the byte of logical [k][n] of a K-by-N E4M3 matrix: QMMA B fragments in 32x32 tiles, k-major, or by 128 columns first */
+uint32_t qmma(uint32_t k, uint32_t n, uint32_t K, uint32_t N, bool n128) {
+  const uint32_t kf = k - k % 16 + kRowSource16[k % 16], kt = kf / 32, ki = kf % 32, nt = n / 32, ni = n % 32;
+  const uint32_t tig = (ki % 16) / 4, e = ki % 4 + (ki >= 16 ? 4 : 0), group = ni % 8, t = ni / 8;
+  const uint32_t within = e + 8 * (t % 2) + 16 * (group * 4 + tig) + 512 * (t / 2);
+  const uint32_t tile = n128 ? ((nt / 4) * (K / 32) + kt) * 4 + nt % 4 : kt * (N / 32) + nt;
+  return tile * 1024 + within;
+}
+/* the half of logical [k][n] of a 16-by-N f16 matrix (HMMA.16816 B fragments) */
+uint32_t hmma(uint32_t k, uint32_t n) {
+  const uint32_t nn = n % 16, lane = (nn % 8) * 4 + (k % 8) / 2, el = (nn / 8) * 4 + (k & 1) + (k >= 8 ? 2 : 0);
+  return (n / 16) * 256 + lane * 8 + el;
+}
+struct Builder {
+  std::vector<Field> fields;
+  std::string prefix;
+  void add(const std::string &n, Kind k, std::vector<int64_t> shape, std::function<uint32_t(size_t)> at) { fields.push_back({prefix + n, k, std::move(shape), std::move(at)}); }
+  void matrix(const std::string &n, uint32_t off, uint32_t K, uint32_t N) {
+    add(n, E4, {K, N}, [=](size_t i) { return off + qmma((uint32_t)(i / N), (uint32_t)(i % N), K, N, false); });
+  }
+  /* a qkv whose columns MLX-DLSS reorders from head-interleaved (head, q|k|v, channel) to (q|k|v, head, channel) */
+  void qkv(const std::string &n, uint32_t off, uint32_t C, uint32_t heads) {
+    const uint32_t hc = C / heads;
+    add(n, E4, {C, 3 * C}, [=](size_t i) {
+      const uint32_t c = (uint32_t)(i / (3 * C)), col = (uint32_t)(i % (3 * C)), t = col / C, h = (col % C) / hc, d = col % hc;
+      return off + qmma(c, (h * 3 + t) * hc + d, C, 3 * C, false);
+    });
+  }
+  void halves(const std::string &n, uint32_t off, std::vector<int64_t> shape) { add(n, F16, std::move(shape), [=](size_t i) { return off + (uint32_t)i * 2; }); }
+  void f16(const std::string &n, uint32_t off, uint32_t count) { halves(n, off, {count}); }
+  void f32(const std::string &n, uint32_t off, uint32_t count) { add(n, F32, {count}, [=](size_t i) { return off + (uint32_t)i * 4; }); }
+};
+struct Contract {
+  uint32_t C = 0, hidden = 0, heads = 0;
+};
+/* the window blocks: channels, FFN width, heads */
+bool contractOf(int b, Contract *c) {
+  if ((b >= 0 && b <= 4) || (b >= 66 && b <= 70)) *c = {32, 128, 1};
+  else if ((b >= 5 && b <= 8) || (b >= 62 && b <= 65)) *c = {64, 224, 2};
+  else if ((b >= 9 && b <= 14) || (b >= 56 && b <= 61)) *c = {128, 384, 4};
+  else if ((b >= 15 && b <= 22) || (b >= 48 && b <= 55)) *c = {256, 704, 8};
+  else return false;
+  return true;
+}
+void window(Builder &f, int block, const Contract &k) {
+  const uint32_t C = k.C, hidden = k.hidden, heads = k.heads;
+  const bool down = block == 4 || block == 8 || block == 14 || block == 22, up = block == 48 || block == 56 || block == 62 || block == 66;
+  uint32_t off = 0;
+  if (C >= 64) {
+    /* the experts' expansion and their branch projections share one matrix of C rows and 4C+128 columns, by 128 columns first */
+    const uint32_t G = C / 32, N = 4 * C + 128;
+    f.add("ffn_expand_weight", E4, {G, 4, G, 32, 32}, [=](size_t i) {
+      const uint32_t b = i % 32, a = (i / 32) % 32, in = (uint32_t)(i / 1024) % G, branch = (uint32_t)(i / (1024 * G)) % 4, head = (uint32_t)(i / (4096 * G));
+      return qmma(in * 32 + a, (head * 4 + branch) * 32 + b, C, N, true);
+    });
+    f.add("ffn_branch_projection_weight", E4, {G, 4, 32, 32}, [=](size_t i) {
+      const uint32_t b = i % 32, a = (i / 32) % 32, branch = (uint32_t)(i / 1024) % 4, head = (uint32_t)(i / 4096);
+      return qmma(head * 32 + a, (4 * G + branch) * 32 + b, C, N, true);
+    });
+    off = C * N;
+    f.matrix("ffn_output_projection_weight", off, C, C);
+    off += C * C;
+  } else {
+    f.matrix("weight1", 0, C, hidden);
+    off = C * hidden;
+    f.matrix("weight2", off, hidden, C);
+    off += hidden * C;
+  }
+  if (up) f.matrix("weight0", off, 2 * C, C), off += 2 * C * C;
+  if (!up || C == 32) off += 16;
+  if (block == 0) {
+    const uint32_t at = off;
+    f.add("input_adapter_weight", F16, {16, C}, [=](size_t i) { return at + hmma((uint32_t)(i / C), (uint32_t)(i % C)) * 2; });
+    off += 16 * C * 2;
+    f.f16("ffn_cos_skip", off, C);
+    off += C * 2 + 16;
+  } else {
+    f.f16("ffn_cos_skip", off, C);
+    off += C * 2;
+  }
+  if (block == 0) {
+  } else if (up) {
+    if (C == 32) off += 16;
+    f.f16("sin", off, C);
+    off += C * 2;
+  } else if (block == 70) {
+    f.f16("inp_merge_sin", off, C);
+    f.f16("inp_merge_cos", off + C * 2, C);
+    off += C * 4;
+  } else {
+    off += 16;
+  }
+  if (C >= 64) f.qkv("qkv_weight", off, C, heads);
+  else f.matrix("qkv_weight", off, C, 3 * C);
+  off += 3 * C * C;
+  if (C >= 64) {
+    const uint32_t at = off;
+    f.add("attn_bias", F16, {heads, 64, 64}, [=](size_t i) { return at + priorHalf((uint32_t)(i / 4096), (uint32_t)(i / 64) % 64, (uint32_t)(i % 64)) * 2; });
+  } else {
+    f.halves("attn_bias", off, {heads, 64, 64});
+  }
+  off += heads * 4096 * 2;
+  f.f32("attn_scale", off, heads);
+  off = alignUp(off + heads * 4, 16);
+  f.matrix("projection_weight", off, C, C);
+  off += C * C;
+  f.f16("attn_cos_skip", off, C);
+  off += C * 2;
+  if (down) {
+    f.matrix("weight0", off, C, 2 * C);
+  } else if (block == 70) {
+    off += 16;
+    for (const char *n : {"out_gain", "out_conv_weight"}) {   /* 16x16 fragments of which the first 4 output columns are used */
+      const uint32_t at = off;
+      f.add(n, F16, {16, 4}, [=](size_t i) { return at + hmma((uint32_t)(i / 4), (uint32_t)(i % 4)) * 2; });
+      off += 512;
+    }
+  }
+}
+/* the fields of one record of the extraction */
+std::vector<Field> fieldsOf(const Record &r) {
+  Builder f;
+  const int b = (int)r.block, l = (int)r.layer;
+  f.prefix = "block" + std::to_string(b) + ".layer" + std::to_string(l) + ".";
+  Contract k;
+  if (r.parameter == "blend_scale") {
+    f.f16("blend_scale", 0, 1);
+  } else if (r.parameter != "layer") {
+  } else if (l == 0 && contractOf(b, &k)) {
+    window(f, b, k);
+  } else if ((b >= 23 && b <= 30) || (b >= 40 && b <= 47)) {
+    if (l == 0) {
+      f.matrix("first_projection_weight", 0, 512, 512);
+      f.add("group_expand_weight", E4, {8, 64, 256}, [](size_t i) { return 262144 + (uint32_t)(i / 16384) * 16384 + qmma((uint32_t)(i % 16384) / 256, (uint32_t)(i % 256), 64, 256, false); });
+      f.add("group_project_weight", E4, {8, 256, 64}, [](size_t i) { return 393216 + (uint32_t)(i / 16384) * 16384 + qmma((uint32_t)(i % 16384) / 64, (uint32_t)(i % 64), 256, 64, false); });
+    } else if (l == 1) {
+      f.matrix("weight3", 0, 512, 512), f.f16("ffn_cos_skip", 262144, 512);
+    } else if (l == 2) {
+      f.qkv("qkv_weight", 0, 512, 16), f.halves("attn_bias", 786432, {16, 64, 64}), f.f32("attn_scale", 786432 + 131072, 16);
+    } else if (l == 3) {
+      f.matrix("projection_weight", 0, 512, 512), f.f16("attn_cos_skip", 262144, 512);
+    } else if (l == 4 && b == 30) {
+      f.matrix("weight", 0, 512, 1024);
+    }
+  } else if (b >= 31 && b <= 38) {
+    if (l == 0) f.matrix("weight", 0, 1024, 4096);
+    else if (l == 1) f.matrix("weight", 0, 4096, 1024), f.f16("ffn_cos_skip", 4096 * 1024, 1024);
+    else if (l == 2) f.f32("attn_scale", 0, 32), f.qkv("qkv_weight", 128, 1024, 32);
+    else if (l == 3) f.f16("attention_scalar", 0, 1);
+    else if (l == 4) f.matrix("projection_weight", 0, 1024, 1024), f.f16("attn_cos_skip", 1024 * 1024, 1024);
+  } else if (b == 39 && l == 0) {
+    f.matrix("conv_weight", 0, 1024, 512), f.f16("inp_upsample_sin", 1024 * 512, 512);
+  }
+  return f.fields;
+}
+}  // namespace logical
+
+/* MLX-DLSS's logical weights (a fine-tune of the network for macOS, Bambushu's «Neural Re-Detailer»): every tensor put back */
+Conf importLogical(const std::string &file, const std::string &into) {
+  const SafeTensors s = readSafeTensors(file);
+  Extraction x = officialOrFail(true);
+  std::vector<std::pair<const Record *, logical::Field>> all;
+  for (const Record &r : x.records)
+    for (logical::Field &f : logical::fieldsOf(r)) all.push_back({&r, std::move(f)});
+  /* the file must be exactly the network's fields: no name missing, none more, every one its shape */
+  std::map<std::string, bool> seen;
+  for (const auto &[r, f] : all) {
+    const auto t = s.tensors.find(f.name);
+    if (t == s.tensors.end()) fail("it has no tensor " + f.name + ": it is not this network's logical weights (or another version of their layout)");
+    if (t->second.shape != f.shape) fail("its tensor " + f.name + " is not the shape the network has");
+    if (t->second.dtype != "F16" && t->second.dtype != "F32") fail("its tensor " + f.name + " is " + t->second.dtype + " (F16 and F32 are read)");
+    seen[f.name] = true;
+  }
+  for (const auto &[name, t] : s.tensors)
+    if (!seen.count(name)) fail("its tensor " + name + " is not one of the network's: another layout");
+  size_t weights = 0, changed = 0;
+  for (const auto &[r, f] : all) {
+    const Tensor &t = s.tensors.at(f.name);
+    uint8_t *bytes = x.bytes(*r);
+    size_t count = 1;
+    for (int64_t d : f.shape) count *= (size_t)d;
+    const std::vector<float> v = floats(s, t);
+    const uint8_t *raw = s.data(t);
+    const uint32_t width = f.kind == logical::E4 ? 1 : f.kind == logical::F16 ? 2 : 4;
+    for (size_t i = 0; i < count; i++) {
+      const uint32_t at = f.at(i);
+      if ((uint64_t)at + width > r->length) fail("the layout places " + f.name + " outside its record");
+      if (f.kind == logical::E4) {
+        uint8_t code;
+        if (!floatToE4m3(v[i], &code)) fail(f.name + " has a weight beyond what E4M3 holds (448): refused, not clipped");
+        if (code != bytes[at]) changed++;
+        bytes[at] = code, weights++;
+      } else if (f.kind == logical::F16) {
+        const uint16_t h = t.dtype == "F16" ? (uint16_t)(raw[2 * i] | (raw[2 * i + 1] << 8)) : floatToHalf(v[i]);
+        bytes[at] = (uint8_t)h, bytes[at + 1] = (uint8_t)(h >> 8);
+      } else {
+        std::memcpy(bytes + at, &v[i], 4);
+      }
+    }
+  }
+  writeExtraction(x, into, "MLX-DLSS logical weights " + baseName(file) + " packed");
+  Conf c;
+  c["format"] = "logical", c["nvidia_weights"] = "yes";
+  c["merged"] = std::to_string(all.size()) + " tensors, " + std::to_string(weights) + " E4M3 weights, " + std::to_string(changed) + " not the official ones";
+  return c;
+}
+
 int cmdImport(const std::vector<std::string> &args) {
   if (args.empty()) fail("import what? neural-models import <path> [--name N] [--training T] [--source S] [--author A] [--licence L] [--multiplier M]");
   Options o;
@@ -766,9 +998,11 @@ int cmdImport(const std::vector<std::string> &args) {
     } else if (isFile(path) && path.size() > 12 && path.compare(path.size() - 12, 12, ".safetensors") == 0) {
       const SafeTensors s = readSafeTensors(path);
       const auto schema = s.metadata.find("schema");
+      const auto format = s.metadata.find("format");
       if (schema != s.metadata.end() && schema->second.rfind("dlssnr_lora", 0) == 0) c = mergeAdapter(path, part, o);
+      else if (format != s.metadata.end() && format->second.rfind("dlssnr-logical-v", 0) == 0) c = importLogical(path, part);
       else if (isFile(dirName(path) + "/model_config.json")) c = importCanonical(path, dirName(path) + "/model_config.json", part);
-      else fail("a .safetensors that is neither a DLSS-NR LoRA adapter nor a canonical model with its model_config.json beside it: its layout is not known here");
+      else fail("a .safetensors that is neither a DLSS-NR LoRA adapter, MLX-DLSS's logical weights nor a canonical model with its model_config.json beside it: its layout is not known here");
     } else if (isFile(path) && lower(baseName(path)).find(".dll") != std::string::npos) {
       fail("a repacked nvngx_dlssnr.dll is not read here (the inside of its weights are not documented): ask its author for the canonical model or the adapter");
     } else {
@@ -914,54 +1148,113 @@ std::vector<Entry> readIndex() {
   }
   return out;
 }
-/* what may be fetched by this program: its author allows it, it holds no NVIDIA weights, and its file and SHA-256 are named */
+/* what may be fetched by this program, with its file and SHA-256 named and an https address:
+     `download = auto`   an adapter that holds no NVIDIA weights (a LoRA): fetched on the user's click;
+     `download = notice` a model derived from NVIDIA's weights that its author publishes himself (Rodolfo's decision, 6 Dec 2026):
+                         never hosted or mirrored by SpatialHub, fetched from the author's own address only on the user's click,
+                         after the panel has shown its notice (third party, derived from NVIDIA's DLSS weights, at the user's own
+                         risk, and its author's terms); `download --accept` is what that click passes */
 bool fetchable(const Conf &c) {
   const auto get = [&](const char *k) { return c.count(k) ? c.at(k) : std::string(); };
-  return get("download") == "auto" && get("nvidia_weights") == "no" && get("kind") == "lora" && get("url").rfind("https://", 0) == 0 && get("sha256").size() == 64;
+  if (get("url").rfind("https://", 0) != 0 || get("sha256").size() != 64) return false;
+  if (get("download") == "auto") return get("nvidia_weights") == "no" && get("kind") == "lora";
+  return get("download") == "notice";
 }
+bool withNotice(const Conf &c) { return c.count("download") && c.at("download") == "notice"; }
 int cmdIndex() {
   for (const Entry &e : readIndex()) {
     std::printf("entry = %s\n", e.id.c_str());
     for (const auto &[k, v] : e.c) std::printf("%s = %s\n", k.c_str(), v.c_str());
-    std::printf("fetchable = %d\n\n", fetchable(e.c) ? 1 : 0);
+    std::printf("fetchable = %d\nnotice = %d\n\n", fetchable(e.c) ? 1 : 0, fetchable(e.c) && withNotice(e.c) ? 1 : 0);
   }
   return 0;
 }
+/* a Civitai token of the user's, for an address on civitai.com that asks for one: CIVITAI_API_TOKEN, else
+   ~/.config/spatialhub/civitai-token (one line). Never written by this program */
+std::string civitaiToken() {
+  if (const char *e = std::getenv("CIVITAI_API_TOKEN"); e && e[0]) return e;
+  const char *xdg = std::getenv("XDG_CONFIG_HOME"), *home = std::getenv("HOME");
+  const std::string dir = xdg && xdg[0] ? std::string(xdg) : std::string(home ? home : "") + "/.config";
+  std::string t = readText(dir + "/spatialhub/civitai-token");
+  while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+  while (!t.empty() && std::isspace((unsigned char)t.front())) t.erase(t.begin());
+  return t;
+}
+/* curl into `part`: https only (redirects too: Hugging Face and Civitai send the file from their storage), given up when slower
+   than 10 kB/s for a minute. A header file (0600) carries a token, so that it is not on the command line */
+bool fetch(const std::string &url, const std::string &part, const std::string &headerFile, int *status) {
+  ::unlink(part.c_str());
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    std::vector<const char *> a = {"curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20",
+                                   "--speed-limit", "10000", "--speed-time", "60", "-A", "spatialhub-neural-models", "-o", part.c_str()};
+    const std::string at = "@" + headerFile;
+    if (!headerFile.empty()) a.push_back("-H"), a.push_back(at.c_str());
+    a.push_back(url.c_str());
+    a.push_back(nullptr);
+    ::execvp("curl", (char *const *)a.data());
+    ::_exit(127);
+  }
+  *status = 0;
+  const bool ok = pid > 0 && ::waitpid(pid, status, 0) >= 0 && WIFEXITED(*status) && WEXITSTATUS(*status) == 0;
+  if (!ok) ::unlink(part.c_str());
+  return ok;
+}
 int cmdDownload(const std::vector<std::string> &args) {
   if (args.empty()) fail("download which entry of the list?");
+  const bool accepted = std::find(args.begin(), args.end(), "--accept") != args.end();
   const std::vector<Entry> list = readIndex();
   const auto it = std::find_if(list.begin(), list.end(), [&](const Entry &e) { return e.id == args[0]; });
   if (it == list.end()) fail("the list has no entry «" + args[0] + "»");
   const Conf &c = it->c;
   const auto get = [&](const char *k) { return c.count(k) ? c.at(k) : std::string(); };
   if (!fetchable(c))
-    fail(get("nvidia_weights") != "no" ? "it holds NVIDIA's weights (or a derivative of them): it is never downloaded by this program. Its page: " + get("page") +
-                                             "; put the file you get there in Descargas and use Importar" +
+    fail(get("nvidia_weights") != "no" ? "it holds NVIDIA's weights (or a derivative of them) and its author does not publish a file this program can fetch. Its page: " +
+                                             get("page") + "; put the file you get there in Descargas and use Importar" +
                                              (get("note").empty() ? std::string() : " (" + get("note") + ")")
                                        : "its author does not let it be downloaded by a program: get it from " + get("page") + " and use Importar" +
                                              (get("note").empty() ? std::string() : " (" + get("note") + ")"));
+  if (withNotice(c) && !accepted)
+    fail("it is a third party's model derived from NVIDIA's DLSS weights: it is fetched only once its notice has been accepted (download " + it->id + " --accept)");
   const std::string where = modelsDir() + "/.downloads", file = where + "/" + it->id + ".safetensors", part = file + ".part";
   makeDirs(where);
-  ::unlink(part.c_str());
-  /* curl, as SpatialHub fetches everything else: https only, no redirects to another protocol, a time limit */
-  const pid_t pid = ::fork();
-  if (pid == 0) {
-    ::execlp("curl", "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "--max-time", "900", "-o",
-             part.c_str(), get("url").c_str(), (char *)nullptr);
-    ::_exit(127);
+  /* the author's own address first; an address on Civitai that asks for a login only with the user's token */
+  std::vector<std::string> urls = {get("url")};
+  if (get("url_civitai").rfind("https://civitai.com/", 0) == 0) urls.push_back(get("url_civitai"));
+  std::string why = "the download failed (is there a connection?)";
+  bool got = false;
+  for (const std::string &url : urls) {
+    std::string header;
+    if (url.rfind("https://civitai.com/", 0) == 0) {
+      const std::string token = civitaiToken();
+      if (token.empty()) {
+        why += "; Civitai asks for a login to download it: put your Civitai API token in ~/.config/spatialhub/civitai-token";
+        continue;
+      }
+      header = where + "/.civitai-header";
+      const std::string line = "Authorization: Bearer " + token + "\n";
+      const int fd = ::open(header.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd < 0 || ::write(fd, line.data(), line.size()) != (ssize_t)line.size()) {
+        if (fd >= 0) ::close(fd);
+        ::unlink(header.c_str());
+        continue;
+      }
+      ::close(fd);
+    }
+    int status = 0;
+    got = fetch(url, part, header, &status);
+    if (!header.empty()) ::unlink(header.c_str());
+    if (got) break;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) fail("curl is not installed");
   }
-  int status = 0;
-  if (pid < 0 || ::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    ::unlink(part.c_str());
-    fail(WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "curl is not installed" : "the download failed (is there a connection?)");
-  }
-  const std::vector<uint8_t> got = readBytes(part);
-  const std::string sum = sha256Hex(got.data(), got.size());
+  if (!got) fail(why);
+  const std::vector<uint8_t> bytes = readBytes(part);
+  const std::string sum = sha256Hex(bytes.data(), bytes.size());
   if (lower(sum) != lower(get("sha256"))) {
     ::unlink(part.c_str());
     fail("the file that came is not the one the list names (its SHA-256 is " + sum + "): it was not kept");
   }
-  if (!get("bytes").empty() && std::to_string(got.size()) != get("bytes")) {
+  if (!get("bytes").empty() && std::to_string(bytes.size()) != get("bytes")) {
     ::unlink(part.c_str());
     fail("the file that came is not the size the list names: it was not kept");
   }
@@ -969,7 +1262,13 @@ int cmdDownload(const std::vector<std::string> &args) {
   std::vector<std::string> imp = {file, "--name", get("name").empty() ? it->id : get("name"), "--source", get("page").empty() ? get("url") : get("page")};
   for (const char *k : {"author", "licence", "training"})
     if (!get(k).empty()) imp.push_back(std::string("--") + k), imp.push_back(get(k));
-  const int r = cmdImport(imp);
+  int r = 1;
+  try {
+    r = cmdImport(imp);
+  } catch (...) {
+    ::unlink(file.c_str());
+    throw;
+  }
   ::unlink(file.c_str());
   std::printf("sha256 = %s\n", sum.c_str());
   return r;
@@ -986,7 +1285,7 @@ int cmdLayout() {
 int main(int argc, char **argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.empty()) {
-    std::fprintf(stderr, "usage: neural-models list | check NAME | import PATH [options] | remove NAME [--yes] | index | download ID | layout\n");
+    std::fprintf(stderr, "usage: neural-models list | check NAME | import PATH [options] | remove NAME [--yes] | index | download ID [--accept] | layout\n");
     return 2;
   }
   const std::string cmd = args[0];
