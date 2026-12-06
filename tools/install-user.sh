@@ -34,3 +34,5 @@ if [ -d "$from/nr" ]; then
 fi
 echo "installed in $to"
 sed -n 's/^version = /version /p' "$to/plugin.conf"
+# the model, looked for once now (and extracted, if the user's DLL is at hand): the network does not run without it
+"$here/tools/find-model.sh" || true

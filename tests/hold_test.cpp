@@ -590,7 +590,9 @@ int main(int argc, char **argv) {
           }
         seen[which].leftMean = leftN ? leftSum / (double)leftN : 0.0;
       }
-      const bool edited = seen[0].leftMean > 2.0 * tolerance, editedOut = seen[1].leftMean > 2.0 * tolerance;
+      /* a change the format's own rounding cannot make: R11G11B10 keeps six bits of each value, a quarter of this */
+      const double changed = colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0.004 : 0.010;
+      const bool edited = seen[0].leftMean > changed, editedOut = seen[1].leftMean > changed;
       const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = seen[0].rightMax <= tolerance * 4.0 && seen[1].rightMax <= tolerance * 4.0;
       const size_t bad = seen[0].bad + seen[1].bad;
       static int shown = 0;

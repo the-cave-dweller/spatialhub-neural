@@ -5,12 +5,16 @@ inside the game, on the picture DLSS is about to read ("before DLSS") or on the 
 DLSS"). SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls this plugin there; the
 plugin records its work into that same command buffer.
 
-Status: early development, private. **Milestone 1:** the interface, the hook and the hold work, in the hold test on
-two cards and in one real game (Raji, DLSS through DXVK), before and after DLSS; the pass is a test pass that marks
-the picture (a tint, a compare line, a badge). The network comes next. The design, what is measured and the
-milestones are in [docs/DESIGN.md](docs/DESIGN.md).
+Status: early development, private. **Milestone 2:** the network runs in the hold. NVIDIA's DLSS 5 Neural Rendering
+network, as [OpenDLSS-NR](third_party/OpenDLSS-NR) (MIT) implements it, on the model the user extracted from their own
+files: before DLSS at the render size (and after it), with its history, at a model resolution of its own, up to three
+passes, and a placement that moves after DLSS by itself where it cannot work before. Measured in one real game (Raji,
+DLSS through DXVK, RTX 4090): 9.6 ms a frame on a 1920x1080 input. It can share a game with Neural Forge, one of the
+two acting, switched while the game runs. The design, what is measured and what is not are in
+[docs/DESIGN.md](docs/DESIGN.md) (section 13 for this milestone).
 
-- The network code will be OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence.
+- The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
+  changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
   shipped or downloaded. Running NVIDIA's weights outside NVIDIA's own runtime is not covered by NVIDIA's licence and
   is at the user's own risk.
@@ -18,15 +22,18 @@ milestones are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build
 
-Needs a C++20 compiler, CMake, the Vulkan headers and loader, and `glslc`.
+Needs a C++20 compiler, CMake, the Vulkan headers and loader, `glslc`, `glslangValidator` 16 or newer (the network's
+kernels use FP8 cooperative matrices) and Python 3 (its PTX kernels are generated).
 
 ```sh
 cmake -S . -B build -G Ninja
 ninja -C build
 ```
 
-`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest) and `layer.so` (the module
-SpatialHub's Vulkan layer opens). Install it for your user, without root:
+`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest), `layer.so` (the module
+SpatialHub's Vulkan layer opens) and `nr/` (the network's kernels). `tools/install-user.sh` also looks for the model
+once (`tools/find-model.sh`: an extraction already on the computer, or your own `nvngx_dlssnr.dll` to extract; it says
+what is missing otherwise). Install it for your user, without root:
 
 ```sh
 tools/install-user.sh            # copies build/plugin to ~/.local/share/spatialhub/plugins/neural/

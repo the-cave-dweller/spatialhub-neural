@@ -69,6 +69,7 @@ Where find(std::string *why) {
   /* the model: the user's own extraction. The same places, in the same order, as SpatialHub's `spatialhub neural status` */
   std::vector<std::string> modelDirs;
   if (const char *e = std::getenv("SPATIALHUB_NEURAL_MODEL"); e && e[0]) modelDirs.push_back(e);
+  modelDirs.push_back(dataHome() + "/spatialhub/plugins/neural/model/full");   /* the plugin's own place (tools/find-model.sh) */
   modelDirs.push_back(dataHome() + "/odysseyvk/models/neural-rendering/full");
   modelDirs.push_back(dataHome() + "/neural-forge/model/full");
   looked.clear();

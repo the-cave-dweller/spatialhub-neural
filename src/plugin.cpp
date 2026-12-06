@@ -203,6 +203,12 @@ struct Plugin {
   /* the network again on its own answer, up to three times, each pass at a size and a strength of its own (0: the first's) */
   int passes = 1;
   float passScale[kPasses] = {0, 0, 0}, passIntensity[kPasses] = {1, 1, 1};
+  /* a later pass may have a look of its own (passN_preset, passN_style, passN_local_tone…); what it does not say is the
+     first pass's. kAsFirst: not said */
+  static constexpr float kAsFirst = -100.0f;
+  float passBase[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passTone[kPasses] = {kAsFirst, kAsFirst, kAsFirst},
+        passStructure[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passSkin[kPasses] = {kAsFirst, kAsFirst, kAsFirst};
+  int passStyle[kPasses] = {-1, -1, -1};
   double passLast[kPasses] = {0, 0, 0};
   /* what the game's stored vectors are: 0 pixels of their own image (MEASURED in Raji: vectors at the output's size, in
      output pixels) · 1 pixels of the colour held · 2 parts of the picture · 3 clip space */
@@ -698,7 +704,10 @@ void configure(void *self, const char *text) {
   p->network = true, p->chain = false, p->autoMask = true, p->movingNoise = false, p->modelResolution = 1.0f, p->exposure = 1.0f, p->colorStrength = 1.0f;
   p->history = true, p->motionUnits = 0, p->motionSign = 1.0f;
   p->passes = 1;
-  for (int k = 0; k < kPasses; k++) p->passScale[k] = 0.0f, p->passIntensity[k] = 1.0f;
+  for (int k = 0; k < kPasses; k++) {
+    p->passScale[k] = 0.0f, p->passIntensity[k] = 1.0f, p->passStyle[k] = -1;
+    p->passBase[k] = p->passTone[k] = p->passStructure[k] = p->passSkin[k] = Plugin::kAsFirst;
+  }
   const bool wasAuto = p->autoPlacement;
   p->autoPlacement = false;
   const auto preset = [&](int i) {
@@ -743,7 +752,19 @@ void configure(void *self, const char *text) {
     else if (k == "history") p->history = yes(v);
     else if (k == "motion_units") p->motionUnits = v == "render" ? 1 : v == "uv" ? 2 : v == "clip" ? 3 : 0;
     else if (k == "passes") p->passes = std::max(1, std::min(kPasses, std::atoi(v.c_str())));
-    else if (k == "pass2_scale") p->passScale[1] = number(v, 0.0f, 1.0f);
+    else if (k.size() > 6 && k.compare(0, 4, "pass") == 0 && (k[4] == '2' || k[4] == '3') && k[5] == '_' && k != "pass2_scale" && k != "pass3_scale" &&
+             k != "pass2_intensity" && k != "pass3_intensity") {
+      /* a later pass's own look: a preset sets its four values, a line after it changes one */
+      const int n = k[4] - '1';
+      const std::string what = k.substr(6);
+      if (what == "preset" && presets::strengthNamed(v) >= 0) {
+        const presets::Strength &ps = presets::kStrengths[presets::strengthNamed(v)];
+        p->passBase[n] = ps.intensity, p->passTone[n] = ps.localTone, p->passStructure[n] = ps.localStructure, p->passSkin[n] = ps.skinStructure;
+      } else if (what == "style" && presets::styleNamed(v) >= 0) p->passStyle[n] = presets::styleNamed(v);
+      else if (what == "local_tone") p->passTone[n] = number(v, 0.0f, 4.0f);
+      else if (what == "local_structure") p->passStructure[n] = number(v, 0.0f, 4.0f);
+      else if (what == "skin_structure") p->passSkin[n] = number(v, -1.0f, 4.0f);
+    } else if (k == "pass2_scale") p->passScale[1] = number(v, 0.0f, 1.0f);
     else if (k == "pass3_scale") p->passScale[2] = number(v, 0.0f, 1.0f);
     else if (k == "pass2_intensity") p->passIntensity[1] = number(v, 0.0f, 4.0f);
     else if (k == "pass3_intensity") p->passIntensity[2] = number(v, 0.0f, 4.0f);
@@ -1007,7 +1028,11 @@ uint32_t record(void *self, const ShnFrame *f) {
       /* with a history the noise is new every frame, as the network's own runtime has it; without one every frame is a
          first frame, and the same noise each time keeps what the network invents still */
       params.seed = (p->history && s.hasMotion) || p->movingNoise ? (uint32_t)(hold * kPasses + (uint64_t)k) : (uint32_t)k;
-      params.intensity = p->intensity * (k > 0 ? p->passIntensity[k] : 1.0f);
+      const auto own = [&](float mine, float first) { return k > 0 && mine != Plugin::kAsFirst ? mine : first; };
+      params.intensity = own(p->passBase[k], p->intensity) * (k > 0 ? p->passIntensity[k] : 1.0f);
+      params.localTone = own(p->passTone[k], p->localTone), params.localStructure = own(p->passStructure[k], p->localStructure);
+      params.skinStructure = own(p->passSkin[k], p->skinStructure);
+      params.style = (float)(k > 0 && p->passStyle[k] >= 0 ? p->passStyle[k] : p->style);
       params.scaled = e->width != s.extent.width || e->height != s.extent.height ? 1u : 0u;
       params.historyValid = useHistory ? 1u : 0u;
       if (k == 0) (useHistory ? p->historyHolds : p->freshHolds)++;

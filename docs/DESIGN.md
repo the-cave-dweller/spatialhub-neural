@@ -7,8 +7,10 @@ own command buffer right before DLSS's kernels. This project puts a neural rende
 colour DLSS is about to read ("before DLSS"), and on what it has just written ("after DLSS"). It is an optional plugin;
 SpatialHub runs the same without it.
 
-Status: milestone 1. The interface, the hook in the layer and the hold are built and tested; the pass itself is a test
-pass that marks the picture. The network is milestone 2. What is measured and what is not is in section 10.
+Status: milestone 2. The network runs in the hold, before the upscaler (and after it), on the user's own extracted model,
+with its history, up to three passes, each at its own size, and a placement that moves by itself. It runs in a game next
+to Neural Forge, with one of the two acting and a switch between them while the game runs. Section 13 is what was built
+and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as written except where marked.
 
 ## 1. The two halves
 
@@ -392,8 +394,18 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `intensity`, `local_tone`, `local_structure`, `skin_structure` | one value of the preset changed on its own | plugin |
 | `style` | `default`, `natural`, `cinematic` | plugin |
 | `compare`, `compare_split`, `compare_side` | `off` / `split`, 0..1, `left` / `right`: the edit only on that side of the line | plugin |
-| `debug` | `tint`, `insets`, `identity` | plugin (the test pass) |
-| `model_resolution`, `network` | reserved for milestone 2 | plugin |
+| `debug` | `tint`, `insets`, `identity` | plugin (the test pass, with `network = off`) |
+| `network` | `full` (the default), `off`: the test pass in its place | plugin |
+| `placement` | also `auto`: before the upscaler where its input can be held, after it by itself where not | layer and plugin |
+| `model_resolution` | 1, 0.667, 0.58, 0.5, 0.333 (Neural Forge's steps; any value from 0.25): the network's own size, as a part of the picture held | plugin |
+| `passes` | 1 to 3: the network again on its own answer | plugin |
+| `pass2_scale`, `pass3_scale` | a later pass's own size (0: the first's) | plugin |
+| `pass2_intensity`, `pass3_intensity` | a later pass's strength, times its intensity | plugin |
+| `pass2_preset`, `pass2_style`, `pass2_local_tone`, `pass2_local_structure`, `pass2_skin_structure` (and `pass3_…`) | a later pass's own look; what it does not say is the first's | plugin |
+| `history` | 1 (the default), 0 | plugin |
+| `motion_units`, `motion_sign` | what the game's vectors are, when the default is wrong: `own` pixels of their image (default), `render`, `uv`, `clip`; 1 or −1 | plugin |
+| `exposure`, `color_strength`, `auto_mask`, `noise`, `chain` | the scene value that is display white (1), how much of the model's colour (1), the network's own skin mask (1), `moving` noise without a history, launches chained by counters (0) | plugin |
+| `neural_forge` | 1: Neural Forge is the one chosen where both go in the game (section 13) | SpatialHub's launcher |
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
@@ -548,7 +560,9 @@ Not tested: any second game; a D3D12 game (vkd3d-proton: push descriptors in a r
 Reconstruction; DLAA; a native Vulkan NGX game; a game through Steam's own launch and container (the test started
 Proton directly, with the same line); `query_device` with a request; a game on a non-default queue; a long session.
 
-### Asked for, not built: switching between Neural Forge and this plugin while the game runs
+### Switching between Neural Forge and this plugin while the game runs: the plan, as written before it was measured
+
+Built since: section 13 says what was measured and how it works. The plan below is kept as it was written.
 
 Rodolfo (6 Dec 2026): «sería genial si se pudiera cambiar entre los 2 activamente». Today's rule is «never both in one
 game» (`launchdecision::ownNeural` takes `NEURAL_FORGE_ENABLE` out of the launch, and the layer does not load the
@@ -583,7 +597,7 @@ it is written; this is what it needs, in order, and what must be measured before
 
 1. **The hold** (this one): interface, hook, compute-state replay, identification by inference, the test pass, the
    menu's place and the launch rule.
-2. **The network before DLSS, no history:** device extensions through `query_device`, model loading from the user's
+2. **The network before DLSS** (done, with its history; section 13)**:** device extensions through `query_device`, model loading from the user's
    extraction, the HDR encode and decode, OpenDLSS-NR's graph recorded into the game's buffer with barriers, strength,
    model resolution, the compare line on the real picture, timings in the log and the menu's «Ahora» row.
 3. **Our own NGX recorder** (section 7): exact roles, jitter, vector units, reset, sub-rectangles, the feature. Then
@@ -651,3 +665,241 @@ What it takes:
   §1.2(ii)) grant no right to run those weights outside NVIDIA's own runtime: doing so is the user's decision and at
   the user's own risk, and the menu says so. This is not legal advice.
 - "DLSS" is NVIDIA's trademark, used to say what the hold sits next to.
+
+## 13. Milestone 2: what was built and measured (6 Dec 2026)
+
+Everything here was run on the development machine: RTX 4090 (the game's card) and RTX 5080, driver 620.85.02, Raji: An
+Ancient Epic through Steam's runtime and `GE-Proton11-12-NeuralForge`, gamescope, DLSS Super Resolution with a 1920x1080
+input and a 3840x2160 output. Evidence: `/var/tmp/spatialhub-neural-m2/` there (`runs/`, `motion/`, `ui/`, `ui2/`,
+`changes.log`).
+
+### 13.1 How the network runs inside a game (`src/nr/`)
+
+OpenDLSS-NR's sources are compiled as they are (`kernels.cpp`, `nr_graph.cpp`, `nr_model.cpp`, `reference.cpp`; one line
+changed, `UPSTREAM.md`). What differs is the host under them:
+
+| Upstream | Here | Why |
+|---|---|---|
+| a device and a queue of its own; uploads submitted and waited for | no queue: an upload is a copy into staging memory that waits, and the next hold records it into the game's command buffer in front of the network (286 MiB of weights, once) | the game's queue is the game's |
+| push constants for the GLSL kernels | the same GLSL compiled with `push_constant` defined as `set=1,binding=0`; each parameter block is written once into a slot of a host-visible buffer and bound with a dynamic offset | a plugin may not push constants (section 4) |
+| the graph recorded every frame (their demo: secondary command buffers) | recorded ONCE per size on a loader thread into a tape (`nrhost::Tape`), played into the game's command buffer at every hold: 224 kernel launches, 25 dispatches and the barriers between them, 0.21 to 0.26 ms on the game's thread | no secondary buffers in a game's buffer; no strings, maps or files on the game's thread |
+| volk | `src/nr/volk.h`: the handful of commands the sources record with are functions that write the tape | the device's functions come from the layer |
+| barrier-free chaining by device counters | a barrier between launches by default (`chain = 1` tries the counters) | Neural Forge's lesson in section 6; and MEASURED: chaining gave nothing here (13.5 ms with barriers, 13.7 chained, 2564x1444 on the RTX 4090) |
+
+Around the network, three small passes of ours, after OpenDLSS-NR's demo: `nr_pre.comp` (the display proxy and the 16
+input lanes), `nr_blend.comp` (the answer on the proxy, blended with the history by the network's own weight; what it
+writes is the next frame's history) and `nr_post.comp` (the style's grade, the intensity, and back to the game's scene
+values by luminance ratios with the hue taken in Oklab; the compare line). `query_device` asks for
+`VK_NV_cuda_kernel_launch`, `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8` with
+their feature structs; the layer (SpatialHub 2.7.2 on) links in those the game does not pass itself. The 2.7.0 layer
+left the whole chain out over one clash and the launches still worked (the extension's name went in).
+
+Failure: no RTX 40 (no kernel launches), no model, no memory, a size the graph refuses, a device lost while building:
+each leaves the frames untouched, says why once in the layer's log and in the status file, and (but for a lost device)
+is tried again after 30 s or when the size or the settings change. Not built: the VRAM guard, a scene-cut detector.
+
+### 13.2 History, and the flicker Rodolfo saw
+
+Rodolfo, watching the first build: «la sombra de la piedra parpadea al moverse». That build had no history: every frame
+was invented afresh, on an input the game jitters, and what the network added changed from frame to frame. He was on
+this plugin's network before DLSS, with Weft generating frames in the viewer. That it was ours and not Weft's was not
+settled by an A/B in the same spot: it is what a network without a history does, and the history is the fix for it.
+
+Now the previous answer goes back into the network (lanes 7 to 9) and into the blend, carried to where each pixel was by
+the game's motion vectors. MEASURED in Raji from two frames that follow each other and their held vectors
+(`motion/`): the vectors come at the OUTPUT's size (3840x2160), in pixels of their own image, and point from a pixel to
+where it was (previous = current + vector): with that, carrying the previous frame leaves an error of 0.0067 to 0.011
+against 0.0106 to 0.0136 without carrying; the opposite sign, or render pixels, are worse than not carrying at all. So
+the default is «pixels of the vectors' own image»; `motion_units` and `motion_sign` are for a game where that is wrong,
+until section 7 gives the game's own words. The camera's jitter is still unknown: the carried answer is off by a part
+of a pixel. NOT MEASURED: a number for the flicker with and without the history (the comparison made was not a fair
+one); it has to be looked at by Rodolfo in the game.
+
+### 13.3 Placement by itself (`placement = auto`)
+
+The layer offers both stages and the plugin works at one. Before the upscaler when its input can be held; when that has
+not been possible for 30 evaluates in a row it moves after the upscaler by itself, says so once («placement: AFTER the
+upscaler by itself: …») and in the status file (`placement_now`, `placement_reason`, which the menu's «Ahora» row
+shows), and goes back when the input can be held again. «Cannot» is: the plugin refused the colour (it cannot be copied
+both ways, or blitted), the layer refused the hold before the launch, or the evaluate reads three or more colour images
+of the input's size besides it (`SHN_FRAME_GUIDED`: albedos, normals, as Ray Reconstruction does, whose colour input is
+the noisy frame). This is Neural Forge's Auto (before with Super Resolution, after with Ray Reconstruction), by
+inference instead of NGX's word.
+
+Tested in `tests/hold_test` (RTX 5080): auto with no guides, before; with three guide images, after from frame 125 on
+with the colour untouched; guides until frame 300, back before at once. In Raji: auto resolves to before.
+NOT TESTED in a game: Ray Reconstruction (the guide rule has never seen one), Frame Generation, a D3D12 game. DLAA
+(input as large as the output): the hold test's network mode is that case and is identified and held; Raji's own DLSS
+mode could not be changed from outside the game (it is not in its settings files), so no DLAA run there. When no input
+with a depth of its size is found at all, the layer calls neither stage: there is nothing to fall back to.
+
+### 13.4 Sizes and passes
+
+`model_resolution` runs the network on a smaller picture; its EDIT is enlarged and added to the full picture's proxy, so
+the game's own detail stays. `passes` runs it again on its own answer; each pass has its size, its strength, its look
+and its own history, and its time is in the status file (`pass_ms`).
+
+MEASURED in Raji, before DLSS, RTX 4090, input 1920x1080, both renderers loaded, the same strength and style in both
+(Remix, Natural), six readings a second apart each; the game with both standing aside: 73.8 frames a second in this
+run (77.6 in an earlier one). Neural Forge's
+figure is its own status (`preupscale_network_gpu_ms`), ours the plugin's timestamps around the network:
+
+| Model resolution (network's size) | Ours: network ms | Ours: frames/s | Neural Forge: network ms | Neural Forge: frames/s |
+|---|---|---|---|---|
+| Full, 1 (1920x1080) | 9.55 | 41.0 | 10.75 | 36.4 |
+| Quality, 0.667 (1281x720) | 6.01 | 52.2 | 5.85 | 43.8 |
+| Balanced, 0.58 (1114x626) | 5.39 | 52.6 | 5.18 | 41.6 |
+| Performance, 0.5 (960x540) | 4.03 | 54.4 | 3.80 | 45.8 |
+| Ultra Performance, 0.333 (639x360) | 5.11 | 53.2 | 5.01 | 43.8 |
+| 2 passes, Full + Full | 19.33 (10.05 + 9.09) | 31.8 | 21.44 | 27.2 |
+| 2 passes, Full + Balanced | 15.39 (9.76 + 5.57) | 36.4 | 17.43 | 28.6 |
+| 2 passes, Balanced + Balanced | 10.53 (5.36 + 5.10) | 41.6 | not measured | not measured |
+| 3 passes, Full + Full + Full | 28.30 (10.49 + 8.10 + 10.23) | 24.2 | not measured | not measured |
+| 3 passes, Full + Performance + Ultra Performance | 19.27 (10.07 + 3.86 + 5.22) | 31.8 | 20.05 | 27.2 |
+
+All MEASURED, none estimated. Reading them: the two run the same kernels with a barrier between launches, so the
+network's time is the same within the noise at every size; ours leaves the game more frames a second at each (its hold
+is two image copies and three small passes around the network: 0.05 to 0.4 ms). Below about 5 ms the time stops falling
+with the size (0.333 is no faster than 0.5 here): 224 launches with a barrier each have a floor, and the game takes the
+card back in between. Neural Forge ran with its `model_interval` at 2 and its edit cache as it had them. Per-pass
+times are Neural Forge's to give for its own passes; its status has one figure for the network.
+
+The network alone, no game on the card (`tests/hold_test --network`, RTX 4090 with the desktop on it; mean of 100 to
+484 holds): 8.44 ms at 1920x1080, 13.48 ms at 2564x1444 (13.71 chained), 6.57 ms at 1710x963 (0.667 of 2564x1444),
+4.46 ms at 1282x722 (0.5 of it). Neural Forge's own figure in Rodolfo's session of the same day, in the game at
+2564x1444: 13 to 16 ms.
+
+### 13.5 Both in one game, one acting: the live switch
+
+Rodolfo: «sería genial si se pudiera cambiar entre los 2 activamente», and, after he switched Neural Forge on from the
+column in a game opened with only ours: «Neural Forge no se está ejecutando en vivo».
+
+**What was measured first** (the gating question of section 10), with `tests/spy_layer.cpp`: an explicit Vulkan layer,
+so the loader puts it below every implicit one, that writes down as letters what reaches the driver around each
+command buffer that carries DLSS's launches.
+
+| Question | Measured |
+|---|---|
+| With its model switched off live (`shmctl set enabled 0`), does Neural Forge still record anything in DLSS's command buffer? | **No.** In the five seconds after the change 388 of 390 evaluates carry nothing of its, and every one after that (390 of 390, 407 of 407…); the two exceptions are the first frames. With the model on, every evaluate carries its two blits, its copies, its passes and 224 network launches ahead of DLSS's first launch. Its status then says `preupscale_state=5 (DLSS input identified, not holding)`, `native_running=0`, and the game goes from 36–40 to 78 frames a second |
+| Which layer is nearer the game? | **Ours.** `VK_LOADER_DEBUG=layer` in the game: Application → `VK_LAYER_odysseyvk_profundidad` → `VK_LAYER_neuralforge_neural` → Steam's layers → gamescope's → the driver. Inside Steam's container the manifests are numbered in the order found, and ours sorts first by its file's name. So what Neural Forge records never passes our hooks (our identification of the evaluate does not see it), and what this plugin records goes down through Neural Forge's as if the game had recorded it |
+| Can both set the device up? | **No, and it showed.** With this plugin's feature structs linked in front of the game's chain, Neural Forge's layer refused its network on that device («the device create info chains a structure the network sets (sType 49) after one this build does not know») and, switched to, left the picture untouched. With both in the game the layer now leaves the plugin's structs out and Neural Forge's layer sets the device up for the same kernels; the plugin takes the launches from the device as it finds it |
+
+**So it is safe, with a guard, and it is built.** SpatialHub 2.7.5:
+- *Launch.* Where both are installed and the game uses either, both go in (`launchdecision::ownNeural`:
+  `SPATIALHUB_NEURAL=1`, `SPATIALHUB_NEURAL_SWITCH=1`, `NEURAL_FORGE_ENABLE=1`), unless `neural_live_switch = no`, an
+  anticheat, or Neural Forge was taken out of that game after a crash of the card. Then the old rule holds: never both.
+- *The layer's lock.* With both in, the plugin is called only while `/tmp/odysseyvk-capa-<uid>/neural-switch` names
+  this very process (`pid`, `active = ours`). An earlier run's file counts for nothing: ours starts every game standing
+  aside.
+- *The hand-overs* (`src/neural_switch.h` in SpatialHub; the menu, `spatialhub neural switch`, and the launcher when
+  ours is the one chosen). To ours: Neural Forge's model off through its own command line → its status says off and
+  not running → 150 ms for its frames in flight → ours on in its settings → the switch file. To Neural Forge: the file
+  says so → the plugin's status file says `holding = 0` (nothing of its is recorded and not yet run; written the moment
+  it changes) → ours off → Neural Forge's model on. Whoever dies half way leaves both off.
+- *The menu.* «Dónde corre» switches live where the game has both; a row «Alternar Neural Forge ↔ SpatialHub» with F9
+  on the keyboard and X on the controller while the panel is over the game; «Cambiar en vivo entre los dos» turns the
+  whole thing off. A game opened with only one says «Se aplica al volver a abrir el juego».
+
+**Tested in Raji.** Twenty switches in a row, 3.5 s apart: 0.17 to 0.26 s to Neural Forge, 0.68 to 0.72 s to ours (the
+wait is Neural Forge saying it is off), no crash. From the spy's log over those 80 seconds: 1,677 evaluates with ours,
+1,368 with Neural Forge's, 665 with neither (the hand-overs), **none with both** (no command buffer ever carried more
+than one network's 224 launches). The launcher hands a game to ours 0.22 s after its plugin appears.
+NOT TESTED: the menu's rows and the shortcut in the real panel (painted on the CPU only), another game, a game on
+stock Proton (Neural Forge wants its own Proton copy for its NGX records), what happens if the loader ever puts Neural
+Forge's layer above ours (another install order).
+
+### 13.6 The look, and why it differs from Neural Forge's
+
+Rodolfo, on our picture next to Neural Forge's at the same settings: «I liked the different shadows and contrast more
+than on NF». What produced it, so that later work does not change it unnoticed:
+
+- Settings: `preset = remix` (intensity 1.00, local tone 0.30, local structure 0.70, skin 0.50), `style = natural`,
+  before DLSS, model resolution 1, one pass, `exposure = 1`, auto mask on, colour strength 1. Kept on his machine as
+  the general profile «SpatialHub» (`profiles/spatialhub/default/SpatialHub.conf`).
+- Build: plugin 0.2.0. He said it of commit `ad7d7cc` (no history, the same noise every frame); with the history
+  (`256f702` on) the still picture is the same look. Reference captures, the same scene within seconds:
+  `runs/F-both/compare-1-ours.png`, `compare-2-neural-forge.png`, `compare-3-no-model.png`, and
+  `runs/G-final/look-spatialhub-reference.png`. Mean difference from the picture without a model, of 255 a channel:
+  ours 5.3, Neural Forge 5.0; ours against Neural Forge 3.1.
+- What differs from Neural Forge, as far as it can be said without reading its code: the same network and the same
+  conditioning values, so the difference is around it. Ours takes the scene value 1.0 as display white, encodes with
+  OpenDLSS-NR's proxy (a shoulder above 0.75, the sRGB curve) and comes back by luminance ratios with the hue in Oklab
+  and nothing held back (the ratio may reach 4); Neural Forge has its own way back, with settings ours has no
+  counterpart for (`transfer`, `transfer_strength = 1.05`, `max_ratio = 1`, `white_point…`). Ours runs the network on
+  every frame; Neural Forge ran it with `model_interval = 2` and an edit cache. Ours carries its history without the
+  camera's jitter. Which of these makes the deeper shadows was NOT MEASURED.
+- A check that the look has not moved: not built. The numbers above and the captures are the reference.
+
+### 13.7 The model, looked for once
+
+`tools/install-user.sh` runs `tools/find-model.sh`: an extraction already on the computer is used as it is (the
+plugin's own folder, SpatialHub's, Neural Forge's); else the user's `nvngx_dlssnr.dll` is looked for (where Neural
+Forge keeps the one it was given, the plugin's `import/` folder, the downloads folder) and, with Neural Forge's
+command line installed, extracted with its `extract-model`; else it says which file is needed and where to put it.
+Tested in a temporary home: nothing there (the instructions); the DLL in `Descargas` (extracted, 11 stage files,
+found on the next run). NOT BUILT: an extractor of our own for a computer without Neural Forge, and extracting by
+itself when the file appears. Nothing ships or downloads the DLL or the weights.
+
+### 13.8 Not done in this milestone
+
+- The menu on a real panel over a game: only painted on the CPU (SpatialHub's `tools/test_neural_section.sh`).
+- A submenu per pass with its own look in the menu: the plugin reads `pass2_preset`, `pass2_style`, `pass2_local_tone`
+  and the rest; the menu has each pass's size and strength only.
+- Ray Reconstruction, Frame Generation, DLAA and a D3D12 game, in a real game.
+- The VRAM guard, a scene-cut detector, the edit cache, the camera's jitter (section 7).
+- A second render size was only run through the hold test (Raji stayed at 1920x1080 in these runs).
+
+## 14. The desktop and videos: the network in the viewer (assessed, not built)
+
+Rodolfo: «revisa si hay forma de aplicarlo en el escritorio y los vídeos, puesto que ya tenemos depth».
+
+**Can it run there?** Yes. The network needs one picture and, for steadiness, where each pixel was a frame ago. It
+does not need depth at all (its lanes carry colour, noise, the history and five numbers), and it does not need jitter:
+a captured desktop or video frame has none, which removes the one thing section 13.2 cannot know inside a game. What
+the viewer has: the captured colour (display-referred already, so the proxy is the sRGB picture itself, with no
+exposure guess and no tone upgrade on the way back for SDR), Weft's optical flow as motion vectors (in the viewer's own
+pixels, with its own occlusion sense), and the depth map, which is useful around the network and not inside it: to keep
+the sky or the far plane out (Neural Forge's `mask_sky`), and to tell a scene cut.
+
+**What it costs.** The same kernels at the same sizes: MEASURED on the RTX 4090, 4.5 ms at 1282x722, 6.6 ms at 1710x963,
+8.4 ms at 1920x1080, 13.5 ms at 2564x1444 (section 13.4); a 3840x2160 frame at full size is about 30 ms (not measured
+here on the 4090; OpenDLSS-NR's own figure on a smaller card is 29.3 ms). So a 4K desktop or video wants
+`model_resolution` 0.5 (1920x1080, about 8.4 ms) or 0.333, enlarged as an edit over the full picture, as in the game.
+A 24 or 30 frame video leaves 33 to 41 ms a frame: one network run per SOURCE frame fits, and Weft's generated frames
+in between carry the edit along the flow instead of running the network again (that is the edit cache of milestone 4,
+with the viewer's own flow). The desktop is mostly still: run on change only (the capture's damage), per window or per
+changed region rounded up to the network's field, and keep the last answer otherwise. On the RTX 5080 (the display
+card here) the same kernels run (the hold test passes on it: 2.7 to 3.0 ms at 640x360); its time at the sizes above is
+NOT MEASURED.
+
+**Quality against the game's.** Lower: the finished frame carries the HUD, text and compression, and the network edits
+whatever it is shown. In a game the viewer has the layer's HUD mask; on the desktop there is none, and text is the
+risk: a window class list (browsers and editors off by default, video players and full-screen windows on) and the
+depth map's flat regions are the tools. Videos are the good case: no text, a known frame rate, and the picture is what
+the network was made for.
+
+**How it composes.** The network goes first, on the captured frame, in 2D, before the shader effects and before the
+weave: both eyes are then made from the same edited picture, so they cannot disagree. Weft generates from the edited
+frames and carries the edit with them. The preview's compare line divides it like everything else.
+
+**Rules (Rodolfo, 6 Dec 2026).**
+1. The desktop and videos have their OWN neural settings and profiles, never a game's: sections `[desktop]` and
+   `[video]` in `~/.config/spatialhub/plugins/neural.conf` (and per window class or per player later), their own pages
+   in Efectos › Renderizado neuronal, and their own profile owners in the profile store. Nothing is inherited from a
+   game's section; `[default]` stays the games' default.
+2. NEVER TWICE ON ONE PICTURE. When a game starts with a renderer in it (Neural Forge or ours, before or after DLSS,
+   or Neural Forge on the finished frame), the viewer's pass switches itself off for that game's frames, and comes back
+   when the game ends. The viewer already knows both facts: the layer's status file (`neural-status-<pid>`, `holding`)
+   for ours and Neural Forge's status for its own. And in the game only one of the two acts at any moment (the guard of
+   section 13.5). Each hand-off is logged once and shown in the tab's «Ahora» row.
+
+**What it takes to build** (this is the layout's `viewer.so`, and the «La muestra ella» mode of milestone 5):
+1. `src/nr/` as a library with a second host: the viewer owns its device and queue, so uploads and the graph can go
+   the ordinary way there; the tape and the game-side host stay for the layer's module.
+2. A viewer interface in SpatialHub (like `neural_plugin.h`: a C ABI, the frame's colour, flow and depth as images, one
+   call per source frame), and the pass in front of the effects' chain.
+3. The proxy for display-referred input (no shoulder, no tone upgrade), HDR captures through the same proxy as games.
+4. Run-on-change for the desktop; one run per source frame and flow-carried edits for videos.
+5. The settings, pages and profiles of rule 1, and the hand-off of rule 2.
+6. To measure first: the 5080's times at 0.5 and 0.333 of 4K; the flow's quality as the history's motion on real
+   videos (film grain, cuts); what text looks like through the network at each strength.
