@@ -1,0 +1,32 @@
+#version 460
+/* fov_saliency.comp — (0.4.0) where the picture moves, for the foveation without a head (src/fovea.h, Saliency): the mean
+   motion of each of 32x18 cells, in parts of the picture per frame, sampled 4x4 times a cell, read on the host a frame or two
+   later. The host takes the camera's own motion out (the cells' median) and puts the centre where things move against it.
+   One small dispatch a frame; nothing of the picture is written */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "nr_frame.glsl"
+layout(std430, set = 0, binding = 13) writeonly buffer Saliency { vec4 cells[]; };   /* x, y: mean motion · z: samples */
+
+const ivec2 kCells = ivec2(32, 18);
+
+void main() {
+  ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+  if (c.x >= kCells.x || c.y >= kCells.y) return;
+  vec2 sum = vec2(0.0);
+  float n = 0.0;
+  for (int j = 0; j < 4; j++)
+    for (int i = 0; i < 4; i++) {
+      vec2 uv = (vec2(c) + (vec2(i, j) + 0.5) / 4.0) / vec2(kCells);
+#ifdef SHN_VIEWER
+      vec4 lanes = textureLod(uMotion, uv, 0.0);
+      vec2 stored = p.motionLanes > 0.5 ? lanes.ba : lanes.rg;
+#else
+      vec2 stored = textureLod(uMotion, uv, 0.0).rg;
+#endif
+      if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) continue;
+      sum += stored * vec2(p.motionScaleX, p.motionScaleY);
+      n += 1.0;
+    }
+  cells[c.y * kCells.x + c.x] = vec4(n > 0.0 ? sum / n : vec2(0.0), n, 0.0);
+}

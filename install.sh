@@ -17,9 +17,10 @@ to=$data/spatialhub/plugins/neural
 die() { printf 'SpatialHub Neural: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = --remove ]; then
-  rm -rf -- "$to/layer.so" "$to/plugin.conf" "$to/nr" "$to/tools" "$to/install.sh" "$to/licenses"
-  rmdir -- "$to" 2>/dev/null || true
-  echo "SpatialHub Neural removed."
+  rm -rf -- "$to/layer.so" "$to/viewer.so" "$to/neural-models" "$to/extract.so" "$to/plugin.conf" "$to/nr" "$to/profiles" "$to/tools" "$to/install.sh" "$to/licenses"
+  rm -f -- "$to/models/index.conf"
+  rmdir -- "$to/models" "$to/import" "$to" 2>/dev/null || true
+  echo "SpatialHub Neural removed (your own models in $to/models, if any, stay)."
   exit 0
 fi
 [ $# -eq 0 ] || die "the only option is --remove"
@@ -53,8 +54,17 @@ grep -q '^abi = 1$' "$pkg/plugin/plugin.conf" || die "this package is not for pl
 # each file under another name first, then renamed: a running game never maps half a file
 mkdir -p "$to"
 cp -f "$pkg/plugin/layer.so" "$to/layer.so.new" && mv -f "$to/layer.so.new" "$to/layer.so"
+for f in viewer.so neural-models extract.so; do
+  [ -f "$pkg/plugin/$f" ] && cp -f "$pkg/plugin/$f" "$to/$f.new" && mv -f "$to/$f.new" "$to/$f"
+done
 cp -f "$pkg/plugin/plugin.conf" "$to/plugin.conf"
 rm -rf "$to/nr.new" && cp -r "$pkg/plugin/nr" "$to/nr.new" && rm -rf "$to/nr" && mv "$to/nr.new" "$to/nr"
+# the looks that come with the plugin (the user's profiles are in ~/.config, never here) and the curated list of models
+if [ -d "$pkg/plugin/profiles" ]; then
+  rm -rf "$to/profiles.new" && cp -r "$pkg/plugin/profiles" "$to/profiles.new" && rm -f "$to/profiles.new/profiles.stamp" &&
+    rm -rf "$to/profiles" && mv "$to/profiles.new" "$to/profiles"
+fi
+[ -f "$pkg/plugin/models/index.conf" ] && mkdir -p "$to/models" && cp -f "$pkg/plugin/models/index.conf" "$to/models/index.conf"
 mkdir -p "$to/tools" && cp -f "$pkg/tools/find-model.sh" "$to/tools/" && cp -f "$pkg/install.sh" "$to/"
 chmod +x "$to/tools/find-model.sh" "$to/install.sh"
 

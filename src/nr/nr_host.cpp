@@ -1,4 +1,6 @@
-/* nr_host.cpp — third_party/OpenDLSS-NR's Vulkan host, for a device that is a game's.
+/* nr_host.cpp — third_party/OpenDLSS-NR's Vulkan host, for a device that is somebody else's: a game's (the layer's module) or
+   SpatialHub's viewer's (the viewer's module). What follows is written for the game, the stricter of the two; nr_host.h
+   says why the viewer uses it as it is.
 
    Upstream's vk_context.cpp makes its own device, uploads through a queue of its own and waits for it, pushes constants,
    and records the graph into a command buffer every frame. None of that fits inside a game:
@@ -69,7 +71,7 @@ struct Upload {
 
 struct State {
   bool bound = false;
-  ShnHost host{};
+  Owner host{};
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice physical = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -192,9 +194,10 @@ std::vector<uint8_t> signatureOf(const std::string &ptx, const std::string &name
 }
 }  // namespace
 
-bool bind(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, VkDevice device, std::string *why) {
+bool bind(const Owner &owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device, std::string *why) {
+  const Owner *host = &owner;
   if (g.bound) {
-    if (why) *why = "another device of this game already runs the network";
+    if (why) *why = "another device of this process already runs the network";
     return false;
   }
   Functions fn;
@@ -202,7 +205,9 @@ bool bind(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, V
   NRHOST_FUNCTIONS(F)
 #undef F
   if (!fn.CmdCudaLaunchKernelNV || !fn.CreateCudaModuleNV || !fn.CreateCudaFunctionNV) {
-    if (why) *why = "VK_NV_cuda_kernel_launch is not on in the game's device (an RTX 40 or newer and a layer that takes the plugin's device request are needed)";
+    if (why)
+      *why = std::string("VK_NV_cuda_kernel_launch is not on in ") + host->whose +
+             " (an RTX 40 or newer is needed, and whoever makes the device has to take the plugin's device request)";
     return false;
   }
 #define F(name) \
@@ -536,6 +541,14 @@ Buffer Context::createBuffer(VkDeviceSize size, bool hostVisible, const char *la
 }
 
 void Context::destroyBuffer(Buffer &buffer) {
+  if (buffer.buffer) {
+    /* a copy or a zero fill still waiting for a command buffer must not name a buffer that is gone: a graph whose build
+       failed is destroyed before its uploads were flushed, and the next frame would record them into a dead handle (the
+       viewer froze so, 0.3.0 on a 4K video: its fence never signalled) */
+    std::lock_guard<std::mutex> lock(g.mutex);
+    g.pending.erase(std::remove_if(g.pending.begin(), g.pending.end(), [&](const nrhost::Upload &u) { return u.target == buffer.buffer; }),
+                    g.pending.end());
+  }
   if (buffer.buffer) g.fn.DestroyBuffer(device_, buffer.buffer, nullptr);
   if (buffer.memory) g.fn.FreeMemory(device_, buffer.memory, nullptr);   /* unmaps it */
   if (buffer.buffer && !buffer.hostVisible) g.deviceBytes -= std::min<uint64_t>(g.deviceBytes.load(), buffer.size);

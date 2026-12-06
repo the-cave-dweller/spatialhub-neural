@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="808" viewBox="0 0 1000 808" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Raji before DLSS on an RTX 4090 (plugin 0.2.0)">
+<title>Raji before DLSS on an RTX 4090 (plugin 0.2.0)</title><desc>Horizontal bars of frames per second for SpatialHub Neural and Neural Forge at five model resolutions and three multi-pass setups.</desc>
+<rect width="1000" height="808" fill="#0d1016"/>
+<rect x="10" y="10" width="980" height="788" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >Raji before DLSS on an RTX 4090 (plugin 0.2.0)</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Frames per second, SpatialHub Neural vs Neural Forge · network time per frame in grey next to each bar</text>
+<line x1="36.0" y1="762.0" x2="964.0" y2="762.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="784.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Measured 6 Dec 2026 · RTX 4090 · DLSS 1920x1080 → 3840x2160 · Remix + Natural in both · six readings each</text>
+<rect x="40.0" y="96.0" width="14.0" height="14.0" rx="3" fill="#66B8FF" />
+<text x="61.0" y="108.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >SpatialHub Neural</text>
+<rect x="210.0" y="96.0" width="14.0" height="14.0" rx="3" fill="#DEAA7C" />
+<text x="231.0" y="108.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >Neural Forge</text>
+<line x1="350.0" y1="103.0" x2="380.0" y2="103.0" stroke="#c8cdd8" stroke-width="1.4" stroke-dasharray="6 5"/>
+<text x="387.0" y="108.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >both standing aside: 73.8 fps</text>
+<text x="40.0" y="136.0" font-size="11.5" fill="#9aa3b2" font-weight="600" text-anchor="start" letter-spacing="1">MODEL RESOLUTION (ONE PASS)</text>
+<line x1="300.0" y1="140.0" x2="300.0" y2="680.0" stroke="#263042" stroke-width="1"/>
+<line x1="460.0" y1="140.0" x2="460.0" y2="680.0" stroke="#263042" stroke-width="1"/>
+<line x1="620.0" y1="140.0" x2="620.0" y2="680.0" stroke="#263042" stroke-width="1"/>
+<line x1="780.0" y1="140.0" x2="780.0" y2="680.0" stroke="#263042" stroke-width="1"/>
+<line x1="940.0" y1="140.0" x2="940.0" y2="680.0" stroke="#263042" stroke-width="1"/>
+<text x="286.0" y="175.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >Full</text>
+<rect x="300.0" y="156.0" width="328.0" height="20.0" rx="3" fill="#66B8FF" />
+<text x="636.0" y="171.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >41.0</text>
+<text x="670.0" y="171.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >9.55 ms</text>
+<rect x="300.0" y="180.0" width="291.2" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="599.2" y="195.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >36.4</text>
+<text x="633.2" y="195.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >10.75 ms</text>
+<text x="286.0" y="237.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >0.667</text>
+<rect x="300.0" y="218.0" width="417.6" height="20.0" rx="3" fill="#66B8FF" />
+<text x="725.6" y="233.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >52.2</text>
+<text x="759.6" y="233.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >6.01 ms</text>
+<rect x="300.0" y="242.0" width="350.4" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="658.4" y="257.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >43.8</text>
+<text x="692.4" y="257.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >5.85 ms</text>
+<text x="286.0" y="299.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >0.58</text>
+<rect x="300.0" y="280.0" width="420.8" height="20.0" rx="3" fill="#66B8FF" />
+<text x="728.8" y="295.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >52.6</text>
+<text x="762.8" y="295.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >5.39 ms</text>
+<rect x="300.0" y="304.0" width="332.8" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="640.8" y="319.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >41.6</text>
+<text x="674.8" y="319.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >5.18 ms</text>
+<text x="286.0" y="361.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >0.5</text>
+<rect x="300.0" y="342.0" width="435.2" height="20.0" rx="3" fill="#66B8FF" />
+<text x="743.2" y="357.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >54.4</text>
+<text x="777.2" y="357.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >4.03 ms</text>
+<rect x="300.0" y="366.0" width="366.4" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="674.4" y="381.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >45.8</text>
+<text x="708.4" y="381.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >3.80 ms</text>
+<text x="286.0" y="423.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >0.333</text>
+<rect x="300.0" y="404.0" width="425.6" height="20.0" rx="3" fill="#66B8FF" />
+<text x="733.6" y="419.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >53.2</text>
+<text x="767.6" y="419.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >5.11 ms</text>
+<rect x="300.0" y="428.0" width="350.4" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="658.4" y="443.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >43.8</text>
+<text x="692.4" y="443.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >5.01 ms</text>
+<text x="40.0" y="484.0" font-size="11.5" fill="#9aa3b2" font-weight="600" text-anchor="start" letter-spacing="1">SEVERAL PASSES</text>
+<text x="286.0" y="517.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >2 passes: Full + Full</text>
+<rect x="300.0" y="498.0" width="254.4" height="20.0" rx="3" fill="#66B8FF" />
+<text x="562.4" y="513.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >31.8</text>
+<text x="596.4" y="513.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >19.33 ms</text>
+<rect x="300.0" y="522.0" width="217.6" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="525.6" y="537.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >27.2</text>
+<text x="559.6" y="537.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >21.44 ms</text>
+<text x="286.0" y="579.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >2 passes: Full + Balanced</text>
+<rect x="300.0" y="560.0" width="291.2" height="20.0" rx="3" fill="#66B8FF" />
+<text x="599.2" y="575.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >36.4</text>
+<text x="633.2" y="575.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >15.39 ms</text>
+<rect x="300.0" y="584.0" width="228.8" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="536.8" y="599.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >28.6</text>
+<text x="570.8" y="599.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >17.43 ms</text>
+<text x="286.0" y="641.0" font-size="13.5" fill="#e8ebf0" font-weight="600" text-anchor="end" >3 passes: Full + Perf + Ultra Perf</text>
+<rect x="300.0" y="622.0" width="254.4" height="20.0" rx="3" fill="#66B8FF" />
+<text x="562.4" y="637.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >31.8</text>
+<text x="596.4" y="637.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >19.27 ms</text>
+<rect x="300.0" y="646.0" width="217.6" height="20.0" rx="3" fill="#DEAA7C" />
+<text x="525.6" y="661.0" font-size="13" fill="#e8ebf0" font-weight="700" text-anchor="start" >27.2</text>
+<text x="559.6" y="661.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >20.05 ms</text>
+<text x="300.0" y="696.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >0</text>
+<text x="460.0" y="696.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >20</text>
+<text x="620.0" y="696.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >40</text>
+<text x="780.0" y="696.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >60</text>
+<text x="940.0" y="696.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >80</text>
+<line x1="890.4" y1="140.0" x2="890.4" y2="680.0" stroke="#c8cdd8" stroke-width="1.4" stroke-dasharray="6 5"/>
+<text x="896.4" y="150.0" font-size="12" fill="#c8cdd8" font-weight="600" text-anchor="start" >73.8</text>
+<text x="620.0" y="716.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >frames per second</text>
+</svg>

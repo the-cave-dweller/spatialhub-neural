@@ -1,5 +1,6 @@
 #include "kernels.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -58,6 +59,14 @@ Kernels::~Kernels() {
   context_.destroyBuffer(syncBuffer_);
   context_.destroyBuffer(chainStatus_);
   context_.destroyBuffer(splitScratch_);
+  for (vk::Buffer& b : retiredScratch_) context_.destroyBuffer(b);
+}
+
+void Kernels::ensureSplitScratch(VkDeviceSize needed, VkDeviceSize wanted) {
+  if (splitScratch_.buffer != VK_NULL_HANDLE && needed <= splitScratchBytes_) return;
+  if (splitScratch_.buffer != VK_NULL_HANDLE) retiredScratch_.push_back(splitScratch_);
+  splitScratchBytes_ = std::max<VkDeviceSize>({16u << 20, needed, wanted});
+  splitScratch_ = context_.createBuffer(splitScratchBytes_, false, "split-K partials");
 }
 
 void Kernels::setSiluTable(const std::vector<uint16_t>& table) {
@@ -258,12 +267,9 @@ void Kernels::gemmFp8(VkCommandBuffer commands, const GemmFp8Args& a) {
     const VkDeviceSize partialBytes = (VkDeviceSize)vsplits * rowGroups * colGroups * warps * 48 * 128;   // fragment-order slices
     if (probe.good() && rowGroups <= 65535) {
       PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
-      if (vsplits > 1 && splitScratch_.buffer == VK_NULL_HANDLE) {
-        // sized once (launches already recorded hold its address): four times the first split shape covers the
-        // widest ViT GEMM of the same token count (qkv: 24 column groups x 2 splits vs the contract's 8 x 4)
-        splitScratchBytes_ = std::max<VkDeviceSize>(16u << 20, 4 * partialBytes);
-        splitScratch_ = context_.createBuffer(splitScratchBytes_, false, "split-K partials");
-      }
+      // four times the first split shape covers the widest ViT GEMM of the same token count (qkv: 24 column groups
+      // x 2 splits vs the contract's 8 x 4); a larger token count (a higher resolution) gets a larger scratch
+      if (vsplits > 1) ensureSplitScratch(partialBytes, 4 * partialBytes);
       check(vsplits == 1 || partialBytes <= splitScratchBytes_, "split-K partials exceed the scratch buffer (gemmv)");
       VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
       VkDeviceAddress pRes = a.residual ? context_.deviceAddress(a.residual->buffer) : pA;
@@ -310,7 +316,7 @@ void Kernels::gemmFp8(VkCommandBuffer commands, const GemmFp8Args& a) {
       PtxKernel& kernel = ptxKernel(entry + ".ptx", entry);
       const uint32_t splitStride = alignRows(a.rows) * a.N;
       if (tsplits > 1) {
-        if (splitScratch_.buffer == VK_NULL_HANDLE) { splitScratchBytes_ = 16u << 20; splitScratch_ = context_.createBuffer(splitScratchBytes_, false, "split-K partials"); }
+        ensureSplitScratch((VkDeviceSize)tsplits * splitStride * 2, 0);
         check((VkDeviceSize)tsplits * splitStride * 2 <= splitScratchBytes_, "split-K partials exceed the scratch buffer");
       }
       VkDeviceAddress pA = context_.deviceAddress(a.input->buffer), pW = context_.deviceAddress(*a.weights);
@@ -416,11 +422,8 @@ void Kernels::gemmFp8(VkCommandBuffer commands, const GemmFp8Args& a) {
   } push{a.rows, a.N, a.Nmatrix, a.weightColumnOffset, a.input->channels, a.inputColumnBase, a.output->channels,
          a.outputColumnOffset, a.auxByteOffset / 2, a.batches, a.N / tile, splitStride};
   if (splits > 1) {
-    // One fixed scratch: it may not be reallocated while recorded dispatches still reference it.
-    if (splitScratch_.buffer == VK_NULL_HANDLE) {
-      splitScratchBytes_ = 16u << 20;
-      splitScratch_ = context_.createBuffer(splitScratchBytes_, false, "split-K partials");
-    }
+    // Never reallocated in place (recorded dispatches still reference it): ensureSplitScratch retires a smaller one.
+    ensureSplitScratch((VkDeviceSize)splits * splitStride * 2, 0);
     check((VkDeviceSize)splits * splitStride * 2 <= splitScratchBytes_, "split-K partials exceed the scratch buffer");
   }
   const vk::Buffer* bindings[vk::kGenericBindings] = {};

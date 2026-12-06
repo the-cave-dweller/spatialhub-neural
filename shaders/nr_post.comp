@@ -13,7 +13,7 @@
    The compare line: on the other side of it the picture is written back exactly as it was read.
 
    After the second half of OpenDLSS-NR's demo/shaders/nr_composite.comp (MIT, Copyright (c) 2026 maan): its style
-   operator, intensity and tone upgrade, without its display transform. */
+   operator, intensity and tone upgrade, without its display transform. The grade after the style (nrGrade) is ours. */
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "nr_frame.glsl"
@@ -109,24 +109,150 @@ vec3 nrStyle(vec3 neural, float style, float tone) {
   return clamp(nrRgb(vec3(again.x, clamp(exp2(log2(again.y)), 0.0, 1.0), again.z)), vec3(0.0), vec3(1.0));
 }
 
-/* the network's answer at one of its pixels, as a display code value, with the style and the intensity on it */
+/* A grade of our own, after the style's and before the intensity, on display code values. With all four at zero it is not
+   run, and the picture is the one without it bit for bit.
+     warmth      red up and blue down by a tenth at 1 (the other way below zero), at the same luminance
+     shadows     a lift of the dark end that leaves black and the upper half where they are: x + s * c * x(1-x)^8, which
+                 is largest a ninth of the way up. Above zero c is 2.309: at 1, +0.10 of the range there, +0.04 at a third
+                 and +0.01 at a half (MEASURED in Raji: a quarter as much on its brightest quarter as on its darkest).
+                 Below zero c is 1: the dark end bends down to a toe that never turns back (its slope at black is 1 + s)
+     contrast    the style operator's own blend towards a smoothstep curve, with its knob out (Natural is -0.25 of it)
+     saturation  the style operator's own HSL multiplier, added to one (Natural is -0.10, Cinematic -0.15) */
+bool hasGrade() { return p.gradeShadows != 0.0 || p.gradeContrast != 0.0 || p.gradeSaturation != 0.0 || p.gradeWarmth != 0.0; }
+vec3 nrGrade(vec3 code) {
+  vec3 color = clamp(code, vec3(0.0), vec3(1.0));
+  if (p.gradeWarmth != 0.0) {
+    float before = luminance(color);
+    color.r *= 1.0 + 0.10 * p.gradeWarmth;
+    color.b *= 1.0 - 0.10 * p.gradeWarmth;
+    float after = luminance(color);
+    if (after > 0.0) color *= before / after;
+    color = clamp(color, vec3(0.0), vec3(1.0));
+  }
+  for (int c = 0; c < 3; c++) {
+    float x = color[c];
+    float rest = 1.0 - x;
+    rest *= rest;
+    rest *= rest;
+    x = clamp(x + p.gradeShadows * (p.gradeShadows > 0.0 ? 2.309 : 1.0) * x * rest * rest, 0.0, 1.0);
+    float square = x * x;
+    float curveDelta = fma(square, 3.0 - (x + x), -x);
+    color[c] = clamp(fma(p.gradeContrast, curveDelta, x), 0.0, 1.0);
+  }
+  if (p.gradeSaturation != 0.0) {
+    vec3 hsl = nrHsl(color);
+    color = nrRgb(vec3(hsl.x, clamp(hsl.y * (p.gradeSaturation + 1.0), 0.0, 1.0), hsl.z));
+  }
+  return clamp(color, vec3(0.0), vec3(1.0));
+}
+
+/* enlarging the edit (model_resolution below one): how far, in display code values, what the network saw at one of its
+   pixels may be from this pixel before that pixel's edit stops counting (a Gaussian of this width), and how much of the
+   four pixels' weight must be left for the whole edit to be kept */
+const float kEditLikeness = 0.08;
+const float kEditTrust = 0.25;
+
+/* the network's answer at one of its pixels, as a display code value, with the style, the grade and the intensity on it.
+   An answer that is not a finite number (the network's FP8 out of range, carried in the history) is the proxy: no edit */
 vec3 publishedAt(ivec2 q, vec3 proxyCode) {
   vec3 kept = texelFetch(uHistory, q, 0).rgb;
+  if (any(isnan(kept)) || any(isinf(kept))) return proxyCode;
+  bool graded = hasGrade();
   bool stylized = p.style != 0.0;
-  if (!stylized && p.intensity == 1.0) return kept;
+  if (!stylized && !graded && p.intensity == 1.0) return kept;
   vec3 styled = stylized ? nrStyle(kept, p.style, p.localTone) : kept;
+  if (graded) styled = nrGrade(styled);
   vec3 published;
   for (int c = 0; c < 3; c++) published[c] = truncateHalf(clamp(fma(p.intensity, styled[c] - proxyCode[c], proxyCode[c]), 0.0, 1.0));
   return published;
+}
+
+/* (0.4.0) the foveation's zones over the picture, to tune them (`foveated_overlay`): the full zone a little green, the
+   contour a little yellow, where the network does not run a little red, and a thin line on each zone's edge */
+vec3 fovTint(vec2 s, vec3 color, float white) {
+  vec2 d = abs(s - vec2(p.fovCx, p.fovCy));
+  bool full = d.x <= p.fovAx && d.y <= p.fovAy;
+  bool contour = d.x <= p.fovBx && d.y <= p.fovBy;
+  vec3 tint = full ? vec3(0.85, 1.12, 0.85) : contour ? vec3(1.1, 1.06, 0.78) : vec3(1.15, 0.82, 0.82);
+  vec2 pixel = 1.5 / vec2(p.size);
+  bool line = (abs(d.x - p.fovAx) < pixel.x && d.y <= p.fovAy) || (abs(d.y - p.fovAy) < pixel.y && d.x <= p.fovAx) ||
+              (abs(d.x - p.fovBx) < pixel.x && d.y <= p.fovBy) || (abs(d.y - p.fovBy) < pixel.y && d.x <= p.fovBx);
+  if (line) return (full || contour ? vec3(0.2, 1.0, 0.3) : vec3(1.0, 0.3, 0.2)) * white;
+  /* (0.4.1) the faces' boxes: a little cyan inside, a cyan line on the box, a thin blue one where the tile's fade ends */
+  for (int k = 0; k < int(p.faceSlots); k++) {
+    if (faceAlpha(k) <= 0.0) continue;
+    vec4 b = faceBox(k), r = faceRect(k);
+    vec2 e = abs(s - b.xy), inner = r.zw * (1.0 - 2.0 * p.faceGutter), o = abs(s - r.xy);
+    bool inBox = e.x <= b.z && e.y <= b.w;
+    if ((abs(e.x - b.z) < pixel.x && e.y <= b.w) || (abs(e.y - b.w) < pixel.y && e.x <= b.z)) return vec3(0.2, 0.95, 1.0) * white;
+    if ((abs(o.x - inner.x) < pixel.x && o.y <= inner.y) || (abs(o.y - inner.y) < pixel.y && o.x <= inner.x)) return vec3(0.3, 0.45, 1.0) * white;
+    if (inBox) return color * mix(vec3(1.0), vec3(0.8, 1.05, 1.15), faceAlpha(k));
+  }
+  return color * tint;
+}
+
+/* (0.4.1) the edit around a point of the field (in its pixels, minus half), enlarged to this pixel of the picture: the four
+   field pixels around it, inside one region (the grid or a tile).
+   Joint bilateral: a network pixel counts as much as what it saw is like this pixel. On a button's edge, a 1-px line
+   or a small glyph the network saw a blend of both sides (the detail is below its grid), and its edit there, put on
+   a pixel that is all one side, overshot it: a dark rim outside a bright button, a bright dash on a dark line. Such a
+   pixel takes the edit of the neighbours that saw something like it, and where none did it keeps less of the edit.
+   In the viewer's module only (a desktop's text and buttons); the layer's keeps the plain bilinear edit */
+vec3 editAround(vec2 at, vec4 bounds, vec3 proxyCode) {
+  ivec2 q0 = ivec2(floor(at));
+  vec2 f = at - vec2(q0);
+  vec3 edit = vec3(0.0);
+  float weights = 0.0;
+  for (int j = 0; j < 2; j++)
+    for (int i = 0; i < 2; i++) {
+      ivec2 q = clamp(q0 + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1);
+      vec3 there = proxyOf(sceneAt(q));
+      vec3 gap = abs(there - proxyCode);
+      float like = max(gap.r, max(gap.g, gap.b)) * (1.0 / kEditLikeness);
+      float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+#ifdef SHN_VIEWER
+      w *= exp(-like * like);
+#endif
+      edit += w * (publishedAt(q, there) - there);
+      weights += w;
+    }
+#ifdef SHN_VIEWER
+  edit = weights > 1e-4 ? edit / weights * smoothstep(0.0, kEditTrust, weights) : vec3(0.0);
+#endif
+  return edit;
 }
 
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(xy, p.size))) return;
   vec4 raw = texelFetch(uColor, xy, 0);
+#ifdef SHN_VIEWER
+  raw.a = 1.0;   /* a capture's fourth byte means nothing */
+#endif
   float u = (float(xy.x) + 0.5) / float(p.size.x);
   if (p.side > 0.5 ? u < p.split : u >= p.split) {   /* the other side of the compare line: as it was */
+    if (p.keepOther != 0u) return;                    /* or what another model left there */
     imageStore(uOut, xy, raw);
+    return;
+  }
+  /* (0.4.0) foveation: past the contour the network did not run, and the picture keeps its own pixels */
+  vec2 here = (vec2(xy) + 0.5) / vec2(p.size);
+  float keepMain = fovKeep(here);
+  /* (0.4.1) the face whose box weighs most here, and what it adds to the area's */
+  int faceTile = 0;
+  float faceBest = 0.0;
+  for (int k = 0; k < int(p.faceSlots); k++) {
+    float w = faceWeight(here, k);
+    if (w > faceBest) faceBest = w, faceTile = k;
+  }
+  float faceExtra = max(0.0, faceBest - keepMain);
+  float keep = keepMain + faceExtra;
+  float white = max(p.paperWhite, 0.05);
+#ifdef SHN_VIEWER
+  if (p.displayReferred > 0.5) white = 1.0;
+#endif
+  if (keep <= 0.0) {
+    imageStore(uOut, xy, p.fovOverlay != 0u ? vec4(fovTint(here, raw.rgb, white), raw.a) : raw);
     return;
   }
   vec3 scene = finiteNonnegative3(raw.rgb);
@@ -137,21 +263,32 @@ void main() {
   if (p.scaled == 0u) {
     published = publishedAt(xy, proxyCode);
   } else {
-    /* the edit at the network's four pixels around this one, enlarged; each on the proxy the network saw there */
-    vec2 valid = vec2(p.validWidth, p.validHeight);
-    vec2 at = (vec2(xy) + 0.5) / vec2(p.size) * valid - 0.5;
-    ivec2 q0 = ivec2(floor(at));
-    vec2 f = at - vec2(q0);
-    vec3 edit = vec3(0.0);
-    for (int j = 0; j < 2; j++)
-      for (int i = 0; i < 2; i++) {
-        ivec2 q = clamp(q0 + ivec2(i, j), ivec2(0), ivec2(valid) - 1);
-        vec3 there = proxyOf(sceneAt(q));
-        float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
-        edit += w * (publishedAt(q, there) - there);
-      }
+    /* the area's edit, and (0.4.1) a face's where its box adds to what the area keeps: the edit kept is the two together,
+       each by its own weight, so a face in the contour gets its detail and the area's stays where the face does not reach */
+    vec3 edit = keepMain > 0.0 ? editAround(pictureToGrid(here) * gridSize() - 0.5, regionBounds(-1), proxyCode) : vec3(0.0);
+    if (faceExtra > 0.0) {
+      vec4 r = faceRect(faceTile);
+      vec2 t = (here - r.xy) / (2.0 * r.zw) + 0.5;
+      vec4 bounds = regionBounds(faceTile);
+      vec3 faceEdit = editAround(bounds.xy + t * vec2(p.faceTileWidth, p.faceTileHeight) - 0.5, bounds, proxyCode);
+      edit = (edit * keepMain + faceEdit * faceExtra) / keep;
+    }
     published = clamp(proxyCode + edit, vec3(0.0), vec3(1.0));
   }
+#ifdef SHN_VIEWER
+  /* what the depth map says is far (the sky, a wallpaper behind the windows) stays as it came, with a soft edge */
+  if (p.hasDepth > 0.5 && p.farMask > 0.0) {
+    float near = textureLod(uDepth, (vec2(xy) + 0.5) / vec2(p.size), 0.0).r;
+    published = mix(proxyCode, published, smoothstep(p.farMask - p.farSoft, p.farMask + p.farSoft, near));
+  }
+  /* display-referred: the answer is the picture, with no tone to carry back */
+  if (p.displayReferred > 0.5) {
+    vec3 shown = keep < 1.0 ? mix(raw.rgb, published, keep) : published;
+    if (p.fovOverlay != 0u && p.fovOn != 0u) shown = fovTint(here, shown, 1.0);
+    imageStore(uOut, xy, vec4(shown, 1.0));
+    return;
+  }
+#endif
   vec3 proxyLinear = vec3(srgbDecode(proxyCode.r), srgbDecode(proxyCode.g), srgbDecode(proxyCode.b));
   vec3 neuralLinear = vec3(srgbDecode(published.r), srgbDecode(published.g), srgbDecode(published.b));
   vec3 upgraded = upgradeToneMap(original, proxyLinear, neuralLinear);
@@ -159,6 +296,8 @@ void main() {
   float upgradedY = luminance(upgraded);
   float ratio = originalY == 0.0 ? 1.0 : clamp(upgradedY / originalY, 0.0, 4.0);
   vec3 luminanceOnly = original * ratio;
-  vec3 result = (luminanceOnly + (upgraded - luminanceOnly) * p.colorStrength) * paper;
-  imageStore(uOut, xy, vec4(max(result, vec3(0.0)), raw.a));
+  vec3 result = max((luminanceOnly + (upgraded - luminanceOnly) * p.colorStrength) * paper, vec3(0.0));
+  if (keep < 1.0) result = mix(raw.rgb, result, keep);
+  if (p.fovOverlay != 0u && p.fovOn != 0u) result = fovTint(here, result, white);
+  imageStore(uOut, xy, vec4(result, raw.a));
 }

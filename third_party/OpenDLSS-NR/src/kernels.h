@@ -136,9 +136,13 @@ class Kernels {
   static uint32_t vitGemmSignals(uint32_t rows, uint32_t N);   // chain signals of a gemmv launch: one per published tile
   void fusedBlock32Ptx(VkCommandBuffer commands, const FusedBlock32Args& args);
 
-  // Split-K partial sums (one fixed scratch: launches already recorded hold its address).
+  // Split-K partial sums. Launches already recorded hold the scratch's address, so it is never reallocated in place:
+  // a larger shape (a higher resolution built later) gets a new, larger scratch and the old one is kept alive for the
+  // graphs recorded against it, until the kernels go.
   vk::Buffer splitScratch_{};
   VkDeviceSize splitScratchBytes_ = 0;
+  std::vector<vk::Buffer> retiredScratch_;
+  void ensureSplitScratch(VkDeviceSize needed, VkDeviceSize wanted);
 
   // Fused two-layer MLP (gemm_mlp.comp / mlp_e4m3.py): E4(E4(SiLU(A W1)) W2) per batch, hidden on chip.
   struct MlpArgs {

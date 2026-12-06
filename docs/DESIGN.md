@@ -7,10 +7,15 @@ own command buffer right before DLSS's kernels. This project puts a neural rende
 colour DLSS is about to read ("before DLSS"), and on what it has just written ("after DLSS"). It is an optional plugin;
 SpatialHub runs the same without it.
 
-Status: milestone 2. The network runs in the hold, before the upscaler (and after it), on the user's own extracted model,
-with its history, up to three passes, each at its own size, and a placement that moves by itself. It runs in a game next
-to Neural Forge, with one of the two acting and a switch between them while the game runs. Section 13 is what was built
-and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as written except where marked.
+Status: milestone 2, and the viewer's module. The network runs in the hold, before the upscaler (and after it), on the
+user's own extracted model, with its history, up to three passes, each at its own size, and a placement that moves by
+itself. It runs in a game next to Neural Forge, with one of the two acting and a switch between them while the game runs.
+Section 13 is what was built and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as
+written except where marked. Since 0.3.0 the plugin has a second module, `viewer.so`, which runs the same network in
+SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that. Also in 0.3.0: the
+edit cache, models of the user's own and what each costs against Neural Forge (section 16, docs/MODELS.md). Since
+0.4.0, foveation: the network whole where the viewer looks and lighter towards the sides, steered by the head or by what
+moves (section 17).
 
 ## 1. The two halves
 
@@ -20,8 +25,10 @@ and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from,
 | | `capa/neural_hook.h` (inside `capa/spatialhub_layer.cpp`) | Finds DLSS's evaluate, calls the plugin, puts the game's compute state back. |
 | | `src/neural_plugin_ctl.h`, `src/launch_decision.h` (`ownNeural`) | Is the plugin installed, each game's settings file, and the launch rule. |
 | | `src/preferencias.cpp` (Efectos › Renderizado neuronal) | «Dónde corre» → «En el juego · SpatialHub», with its rows. |
+| | `src/neural_viewer.h`, `src/neural_stage.*`, `src/neural_viewer_host.h` (0.3.0, section 14) | The viewer's interface, the stage that calls the module on each captured frame, and its settings and status. |
 | This repository | `include/spatialhub/neural_plugin.h` | The same interface file, copied (`tools/check_interface.sh` compares them). |
 | | `src/plugin.cpp`, `shaders/test_pass.comp` | The plugin: the hold's commands and the pass. |
+| | `include/spatialhub/neural_viewer.h`, `src/viewer.cpp` (0.3.0, section 14) | The viewer's module, `viewer.so`: the network on the finished frame. |
 | | `tests/` | The hold without a game: a Vulkan program that does what a game does around a DLSS evaluate. |
 | | `third_party/OpenDLSS-NR/` | The network's implementation (MIT), unchanged so far. |
 
@@ -40,6 +47,7 @@ with a manifest and the modules it brings:
 
     plugin.conf       id = neural · abi = 1 · version = 0.1.0 · layer = layer.so · requires = layer
     layer.so          the module SpatialHub's Vulkan layer opens
+    viewer.so         (0.3.0) the module SpatialHub's viewer opens, named by `viewer = viewer.so` (section 14)
 
 The layer reads `plugin.conf` first and opens nothing unless `id` is `neural` and `abi` is the interface's version.
 **The module's name is `layer.so`**, the family's name for "what the Vulkan layer loads" (next to `panel.so`,
@@ -405,7 +413,12 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `history` | 1 (the default), 0 | plugin |
 | `motion_units`, `motion_sign` | what the game's vectors are, when the default is wrong: `own` pixels of their image (default), `render`, `uv`, `clip`; 1 or −1 | plugin |
 | `exposure`, `color_strength`, `auto_mask`, `noise`, `chain` | the scene value that is display white (1), how much of the model's colour (1), the network's own skin mask (1), `moving` noise without a history, launches chained by counters (0) | plugin |
+| `grade_shadows`, `grade_contrast`, `grade_saturation`, `grade_warmth` | −1..1 each, 0 none: a grade on the network's answer, after the style's and before the intensity (section 15.4) | plugin |
 | `neural_forge` | 1: Neural Forge is the one chosen where both go in the game (section 13) | SpatialHub's launcher |
+
+The viewer's module (section 14) reads sections of its own in the same file, `[desktop]`, `[video]`, `[viewer]` and
+`[viewer:<Steam app id>]`, with the look's keys above (not `placement`, `compare…`, `debug`, `network` or `motion_…`;
+`passes…` since 0.3.1) and three of its own: `far_mask`, `far_soft` and `model`; its `history` also takes `still`.
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
@@ -629,7 +642,7 @@ comes after the core renderer works (milestones 2 to 4). What is fixed already, 
 |---|---|---|---|
 | «En la tarjeta del juego» | everything on the game's card | nothing | the model's time comes out of the game's frame |
 | **«Ida y vuelta»** | only the model on the second card; the game's card still shows the frame | out: the held input, depth and vectors at render size (about 8 MB each at 1080p). Back: the model's **edit**, not a picture | the game's command buffer cannot wait for another device, so the edit is one frame late: it is put on the next frame along the motion vectors. That is the edit cache, so milestone 4 comes first |
-| **«La muestra ella»** | the second card shows the frame and runs the model; nothing returns to the game's card and the model never moves back | the finished frame, once | the monitor has to hang from the second card and KWin composite there. In SpatialHub that is the Offload section's «Tarjeta de render» case: the game draws on one card and the viewer, on the display card, already receives its frames. So this mode is the model **in the viewer**, the grey «En el visor» of «Dónde corre», on the finished frame, with the layer's depth and HUD mask (which already reach the viewer) and the viewer's own flow for motion |
+| **«La muestra ella»** (its network half is built: `viewer.so`, section 14) | the second card shows the frame and runs the model; nothing returns to the game's card and the model never moves back | the finished frame, once | the monitor has to hang from the second card and KWin composite there. In SpatialHub that is the Offload section's «Tarjeta de render» case: the game draws on one card and the viewer, on the display card, already receives its frames. So this mode is the model **in the viewer**, the grey «En el visor» of «Dónde corre», on the finished frame, with the layer's depth and HUD mask (which already reach the viewer) and the viewer's own flow for motion |
 | «Automática» | a trial, as Neural Forge's: the game's card and «Ida y vuelta» measured for about a second each, the faster kept, tried again when the render size changes | | only between those two, which a running game can switch. «La muestra ella» is decided at launch (which card draws), so it is chosen, never tried. The default, as Rodolfo asked for Neural Forge's («que la automática sea la default») |
 
 What it takes:
@@ -657,6 +670,8 @@ What it takes:
 - **OpenDLSS-NR**: MIT, under `third_party/OpenDLSS-NR` with its `LICENSE` and `NOTICE` unchanged and
   `UPSTREAM.md` naming the commit and what was left out. MIT code may be kept inside a CC BY-NC-SA project; its
   notice stays with it.
+- **FoveatedDLSS5** (0.4.0, section 17): MIT. Its foveation's algorithm is ported, none of its code;
+  `third_party/FoveatedDLSS5/NOTICE.md` keeps its notice and says what came from it.
 - **Neural Forge**: AGPL-3.0-or-later. Read for understanding only. No code, shader, table or file format of it is
   here. Its AGPL layer could not be combined with CC BY-NC-SA code in one library, which is one reason this is a
   separate implementation and not a fork.
@@ -828,7 +843,9 @@ than on NF». What produced it, so that later work does not change it unnoticed:
   counterpart for (`transfer`, `transfer_strength = 1.05`, `max_ratio = 1`, `white_point…`). Ours runs the network on
   every frame; Neural Forge ran it with `model_interval = 2` and an edit cache. Ours carries its history without the
   camera's jitter. Which of these makes the deeper shadows was NOT MEASURED.
-- A check that the look has not moved: not built. The numbers above and the captures are the reference.
+- A check that the look has not moved: `tools/control-scan.py` (section 15.3) runs the network on one kept frame at any
+  settings, so two builds can be compared on the same picture. Done once, for the branch that added the grade: this
+  look's result on a Raji frame is the same file bit for bit as 0.2.0's (section 15.5). It is not run by itself.
 
 ### 13.7 The model, looked for once
 
@@ -837,8 +854,10 @@ plugin's own folder, SpatialHub's, Neural Forge's); else the user's `nvngx_dlssn
 Forge keeps the one it was given, the plugin's `import/` folder, the downloads folder) and, with Neural Forge's
 command line installed, extracted with its `extract-model`; else it says which file is needed and where to put it.
 Tested in a temporary home: nothing there (the instructions); the DLL in `Descargas` (extracted, 11 stage files,
-found on the next run). NOT BUILT: an extractor of our own for a computer without Neural Forge, and extracting by
-itself when the file appears. Nothing ships or downloads the DLL or the weights.
+found on the next run). Since 0.4.3 the extraction is the plugin's own (`neural-models extract`, and `extract.so` for
+SpatialHub; docs/MODELS.md, «The extractor»), byte for byte Neural Forge's, so Neural Forge is not needed; its command
+line is only the fallback of an install without `neural-models`. NOT BUILT: extracting by itself when the file appears
+(SpatialHub's side). Nothing ships or downloads the DLL or the weights.
 
 ### 13.8 Not done in this milestone
 
@@ -849,57 +868,952 @@ itself when the file appears. Nothing ships or downloads the DLL or the weights.
 - The VRAM guard, a scene-cut detector, the edit cache, the camera's jitter (section 7).
 - A second render size was only run through the hold test (Raji stayed at 1920x1080 in these runs).
 
-## 14. The desktop and videos: the network in the viewer (assessed, not built)
+## 14. The desktop, videos and any game: the network in the viewer (built 6 Dec 2026, plugin 0.3.0)
 
-Rodolfo: «revisa si hay forma de aplicarlo en el escritorio y los vídeos, puesto que ya tenemos depth».
+Rodolfo: «revisa si hay forma de aplicarlo en el escritorio y los vídeos, puesto que ya tenemos depth»; and then: «correrlo
+donde sea con el visor, aprovechando inyectarlo, en juegos o escritorio».
 
-**Can it run there?** Yes. The network needs one picture and, for steadiness, where each pixel was a frame ago. It
-does not need depth at all (its lanes carry colour, noise, the history and five numbers), and it does not need jitter:
-a captured desktop or video frame has none, which removes the one thing section 13.2 cannot know inside a game. What
-the viewer has: the captured colour (display-referred already, so the proxy is the sRGB picture itself, with no
-exposure guess and no tone upgrade on the way back for SDR), Weft's optical flow as motion vectors (in the viewer's own
-pixels, with its own occlusion sense), and the depth map, which is useful around the network and not inside it: to keep
-the sky or the far plane out (Neural Forge's `mask_sky`), and to tell a scene cut.
+The plugin has a second module, `viewer.so`, next to `layer.so`. SpatialHub's viewer opens it and runs the same network on
+the FINISHED frame it has captured: the desktop (Full 3D), a video, and any game, with or without an upscaler of its
+own, including the ones where the hold cannot run. It is GITC Uplift's «On Present» stage (docs/REFERENCES.md) in
+SpatialHub's own place for it, and the «La muestra ella» mode of milestone 5. No code of GITC Uplift was taken: nothing
+of it is under `third_party/`.
 
-**What it costs.** The same kernels at the same sizes: MEASURED on the RTX 4090, 4.5 ms at 1282x722, 6.6 ms at 1710x963,
-8.4 ms at 1920x1080, 13.5 ms at 2564x1444 (section 13.4); a 3840x2160 frame at full size is about 30 ms (not measured
-here on the 4090; OpenDLSS-NR's own figure on a smaller card is 29.3 ms). So a 4K desktop or video wants
-`model_resolution` 0.5 (1920x1080, about 8.4 ms) or 0.333, enlarged as an edit over the full picture, as in the game.
-A 24 or 30 frame video leaves 33 to 41 ms a frame: one network run per SOURCE frame fits, and Weft's generated frames
-in between carry the edit along the flow instead of running the network again (that is the edit cache of milestone 4,
-with the viewer's own flow). The desktop is mostly still: run on change only (the capture's damage), per window or per
-changed region rounded up to the network's field, and keep the last answer otherwise. On the RTX 5080 (the display
-card here) the same kernels run (the hold test passes on it: 2.7 to 3.0 ms at 640x360); its time at the sizes above is
-NOT MEASURED.
+What this section was before («assessed, not built») is kept where it still holds: the rules, and what was to be
+measured first, which is now measured (14.10 to 14.12). Everything marked MEASURED was run on the development machine on
+6 Dec 2026 (RTX 4090 and RTX 5080, driver 620.85.02); evidence in `/var/tmp/spatialhub-neural-viewer/` there.
 
-**Quality against the game's.** Lower: the finished frame carries the HUD, text and compression, and the network edits
-whatever it is shown. In a game the viewer has the layer's HUD mask; on the desktop there is none, and text is the
-risk: a window class list (browsers and editors off by default, video players and full-screen windows on) and the
-depth map's flat regions are the tools. Videos are the good case: no text, a known frame rate, and the picture is what
-the network was made for.
+### 14.1 Where it sits
 
-**How it composes.** The network goes first, on the captured frame, in 2D, before the shader effects and before the
-weave: both eyes are then made from the same edited picture, so they cannot disagree. Weft generates from the edited
-frames and carries the edit with them. The preview's compare line divides it like everything else.
+The pass goes FIRST, on the captured 2D frame: before the shader effects, before frame generation and before the weave.
+In SpatialHub (`src/neural_stage.*`, `VkWeave::neuralSource`): when a source frame arrives, the viewer records the
+module's commands in a command buffer of its own and submits it on its own queue at once, and the edited picture takes
+the source's place. Whatever the viewer records afterwards comes after it on that queue: the copy frame generation takes
+of the real frame, the effects, the depth refinement, the weave. So:
 
-**Rules (Rodolfo, 6 Dec 2026).**
-1. The desktop and videos have their OWN neural settings and profiles, never a game's: sections `[desktop]` and
-   `[video]` in `~/.config/spatialhub/plugins/neural.conf` (and per window class or per player later), their own pages
-   in Efectos › Renderizado neuronal, and their own profile owners in the profile store. Nothing is inherited from a
-   game's section; `[default]` stays the games' default.
-2. NEVER TWICE ON ONE PICTURE. When a game starts with a renderer in it (Neural Forge or ours, before or after DLSS,
-   or Neural Forge on the finished frame), the viewer's pass switches itself off for that game's frames, and comes back
-   when the game ends. The viewer already knows both facts: the layer's status file (`neural-status-<pid>`, `holding`)
-   for ours and Neural Forge's status for its own. And in the game only one of the two acts at any moment (the guard of
-   section 13.5). Each hand-off is logged once and shown in the tab's «Ahora» row.
+- both eyes are made from the same edited picture, and cannot disagree;
+- Weft (and MAKO FG) generate from the EDITED real frames and carry the edit along their own flow: one run of the network
+  per SOURCE frame, none per generated frame;
+- the frame as it came is kept until the card has run its pass, and the last one stays, for the re-runs of 14.9.
 
-**What it takes to build** (this is the layout's `viewer.so`, and the «La muestra ella» mode of milestone 5):
-1. `src/nr/` as a library with a second host: the viewer owns its device and queue, so uploads and the graph can go
-   the ordinary way there; the tape and the game-side host stay for the layer's module.
-2. A viewer interface in SpatialHub (like `neural_plugin.h`: a C ABI, the frame's colour, flow and depth as images, one
-   call per source frame), and the pass in front of the effects' chain.
-3. The proxy for display-referred input (no shoulder, no tone upgrade), HDR captures through the same proxy as games.
-4. Run-on-change for the desktop; one run per source frame and flow-carried edits for videos.
-5. The settings, pages and profiles of rule 1, and the hand-off of rule 2.
-6. To measure first: the 5080's times at 0.5 and 0.333 of 4K; the flow's quality as the history's motion on real
-   videos (film grain, cuts); what text looks like through the network at each strength.
+It is not asynchronous: the run is on the viewer's one queue, in front of the frame that shows it, so that frame is later
+by the run's time. A second queue or a device of its own for the network is NOT BUILT (14.13).
+
+### 14.2 The interface (version 1): `include/spatialhub/neural_viewer.h`
+
+In the family of `neural_plugin.h`: C only, one version constant (`SHV_ABI_VERSION`), `struct_size` first in every
+struct that may grow, a table of host functions (`log`, `device_proc`, `instance_proc`) instead of symbols to link, one
+export (`shv_plugin_entry`). The same file is `src/neural_viewer.h` in SpatialHub; `tools/check_interface.sh` compares
+both interfaces now.
+
+- `query_device(host, physical_device, request)`, before the viewer makes its device: the extensions and the feature
+  structs the network needs, or `refusal`, a sentence that says why this card cannot.
+- `create(host, info)`: the device, its queue family, whether everything asked for went in, the settings file, the folder
+  for the status file. A card that cannot still gets a module: one that only says why, in its status file.
+- `configure(content, text)`: the settings lines of one kind of content (`SHV_CONTENT_DESKTOP`, `_VIDEO`, `_GAME`), at
+  first and whenever they change; the viewer's own `aside = <who>` line comes after them (14.8).
+- `record(frame)`: ONE CALL PER SOURCE FRAME. A command buffer of the viewer's, the captured `color` (read only: it may be
+  the compositor's own buffer), `out` (the viewer's image the edited picture goes to), and optionally `flow` (with its
+  scale and which two channels hold it) and `depth`; `SHV_FRAME_HDR` with `paper_white`, `SHV_FRAME_RESET` for a cut,
+  `SHV_FRAME_FLOW` when the flow is this frame's; `compare_split`, the preview's line. `SHV_RECORD_NOTHING` back and
+  the viewer shows the frame as it came.
+- `tick(presented)` once per frame the viewer presents (timings, the status file, releasing), `status()`, `destroy()`.
+
+The manifest gains `viewer = viewer.so`; a plugin without the line has no viewer module, and SpatialHub then shows «En el
+visor» in grey («sin el módulo»). `SPATIALHUB_NEURAL_VIEWER=/path/module.so` names one outright, for tests;
+`SPATIALHUB_NEURAL_VIEWER_OFF=1` keeps an installed one out of a viewer.
+
+### 14.3 `src/nr/` under two owners
+
+`nrhost::bind` took the layer's host struct; it takes a neutral `nrhost::Owner` now (a log line, the device's functions,
+and how to name the device in what it says), which `plugin.cpp` and `viewer.cpp` each fill. `nrnet::Network` and
+`nrnet::find` follow. Each module links its own copy of the network's sources and of this host: the two never share a
+process, and each keeps its own state.
+
+The viewer owns its device and its queue, so uploads and the graph COULD go the ordinary way there (upstream's
+`vk_context.cpp`: a submit and a wait per upload, push constants, the graph recorded every frame). They do not, on
+purpose, and the game's host is used as it is:
+- the viewer hands over a command buffer and submits it itself, exactly as the layer hands over the game's: a tape played
+  into it is the same work for both, and cheaper each frame than recording the graph again;
+- the kernels are the SAME prebuilt ones (`nr/shaders`, `nr/ptx`), whose parameter blocks are uniform blocks because a
+  game's command buffer may take no push constants: one set of kernels serves both modules;
+- the weights' upload (286 MiB) goes into the first frame's command buffer, as in a game. A submit of the loader thread's
+  own would need the viewer's queue under a lock with its render thread.
+What IS different is in `viewer.cpp`, not in the host: the device's features (14.4), the proxy (14.5), the history's
+motion (14.6), per-content settings (14.7) and the status file.
+
+The layer's module is unchanged in what it does: MEASURED after the change, `tests/run_hold_test.sh` passes on the RTX
+5080 with the test pass (6 of 8 held before and after, the card ran every one) and with the network (395 of 600 frames
+held, 0 failures, left half edited, right half untouched, the game's markers right). The three passes around the network
+are compiled a second time with `SHN_VIEWER` defined; without it the shaders' text is what it was.
+
+### 14.4 The device, and the card it runs on
+
+The module asks for `VK_NV_cuda_kernel_launch`, `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and
+`VK_EXT_shader_float8` with their feature structs, and for the core features the kernels use, which a game's device has
+from the game and the viewer's did not: buffer device addresses, 8 and 16 bit storage, half floats, 8, 16 and 64 bit
+integers, the Vulkan memory model, subgroup size control and maintenance4 (upstream's `DeviceRequirements` without what
+only its tool uses). SpatialHub's `VkDev::createDevice` asks the module once the card is chosen, merges the core structs
+into its own (every feature the module sets is turned on) and links the module's own structs behind its chain; if the
+device cannot be made that way it is made as always and the module is told. The viewer's device only changes where the
+module is installed.
+
+**Which card.** MEASURED on 6 Dec 2026, from the viewer's own log of Rodolfo's Full 3D session on DP-4 (the Odyssey):
+«gpu 0: NVIDIA GeForce RTX 4090 … la del monitor 3D», and the viewer on it. The RTX 5080 held the depth network and
+Weft's offloaded analysis. Both cards have all four extensions (vulkaninfo), and the module ran on both.
+A card that cannot (no kernel launches before the RTX 40; any card that is not NVIDIA's) is refused cleanly: `refusal`
+says why («… is not an NVIDIA card …», «… has no VK_NV_cuda_kernel_launch: the network needs an RTX 40 or newer»), the
+device is made as always, the module's status file says `capable = 0` with the reason, and SpatialHub's menu shows «En
+el visor» in grey with «la tarjeta no puede» and the reason in the «Ahora» row's help. MEASURED with `tests/viewer_test`
+on this machine's AMD integrated card (the refusal, nothing recorded, the status file). NOT TESTED: the real viewer on
+a card that cannot (no monitor hangs from one here), and an RTX 30.
+
+### 14.5 The picture
+
+- **An SDR capture is display-referred**: 8-bit code values. It is its own proxy: no exposure, no shoulder, no curve on
+  the way in, and no tone upgrade on the way back (the network's answer, with the style and the intensity, IS the
+  picture). The blit into the module's RGBA16F image and back converts the 8 bits.
+- **An HDR capture** (`SHV_FRAME_HDR`) goes through the proxy a game's frame goes through, with `paper_white` over
+  `exposure`. SpatialHub's captures are 8-bit today, so the viewer never sets the flag: MEASURED only in
+  `tests/viewer_test --hdr` (halves holding scene values: edited, every value finite).
+- **The compare line** comes with each frame (`compare_split`): the picture as it came left of it, the edit right of it,
+  as the layer's module does with the panel's line in a game. In the viewer the line is the effects preview's own
+  (`VkWeave::neuralLine`, the arithmetic of `pintarVista`), so the pass is divided like every other effect, and frame
+  generation inherits it because it generates from the edited frames. MEASURED in `viewer_test`: left of the line every
+  pixel is the captured one, bit for bit. NOT TESTED on a real panel with its preview open.
+- **Depth is for masks, not for the network** (its lanes carry no depth). `far_mask` (0 off, up to 1): what the viewer's
+  depth map says is farther than that is left as it came, with a soft edge (`far_soft`): the sky of a video, the
+  wallpaper behind the windows. The map is the weave's own (how near in its first channel), the left eye's and possibly
+  a frame or two old, so an edge is off by that eye's parallax. BUILT and run with a drawn map in `viewer_test`; how it
+  looks on a real desktop was NOT LOOKED AT.
+
+### 14.6 The history, and which model: the two options for the desktop and videos
+
+The network is temporal: it expects its previous answer, carried to where each pixel was. A captured frame has no motion
+vectors and no jitter. Two ways to live with that, both in place:
+
+**(a) The official model, with Weft's optical flow as the motion vectors.** `NeuralStage` keeps a Weft of its own
+(SpatialHub's `weft.h`, analysis only) on a copy of the last two frames about 540 rows high, in the same submit and
+ahead of the module's commands; the flow's last two channels say where each texel of the new frame came from, in the
+flow's own texels, which is the «previous = current + vector» the history wants. `history = 1` (the default) uses it;
+`history = still` also keeps the history in place where there is no flow (right for what does not move: a desktop);
+`history = 0` runs without one, with the same noise every frame so that what the network invents stays put.
+MEASURED (`weft_test carry` in SpatialHub: the previous frame read where the flow says, against the new frame, mean
+difference of 255, 24 pairs of consecutive frames at 960x540):
+
+| Clip | Carried along the flow | Not carried | Texels the carry leaves worse (by more than 3) |
+|---|---|---|---|
+| A real 4K camera clip, waves from above, 30 frames a second | 3.75 | 6.58 | 11.4 % |
+| A cartoon clip, 25 frames a second | 0.62 | 1.02 | 4.9 % |
+| The first clip with heavy grain added (ffmpeg `noise=18`, new each frame) | 20.30 | 24.47 | 29.3 % |
+| ONE pair across a cut (two different clips) | 46.19 | 63.68 | 21.8 %, with a mean «motion» of 129 texels |
+
+So the flow carries a clean picture well (the difference falls by about 40 %), grain defeats much of it (the measure is
+mostly the grain itself), and at a cut the flow is noise: nothing tells the module a cut today (`SHV_FRAME_RESET` is in
+the interface, and the stage never sets it between two frames of the same size). The network's own blend weight is the
+only thing between a cut and a ghost of the frame before. NOT MEASURED: what that looks like on screen; a cut detector
+is not built. No jitter is missing here, which is the one thing section 13.2 cannot know in a game.
+
+**(b) A single-frame model, supplied by the user.** musubi-tuner-scripts (docs/REFERENCES.md) can train DLSS-NR on single
+frames, and such a model needs no motion vectors and no jitter: exactly what the viewer lacks. It is the better fit for
+the desktop and videos, and the preference when one is installed. The viewer's model is a setting: `model = <name>`
+(default `official`) in the content's section. Any other name is a folder the user made,
+`~/.local/share/spatialhub/plugins/neural/models/<name>/`, with the extraction's own layout (`manifest.json`, `model/`)
+and a `model.conf` whose `training = temporal | single-frame | unknown` says how it was trained. With `single-frame`
+the module never gives it a history or a flow, whatever `history` says. A name that is not installed leaves the frames
+untouched and says so («the model «x» is not installed (looked in …)»): no name falls back to another model. Changing
+the name while the viewer runs retires the loaded model once nothing recorded can still use it.
+BUILT: the setting, the folder, `model.conf`, the no-history rule. MEASURED: a name that is not installed (`viewer_test`).
+The registry (listing, importing, downloading, deleting, choosing per page and per profile) is BUILT since: docs/MODELS.md. NOT TESTED: a real single-frame model; there is none on this machine, and nothing here
+downloads weights.
+
+### 14.7 Rule 1: the desktop and videos have their OWN settings and profiles
+
+`~/.config/spatialhub/plugins/neural.conf`, sections of their own, read by the viewer once a second:
+
+    [desktop]             the desktop (Full 3D)
+    [video]               a video
+    [viewer]              a game through the viewer, every game
+    [viewer:<Steam id>]   a game's own, over [viewer]
+
+Nothing is inherited from `[default]` or from a game's in-game section (SpatialHub's `tools/test_neural_viewer.cpp`
+checks it both ways). Keys: `enabled`, `preset`, `intensity`, `local_tone`, `local_structure`, `skin_structure`,
+`style`, `model_resolution`, `history` (0, 1, `still`), `far_mask`, `far_soft`, `model`, and `exposure`,
+`color_strength`, `auto_mask`, `noise`, `chain` as in section 9. Since 0.3.0 also the grade of section 15 (`grade_shadows`, `grade_contrast`,
+`grade_saturation`, `grade_warmth`), on the same parameter block: the grade's four values first, the viewer's own after them. Since 0.3.1 also `passes` and the later passes' keys
+(`pass2_scale`, `pass2_intensity`, `pass2_preset`, `pass2_style`, `pass2_local_tone`, `pass2_local_structure`,
+`pass2_skin_structure`, and `pass3_…`), with the layer module's ranges and meaning (14.14).
+In the menu (Efectos › Renderizado neuronal): the videos' page and the desktop's page have the tab now, with their own
+rows and «Perfiles de vídeos» / «Perfiles del escritorio»; on a game's page «Dónde corre» has «En el visor» as its
+third place, which writes `[viewer]` or `[viewer:<id>]` and takes our in-game renderer off for that page. Profiles:
+`profiles/viewer/<owner>/<name>.conf`, owner `desktop`, `video`, `default` or a game's id. A page switched on for the
+first time starts on half the picture (`model_resolution = 0.5`), and the desktop on the Light preset with
+`history = still`.
+
+### 14.8 Rule 2: never twice on one picture
+
+The decision is the viewer's, because it is the one that sees the game: before each source frame (at most ten times a
+second) it reads the layer module's status files (`neural-status-<pid>`: `holding = 1`), and a thread that already
+existed for the depth labels asks Neural Forge's own status once a second, only for a game that has its layer in it
+(before DLSS, after it, both, or its finished frame). While either acts, the viewer hands the module `aside = ours:<game>`
+or `aside = neural-forge` after the settings, runs nothing, and shows the frames as they came; when it stops (the game
+ended, or its renderer was switched off), the line goes and the pass is back. On the desktop the game is one more window
+of the picture, so the desktop's pass stands aside too. Each hand-off is logged once («standing aside: a renderer inside
+the game acts on this picture (ours:730390)», «nobody acts inside a game any more: the viewer's pass is back») and the
+module's status file carries `aside`, which the menu's «Ahora» row shows («En pausa: ya actúa el renderizado de
+SpatialHub dentro del juego»).
+
+MEASURED in SpatialHub's real viewer (the headless bench, a 4K video source at 24 frames a second, the pass running at
+24 runs a second): a status file of a «game» holding appeared; two more frames ran (107 against 105), then none for the
+seven seconds it held; two seconds after it said it held nothing the pass was running again (154, then 274). Both lines
+were logged once. The stage looks ten times a second, so the overlap is under a tenth of a second plus the frames in
+flight for our own renderer, and up to about a second for Neural Forge, whose status is a run of its command line.
+NOT TESTED: with a real game (Raji with our layer module holding, or with Neural Forge); the Neural Forge side was only
+checked as a function of what its status says.
+
+### 14.9 Cost control
+
+- **Run on change.** The capture of a whole screen already drops the buffers whose damage is empty (SpatialHub 2.0), so
+  a frame arrives only when the desktop changed: one run per frame that arrives is run-on-change, and the last answer
+  stays on screen otherwise. MEASURED in the real viewer on a still 3840x2160 picture: 1 run in 12 seconds. A frame that
+  arrived while the network was loading, or before the pass was switched on, is taken as soon as the pass can (asked
+  ten times a second), so a desktop that stands still is edited too.
+- **A picture that stands still is made again** when the preview's line moves or its settings change, from the frame
+  as it came (kept for that), and goes back to the frame as it came when the pass is switched off or stands aside.
+- **Videos: one run per source frame.** MEASURED in the real viewer: a 24 frame source with Weft filling a 60 Hz screen:
+  281 runs in 11.7 seconds, 24 a second, and the generated frames carry the edit.
+- **`model_resolution`**: the network on a part of the picture, its edit enlarged over the whole of it, as in a game.
+  (0.3.2) In the viewer the edit is enlarged JOINT-BILATERALLY: each of the four network pixels counts as much as what it
+  saw is like the pixel being written (a Gaussian of 0.08 in display code values), and where none of them is alike the
+  pixel keeps less of the edit. A desktop has detail below the network's grid at 0.333 (a button's edge, a 1-px line, a
+  glyph): the network saw a blend of both sides there, and its edit put on a pixel that is all one side overshot it, a
+  dark rim outside a bright button or a bright dash on a line, which flickered on the frames the network ran (every
+  third with the edit cache). MEASURED with `viewer_test --every` on a capture of a real 4K desktop at 0.333: specks
+  (a pixel at an edge taken more than 16 past the capture's own 7x7 range) 11619 → 6506, fewer than the network makes
+  at full size (7229); on a moving picture 6000-14700 a frame, peaking on the network's frames → 4100-5100, steady; mean
+  change 5.77 → 5.67 of 255. A network answer that is not a finite number is the proxy, and does not enter the history.
+  The layer's module (games) keeps the plain bilinear edit.
+- The edit cache with the viewer's flow (`model_interval`): BUILT since, section 16. NOT BUILT: a run on the changed region alone (per window, or the damage rounded up to the network's field); the
+  VRAM guard.
+
+### 14.10 What it costs: the module alone, per size (`viewer_test`, 40 frames each)
+
+A 3840x2160 SDR picture (a drawn desktop, a frame of a real 4K video, a capture of Raji), no compare line, the flow at
+zero. «Network» is the network's own time on the card; the whole pass (proxy, network, composite) is within 0.3 ms of it.
+The RTX 4090 was the card of Rodolfo's Full 3D session at the time (about 40 % busy), the RTX 5080 was nearly idle.
+
+| `model_resolution` | network size | RTX 5080, desktop / video / game | RTX 4090 (busy), desktop / video / game |
+|---|---|---|---|
+| 1 | 3840x2160 | 21.7 / 21.7 / 21.6 ms | 29.0 / 28.7 / 28.8 ms |
+| 0.667 | 2561x1441 | 11.2 / 10.9 / 11.1 ms | 15.1 / 15.0 / 14.7 ms |
+| 0.5 | 1920x1080 | 7.3 / 7.3 / 7.1 ms | 9.2 / 9.1 / 9.2 ms |
+| 0.333 | 1279x719 | 4.1 / 4.3 / 4.1 ms | 5.6 / 5.2 / 5.2 ms |
+
+The content does not change the cost: only the size does. Weft's analysis for the history (a 960x540 pair) adds 0.47 ms
+a source frame (median; 0.70 at p95) on the RTX 4090.
+
+### 14.11 In SpatialHub's real viewer (headless bench, `tools/prueba-aparte.sh`, RTX 4090)
+
+The status file sampled for the last five seconds of each step, the settings changed while it ran (Reference, history
+along the flow). The desktop and the Raji capture were offered on every frame (`SPATIALHUB_NEURAL_VIEWER_EVERY_FRAME=1`,
+the worst case: a desktop that never stands still); the video is a 24 frames a second source with Weft filling 60 Hz.
+
+| `model_resolution` | desktop: network / runs a second | video (24 fps) | Raji capture |
+|---|---|---|---|
+| 1 | 27.9 ms / 29 | 28.2 ms / 24 | 28.5 ms / 29 |
+| 0.667 | 14.2 ms / 42 | 14.8 ms / 24 | 14.2 ms / 44 |
+| 0.5 | 7.9 ms / 60 | 8.9 ms / 24 | 8.0 ms / 60 |
+| 0.333 | 5.9 ms / 60 | 4.3 ms / 24 | 5.4 ms / 60 |
+
+So on the RTX 4090 that drives the Odyssey: a 4K video takes the network at full size and still keeps its 24 frames;
+a desktop or a game that changes on every frame keeps 60 Hz from 0.5 down, which is why a page switched on for the
+first time starts at 0.5. A still desktop costs nothing between changes (14.9). Evidence:
+`/var/tmp/spatialhub-neural-viewer/measure/` (`results.txt`, `results-b.txt` and each run's log).
+
+### 14.12 Raji through the viewer, and the look
+
+Raji's own frame (a 3840x2160 capture of the game from gamescope, no model) run through the module as a game's
+content, on the RTX 5080: mean difference from the frame as it came, of 255, Light 0.5 / 1.0 (at 1 and 0.5 of the
+picture), Reference 3.1 / 5.1, the SpatialHub look (Remix, Natural) 3.0 / 3.8; mean brightness unchanged within 0.8.
+At half size the edit is larger and softer (the network sees a smaller picture, and its edit is enlarged). Captures and
+a contact sheet: `/var/tmp/spatialhub-neural-viewer/measure/raji/`. NOT DONE: Raji running live through the viewer (the
+bench measured its frame, not the game), and the look compared by eye against the in-game pass.
+
+### 14.13 Not built, not tested
+
+- A second queue or a device of its own for the network, so that a run does not delay the frame behind it; a cap on runs
+  per second with the edit carried; a run on the changed region alone; a cut detector; the VRAM guard; a window class
+  list (browsers and editors off by default); the models' registry.
+- The real capture path with the pass: every run in SpatialHub's viewer here was through its test sources (a picture or
+  a folder of frames uploaded by the viewer), not through KWin's DMA-BUF or memory frames. The code path is the same
+  from the source image on; the import is not.
+- A real panel: the menu's new rows were painted on the CPU only (`tools/test_neural_section.sh` in SpatialHub), and the
+  preview's line with the pass was not looked at.
+- A real game through the viewer, and the hand-off with a real game; a real single-frame model; an HDR capture; a card
+  that cannot, in the real viewer; `far_mask` on a real desktop.
+
+**Files.** This repository: `include/spatialhub/neural_viewer.h`, `src/viewer.cpp`, `src/nr/nr_host.*` and
+`src/nr/network.*` (the neutral owner, named models), `shaders/nr_frame.glsl` and `nr_post.comp` (`SHN_VIEWER`),
+`tests/viewer_test.cpp`, `tests/run_viewer_test.sh`. SpatialHub (branch `claude/neural-viewer`): `src/neural_viewer.h`,
+`src/neural_viewer_host.h`, `src/neural_stage.*`, `src/vkdev.*` (the device's wish), `src/vkweave.*` (`neuralSource`),
+`src/vkview.cpp`, `src/neural_where.h`, `src/preferencias.cpp`, `tools/test_neural_viewer.cpp`,
+`tools/test_neural_section.cpp`, `tools/weft_test.cpp` (`carry`).
+
+### 14.14 Several passes in the viewer (plugin 0.3.1)
+
+`passes = 2` or `3` in a viewer section runs the network again on its own answer, as the layer's module does (13.4):
+each pass at its own size (`passN_scale`, 0 the first's), with a history of its own (its own sets, even at the same
+size), reading what the pass before it wrote (`out` copied back to `in`), its intensity times `passN_intensity` and its
+own look where it says one; the grade only with the last. On the other side of the compare line each pass writes back
+what it read, so the line still shows the picture as it came. The edit cache acts on the whole chain: a frame either
+runs the network in every pass or carries every pass's last edit along the flow, never some of each, and the chain
+runs whenever any pass has no history to carry from; the dropped part is counted over all the passes together. The
+status file keeps `pass_ms` one number (the whole record, all passes: an older SpatialHub reads it so) and adds
+`passes = N` and `pass_each_ms = a,b,c` (each pass with its small passes around it, from the last frame that ran the
+network). NOT DONE: a later pass's history is not dropped when `passes` goes down and back up; it is read again on the
+next frame that has it, as one size's history already was when `model_resolution` came back to it.
+
+## 15. The look's controls, measured, and the looks that come with the plugin (6 Dec 2026)
+
+Rodolfo showed a picture, «izquierda original, derecha con mejoras de musubi» (a snow scene: lifted shadows, light
+shafts, warmer), and asked for better presets and better sliders for our own renderer, next to «SpatialHub», which
+stays as it is. Every statement here is marked: MEASURED (run on his machine that day), READ (in a document or
+source named) or ASSUMED.
+
+Evidence: `/var/tmp/spatialhub-neural-presets/` on the development machine (`scan/` the still scans, `runs/S2-looks/`
+the captures in the game, `numbers-S2-looks.md`, `contact-sheet-S2-looks.jpg`, `changes.log`).
+
+### 15.1 What was read
+
+- sdbds/musubi-tuner-scripts (AGPL-3.0) and its backend sdbds/musubi-tuner, branch qinglong: the DLSS-NR guide
+  (`docs/dlssnr.md`: dataset conditions, «Optional Control Randomization», «Control Response Scan», «Data Contract»),
+  the spec (`docs/dlssnr_310_8_0_musubi_tuner_spec_v0.2.md`, §7 and §9), the forward experiment against NVIDIA's DLL
+  (`docs/dlssnr_forward_experiment_2026-09-24.md`), `src/musubi_tuner/dlssnr/controls.py`, the GUI's panel and its
+  presets (`gui/components/dlssnr_panel.py`, `gui/presets/generate/dlssnr_*.toml`), the dataset templates. Read for
+  facts (names, ranges, values, method); no code of it is here.
+- huggingface.co/inarikami/dlss5-nr-reverse-engineering, `docs/nr-options-abi.md` and `nr-texture-contract.md`:
+  NVIDIA's own options for the network, as its Streamline plugin takes them.
+- `third_party/OpenDLSS-NR` (MIT, in this repository): `docs/frame.md`, `demo/nr_pass.h`, `demo/shaders/`.
+- Neural Forge's settings on this machine (section 9).
+
+**musubi has no look presets** (READ). It is a training tool: its «presets» are jobs (full or LoRA, single frame or
+temporal; an image or a sequence to run), and its inference page has a size, a seed, a device and a numerics choice,
+nothing of the look. A look in musubi is five numbers of a DATASET (what the training pairs were conditioned with)
+and, above all, the weights it trains. So what it gives us is not a preset to copy but three things: what the
+network's lanes mean and where they are valid, a method to measure them, and the fact that the «improvements» of that
+picture are other weights (section 15.6).
+
+### 15.2 Every control, side by side
+
+| What | NVIDIA's options (READ, options ABI) | musubi (READ) | Neural Forge (READ, its files here) | Ours: key, range in the plugin, default | In SpatialHub's menu |
+|---|---|---|---|---|---|
+| On | `mode` 0, 1 | – | `enabled` | `enabled` | «Dónde corre» |
+| How much reaches the picture | `intensity`, 0 pass-through, 1 full; a linear blend with the input (READ: 0.5 is the mean of both within 0.00003) | none at inference | `intensity`, over 1 allowed | `intensity`, 0..4, the preset's (1) | «Intensidad», 0..2 |
+| Light and tone of each zone | `localToneStrength` (a float; its default is not known) | `nr_tone`, 0..1, default 1; lane 11 | `local_tone` | `local_tone`, 0..4, the preset's (1) | «Tono local», 0..2 (new) |
+| Detail and relief | `localStructureStrength` | `nr_structure`, 0..1, default 1; lanes 12 to 14 | `local_structure` | `local_structure`, 0..4, the preset's (1) | «Estructura local», 0..2 (new) |
+| The structure on skin | `skinStructureStrength` (1.0 for old callers) | `nr_skin`, 0..1, or −1: as the structure (default) | `skin_structure` | `skin_structure`, −1..4, the preset's (−1) | only through «Fuerza» and the profiles |
+| The network masks skin itself | `useAutoMask` (false for old callers) | `nr_auto_mask`, default true: lanes `[tone, 1, skin, structure]`; off `[tone, structure, −1, −1]` | `auto_mask` | `auto_mask`, 1 | no |
+| A mask from the game | a `ControlMask` texture, point sampled (READ, texture contract); «manual / semantic masks» in NVIDIA's report | a control file per sample may carry the five lanes per pixel (`[5,H,W]`) | `mask_sky`, `mask_dark`, `mask_motion`, each with a strength and a threshold | **none**: the lanes are one value for the whole picture | no |
+| Style | `style`, ids 0, 1, 2 | `nr_style`, any id ≥ 0, lane 10 = id / 128; «output still excludes the DLL's postprocessing color grading» | `style` 0, 1, 2 | `style`: default, natural, cinematic (lane 10 and OpenDLSS-NR's grade for 1 and 2) | «Estilo» |
+| The style's own knobs | – | – | `edit_saturation`, `edit_contrast`, `edit_detail`, a LUT, `sharpen_cas`, `clarity_*` | OpenDLSS-NR's demo has a custom style (exposure, contrast, gamma, saturation, hue, vibrance; READ). Ours, new: `grade_shadows`, `grade_contrast`, `grade_saturation`, `grade_warmth`, −1..1, 0; and `color_strength`, 0..1, 1 | «TONO Y COLOR», folded (new) |
+| A deprecated global tone | `globalToneStrength` («deprecated in the current SDK») | – | – | – | – |
+| A hint of the renderer | `renderPreset` (meaning not known) | – | – | – | – |
+| The network's own size | `performanceMode` 1, 2, 3, 4, 6: DLSS's modes, a scaling ratio | a bucket per job | `preupscale_scale`, `working_scale`: 1, 0.667, 0.58, 0.5, 0.333 | `model_resolution`, 0.25..1, 1 | «Resolución del modelo» |
+| Passes | – | – | `passes`, `pass_feedback`, per-pass overrides | `passes` 1..3, `passN_scale`, `passN_intensity`, `passN_preset`… | «Pases del modelo», each pass's size and strength |
+| What the network takes as white | – (the game's exposure) | the proxy is given, `srgb_proxy` | `preupscale_exposure`, `preupscale_brightness`, `transfer`, `max_ratio` | `exposure`, 0.05..20, 1 | no |
+| History | a counter; zero means no history (READ) | a sequence with a reset first frame; the blend's cap is a learned 0.7397 | `model_interval`, its edit cache | `history` 1; the layer's reset flag; no cut detector | «Historial» |
+| Noise | a counter hashed with the pixel (READ) | a seed per frame; paired seeds in its scan | – | new every frame with a history; `noise = moving` without | no |
+| In the weights, not at run time | – | `--mix` 0..1, `--strength`, `--lora_multiplier` when packing a DLL | – | – (the models milestone) | – |
+
+What we lack, in order of what it would give: (1) a per-pixel mask (the lanes ARE per pixel: the sky, the HUD or a
+dark zone can have less tone and structure than the rest; today `nr_pre.comp` writes one value everywhere), (2) the
+skin and the auto mask judged on a game with faces, (3) the game's own exposure instead of a constant, (4) a look per
+pass in the menu.
+
+### 15.3 The scan, and what each control does (MEASURED)
+
+`tools/control-scan.py` is this plugin's counterpart of musubi's control response scan (READ: a grid of tone and
+structure, 0 / 0.5 / 1 each, on stills with no history and the same noise, measuring the change against the input and
+its low and high bands under a Gaussian of 6 px). Ours runs `tests/hold_test` once per point on a kept frame, through
+SpatialHub's layer, with no window, and writes a PNG and a row of numbers per point. The frame: Raji's own input to
+DLSS at the place where the game starts (1920x1080, scene values; dumped with `network = off`, `debug = identity`),
+and a second one a few steps away (sunlit stairs). Card: RTX 5080. Numbers are on the display proxy, of 255 a channel.
+
+Local tone (rows) against local structure (columns), intensity 1, default style, frame A. First the change BELOW 6 px
+(light and tone), then ABOVE it (detail):
+
+| low | 0 | 0.25 | 0.5 | 0.75 | 1 | 1.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| tone 0 | 0.19 | 0.61 | 1.31 | 1.91 | 2.54 | 2.90 |
+| 0.25 | 1.02 | 1.30 | 1.88 | 2.36 | 2.92 | 3.26 |
+| 0.5 | 1.90 | 2.11 | 2.62 | 3.03 | 3.56 | 3.78 |
+| 0.75 | 2.90 | 3.08 | 3.49 | 3.75 | 4.23 | 4.57 |
+| 1 | 3.76 | 3.96 | 4.34 | 4.55 | 4.98 | 5.21 |
+| 1.5 | 5.18 | 5.35 | 5.53 | 5.80 | 5.83 | 5.98 |
+
+| high | 0 | 0.25 | 0.5 | 0.75 | 1 | 1.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| tone 0 | 0.15 | 0.52 | 1.05 | 1.52 | 2.03 | 2.21 |
+| 0.5 | 0.28 | 0.58 | 1.09 | 1.55 | 2.00 | 2.19 |
+| 1 | 0.48 | 0.70 | 1.17 | 1.61 | 2.07 | 2.27 |
+| 1.5 | 0.66 | 0.82 | 1.25 | 1.69 | 2.10 | 2.29 |
+
+- **Tone and structure are two different things, as musubi's randomisation assumes** (READ: its target scales the whole
+  residual by the structure and the low-passed part by the tone). The detail answers to the structure alone, in a
+  straight line up to 1 (0.15, 0.52, 1.05, 1.52, 2.03) and then hardly at all: 1.5 adds 9 %. The light answers to the
+  tone, about 3.7 a unit up to 1, less beyond (5.18 at 1.5), and a little to the structure.
+- **Both at zero is nearly the picture as it was** (0.20), as NVIDIA's own DLL does (READ: 0.0009 of 1 in musubi's
+  experiment).
+- **Beyond 1 is outside what NVIDIA and musubi take** (READ: both stop at 1). The structure has nothing there; the
+  tone goes on, by extrapolation. Overdrive's 1.25 and 1.45 are Neural Forge's numbers and are kept for comparing with it.
+- **Intensity is a straight line** through 0, 0.25 … 2: 0.02, 1.10, 2.21, 3.31, 4.41, 5.52, 6.62, 8.83. Above 1 it
+  exaggerates the same edit; nothing new comes.
+- **What the model does at Reference**: the dark quarter of the picture 1.0 darker, the middle 0.9 darker, the bright
+  quarter 2.5 brighter (contrast), 6 % less chroma, a touch cooler.
+- **Style**. Natural at tone 1: the dark quarter 3.6 DARKER, the middle 1.2 brighter, chroma 3 % up and warmer, although
+  its grade alone (−0.10 stops, −0.25 contrast, −0.10 saturation) would do the opposite: lane 10 changes what the
+  network answers, and the grade is made for that answer. Cinematic: flatter (the bright quarter 1.1 down, the dark 0.7
+  up) and 12 % less chroma. This is the «different shadows and contrast» of section 13.6.
+- **The skin and the auto mask do nothing here** (4.41 against 4.51, 4.52 and 4.49): Raji's girl is a few pixels tall.
+  NOT JUDGED; it needs a game with faces.
+- **`exposure` is a calibration, not a look**: from 0.25 to 4 the change goes from 4.66 to 3.73 at Reference. With a
+  style it moves the picture more (the style's curve turns about the middle of whatever is called white).
+- **`color_strength`**: at 0 the chroma is the frame's own (1.73 both) and red minus blue nearly (8.09 against 8.19),
+  where Reference has 1.62 and 7.51; the light is still the model's. The game's palette kept. Used by «Fiel».
+- **The model's size**: smaller is NOT gentler. At half size the low band is 7.74 against 4.98 on frame A, and the
+  detail 1.83 against 2.07 (it is an enlarged edit); on frame B the half-size look is weaker instead (2.16 against
+  3.27 for the SpatialHub look, where A gives 4.61 against 3.61). No compensation holds for both, so «Rendimiento»
+  has none.
+- **Passes**: a second pass doubles the edit (8.84, detail 4.28), a third triples it (12.85), each at its cost. An
+  intensity of 2 gives almost the same numbers (8.83, 4.14) for nothing.
+
+### 15.4 The grade (new)
+
+What the conditioning cannot do is move the whole picture's tone or colour: the model is not asked for «warmer». So
+the network's answer gets a grade of ours after the style's and before the intensity, in `nr_post.comp` (`nrGrade`),
+on display code values; with more than one pass, on the last one only. All four at zero it is not run and the
+picture is the same bit for bit (15.5).
+
+| Key | −1..1, 0 none | MEASURED on frame A, over Remix |
+|---|---|---|
+| `grade_shadows` | `x + s·c·x(1−x)^8`: a lift that is largest a ninth of the way up and leaves black and the upper half; c 2.309 above zero (+0.10 at 1), 1 below (a toe) | +0.3: dark quarter +6.0, middle +2.9, bright +1.0 · +1: +20, +10, +3.3 · −1: −8.7, −4.3, −1.5 |
+| `grade_contrast` | the style operator's own blend towards a smoothstep curve (Natural is −0.25 of it) | ±0.25: the dark quarter ∓5.7, the bright ∓2.3 (it turns about the middle of the range, and Raji is below it) |
+| `grade_saturation` | the style operator's own HSL multiplier, added to one | ±0.2: chroma ±19 % |
+| `grade_warmth` | red × (1 + 0.1 w), blue × (1 − 0.1 w), at the same luminance | ±0.5: red minus blue ±7.7, the luminance unchanged |
+
+The first curve tried for the shadows, `x(1−x)^4`, lifted Raji's bright quarter 60 % as much as its dark one (a dark
+game is all «shadows» to it); the eighth power gives a sixth. Cost, MEASURED in Raji on the RTX 5080 at 1920x1080:
+the hold takes 6.86 and 6.88 ms without the grade and 6.94 and 6.85 ms with it: nothing that can be told from the noise.
+
+### 15.5 The looks that come with the plugin
+
+`profiles/*.conf`, copied next to the module (`<plugin folder>/profiles/`): lines of settings with a value for every
+slider, and `order = N` for the list. SpatialHub lists them under «Perfiles generales» after the user's own (so
+Rodolfo's «SpatialHub» stays first, and is his file), marks them «Incluido con el complemento», and cannot delete or
+overwrite them; a profile of the user's with the same name hides the plugin's. A profile is put over the DEFAULTS,
+not over what was loaded before: without that, a profile saved before the grade existed would keep the grade of the
+one before it.
+
+| | SpatialHub | Fiel | Luz cálida | Intenso | Rendimiento |
+|---|---|---|---|---|---|
+| `preset` (what «Fuerza» starts from) | remix | reference | remix | reference | remix |
+| `intensity` | 1.00 | 1.00 | 1.00 | 1.30 | 1.00 |
+| `local_tone` | 0.30 | 0.00 | 0.00 | 1.00 | 0.30 |
+| `local_structure` | 0.70 | 0.75 | 0.70 | 1.00 | 0.70 |
+| `skin_structure` | 0.50 | −1 | 0.50 | −1 | 0.50 |
+| `style` | natural | default | default | natural | natural |
+| `auto_mask`, `exposure` | 1, 1.00 | 1, 1.00 | 1, 1.00 | 1, 1.00 | 1, 1.00 |
+| `color_strength` | 1.00 | 0.00 | 1.00 | 1.00 | 1.00 |
+| `grade_shadows` / `contrast` / `saturation` / `warmth` | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 0.50 / 0 / −0.10 / 0.40 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| `model_resolution`, `passes`, `history` | 1, 1, 1 | 1, 1, 1 | 1, 1, 1 | 1, 1, 1 | 0.5, 1, 1 |
+
+Why each:
+- **SpatialHub**: Rodolfo's look of section 13.6, for every user. On his machine his own file of that name is the one
+  listed and loaded.
+- **Fiel** (faithful): the model's detail on the game's own light and colour. No tone (the lane that relights), three
+  quarters of the structure (two thirds of Reference's detail), none of the model's colour.
+- **Luz cálida** (warm light): what he liked in that picture, as far as a grade goes (15.6). No tone, so the game's own
+  light, shafts included, is left alone (ASSUMED for shafts: there are none where it was measured; MEASURED is that
+  tone 0 leaves the low band at 1.8 against 5.0 at Reference); Remix's structure; shadows lifted, a tenth less colour,
+  warmer.
+- **Intenso** (strong): Reference's lanes, which are the values the network takes (nothing above 1, where the
+  structure answers no more), the intensity Overdrive has, and the Natural style for its deeper shadows.
+- **Rendimiento** (performance): the SpatialHub look with the network on half the picture. MEASURED in Raji:
+  3.0 ms against 6.75 ms on the RTX 5080 (4.0 against 9.6 on the RTX 4090 in section 13.4), 82 % of its detail, and
+  a stronger light at that place (above).
+
+**In the game** (MEASURED: Raji, 730390, one run, the same place and the game standing still; headless gamescope on
+the RTX 5080, before DLSS, 1920x1080 into 3840x2160; three screenshots a look, averaged; numbers over the 75 % of the
+picture that does not move, of 255; two captures without a model differ by 0.7 to 0.95 there):
+
+| Look | Difference from no model | Dark quarter | Middle | Bright quarter | Chroma | Red − blue | The same frame's input to DLSS: difference · low · high |
+|---|---:|---:|---:|---:|---:|---:|---|
+| No model | 0 | 51.5 | 84.1 | 122.3 | 1.80 | 9.5 | – |
+| Light | 1.36 | 51.1 | 83.7 | 122.8 | 1.77 | 9.7 | 0.85 · 1.01 · 0.26 |
+| Moderate | 2.96 | 50.9 | 83.9 | 124.6 | 1.73 | 9.6 | 2.32 · 2.69 · 0.85 |
+| Reference | 4.97 | 50.3 | 83.4 | 126.5 | 1.71 | 9.5 | 4.36 · 4.99 · 2.07 |
+| Overdrive | 7.44 | 50.2 | 84.5 | 130.1 | 1.68 | 9.6 | 6.15 · 7.01 · 2.97 |
+| Remix | 2.59 | 51.2 | 83.6 | 123.9 | 1.75 | 9.4 | 2.14 · 2.33 · 1.50 |
+| SpatialHub, Rodolfo's own profile | 4.11 | 49.3 | 85.5 | 123.2 | 1.77 | 9.2 | 3.60 · 4.20 · 1.88 |
+| SpatialHub, the plugin's | 4.00 | 49.4 | 85.5 | 123.0 | 1.77 | 9.3 | 3.56 · 4.16 · 1.88 |
+| Fiel | 1.99 | 51.1 | 83.5 | 123.0 | 1.78 | 9.6 | 1.66 · 1.77 · 1.34 |
+| Luz cálida | 6.47 | 62.9 | 90.2 | 126.0 | 1.72 | 14.9 | 5.18 · 6.05 · 1.49 |
+| Intenso | 9.97 | 49.1 | 88.3 | 124.6 | 1.70 | 8.9 | 9.15 · 11.18 · 3.25 |
+| Rendimiento | 5.69 | 48.8 | 87.2 | 125.1 | 1.76 | 9.1 | 4.83 · 5.71 · 1.54 |
+| Neural Forge, Remix + Natural (its nearest to SpatialHub) | 3.89 | 49.8 | 83.9 | 118.6 | 1.73 | 9.2 | – |
+| Neural Forge, Reference | 4.22 | 52.4 | 84.1 | 124.1 | 1.64 | 9.6 | – |
+| Neural Forge, Reference + Natural at 1.3 (its nearest to Intenso) | 10.34 | 49.6 | 80.6 | 109.1 | 1.53 | 7.8 | – |
+
+- **«SpatialHub» has not moved.** Against the reference capture of section 13.6 (another run, the RTX 4090, plugin
+  0.2.0): 1.06 over the still part, where two captures of the same look three minutes apart differ by 0.83, and the
+  same mean luminance (85.87, 85.88); Remix and the picture without a model are 3.6 and 4.1 away from it. And on a kept frame its result is
+  the same file bit for bit as the 0.2.0 build's (`scan/regress/`, SHA-256 `c2d723f5…e527` both).
+- **The stills predict the game**: the last column, taken from the plugin's own dump of one frame in the game, is
+  within a tenth of the scan's row for the same look.
+- **Ours against Neural Forge at the same numbers** (Remix, Natural): both deepen the dark quarter (−2.2 ours, −1.7
+  theirs); ours lifts the middle (+1.4) and keeps the bright quarter (+0.9), theirs leaves the middle and takes the
+  bright quarter down (−3.7). With the Natural style at tone 1 and 1.3 theirs darkens the bright quarter by 13; ours
+  lifts it by 2. Its settings say why as far as they can: `max_ratio = 1` (never brighter than the game drew), a
+  transfer of its own. That is the contrast Rodolfo preferred, in numbers.
+
+### 15.6 How far «Luz cálida» goes towards that picture, honestly
+
+The picture (a JPEG, its two halves measured the same way, not the same pixels): the dark quarter 21 brighter (74 to
+95, +28 %), the middle +2, the bright quarter −5, a fifth less chroma, red minus blue +13. «Luz cálida» in Raji: the
+dark quarter +11.4 (51.5 to 62.9, +22 %), the middle +6, the bright quarter +3.7, 4 % less chroma, red minus blue
++5.4. So the shadows and the warmth are there, in a darker game; the bright end is not pulled down, on purpose (a
+negative contrast would do it; he did not ask for a flatter picture).
+
+What no setting gives: light shafts where the game draws none, and surfaces drawn again (in his picture the tree's
+snow is different snow). That is in the weights. The stock network was never asked for it, and a grade cannot invent
+it. It needs the model that made the picture, which the user would have to bring (sections on models, later): no
+such weights are published that we may fetch (the research notes of that day), and nothing here downloads any.
+
+### 15.7 Sliders: done, and proposed
+
+Done (plugin and SpatialHub 2.7.5's page): «Tono local» and «Estructura local» as sliders, as Neural Forge's page
+has them; «Fuerza» sets the four values together and shows none when one was moved; the folded «TONO Y COLOR» with
+«Sombras», «Contraste», «Saturación», «Calidez» (−1..1 around 0) and «Color del modelo» (0..1); profiles carry every
+value; the plugin's looks in the list.
+
+Proposed, not done:
+1. **A sky mask** (and a dark-zone mask), as lanes per pixel from the depth the hold already has: `mask_sky = 1`,
+   on by default as Neural Forge has it. The lanes are per pixel in the network; ours are constants.
+2. **«Estructura local» up to 1.5 instead of 2**, with a mark at 1: MEASURED, nothing comes above 1. Kept at 2 for
+   now so that the numbers can be compared with Neural Forge's page.
+3. **«Piel»** (0..1, and «como la estructura») and **«Máscara automática»**: to be judged on a game with faces first.
+4. **The game's own exposure** for the proxy where the upscaler is given one, instead of a constant; no slider.
+5. **A look per pass** in the menu (the plugin reads `pass2_preset`, `pass2_style`…).
+6. **The default for a new user**: Reference (NVIDIA's numbers) today. «SpatialHub» is the look that was chosen by
+   eye; making it the default is Rodolfo's to say.
+
+### 15.8 Found on the way: the dump of a hold was written too early
+
+The timestamps that say «the card ran this hold» are reset inside the hold's own command buffer. Until the card gets
+to it, the pool still holds the timestamps of the hold that used that slot 64 holds before, all available, and
+`present` took them for the new hold's: its dump was written while the card was still copying the pictures out.
+MEASURED in Raji with 0.2.0: the «in» file of a dump black in its upper part (a fifth to three quarters of it) and the
+«out» file whole (the files are written one after the other, top down, while the copies land). Fixed: a slot's first timestamp must differ from the one it had when last
+read. The times in the status file had the same flaw (a hold could be given the times of the hold 64 before it);
+their means over many holds should be the same either way (ASSUMED: each hold still gives one reading).
+**This touches section 13.2**: the vectors' units and sign were worked out from dumps of three holds in a row, and
+those «in» files are black in their upper part too (`/var/tmp/spatialhub-neural-m2/motion/`). The conclusion may
+well hold (the lower part was real), but it is NOT VERIFIED until it is measured again with whole files.
+
+Not done here: nothing was looked at in motion (every number above is of a still view), no second game, no game with
+faces, D3D12 or HDR; the menu's new rows were painted on the CPU only (`tools/test_neural_section.sh` in SpatialHub),
+not seen on the real panel.
+
+## 16. Plugin 0.3.0: the edit cache, models of the user's own, and what costs what (6 Dec 2026)
+
+Rodolfo's points 3 and 4: models of the user's own (docs/MODELS.md has all of it), and the cost against Neural Forge.
+Everything here MEASURED on the development machine on 6 Dec 2026 unless marked; evidence in
+`/var/tmp/spatialhub-neural-030/` (`runs/R0-before`, `R1-new`, `R2-cache`: `perf.txt`, screenshots, logs; `viewer.txt`;
+`models-scan/`; `regress-final/`; `changes.log`).
+
+### 16.1 The edit cache (`model_interval = 1..4`, both modules)
+
+Neural Forge's `model_interval = 2`, ours: the network runs on one frame of N; on the frames between, `nr_cache.comp`
+reads the last answer and the proxy it stood on where each pixel was (the game's motion vectors; in the viewer, Weft's
+flow), and puts their difference, the network's EDIT, on this frame's own proxy. Where the carried proxy is farther
+than `cache_low`..`cache_high` (0.03..0.10 of the code range) from the new one, the edit fades out and the pixel is the
+picture as it came; the pass counts those pixels, and above `cache_drop_limit` (20 %) the next frame runs the network.
+What it writes is the next frame's history, as a run would. A settings change, a reset, a hold that does not follow
+the last, or no motion vectors: the network runs. With `model_interval = 1` (the default) nothing of it is made: no
+pipeline, no image, no buffer.
+
+- **Byte-identical without it**: «SpatialHub» on Raji's kept frame A, the same file as 0.2.0's and 0.3.0's
+  (`c2d723f5…`), before and after this work.
+- **Equal to the eye with it** (Raji's title screen, the camera drifting slowly, 3840x2160 captures): two captures
+  without the cache differ by 0.43; with it by 0.66; with against without 0.54 and 0.72 (of 255 a channel), where the
+  network's edit itself is 1.34 to 1.60 away from no model. Dropped: 1 to 5 % of the picture. NOT LOOKED AT: fast
+  motion, a cut, by Rodolfo's eye.
+- A first build counted the dropped pixels with atomics on host-visible memory: 3.5 ms a cache pass at 1920x1080 (the
+  atomics cross the bus). Counted on the card and copied after the pass: 0.13 ms.
+
+### 16.2 What it costs, in Raji, against Neural Forge
+
+Raji's title screen, before DLSS, input 1920x1080 into 3840x2160, RTX 5080 (the RTX 4090 had Rodolfo's Full 3D
+session), headless gamescope, each line the mean of eight readings a second apart; frames a second from a layer below
+both (`tests/spy_layer.cpp`). The game with no model: 71.6 to 71.8 frames a second.
+
+| Model resolution | 0.3.0 before this work: network ms / fps | now, every frame | now, `model_interval = 2`: fps (a carried frame's pass) | Neural Forge, its own settings (`model_interval = 2`): network ms / fps |
+|---|---|---|---|---|
+| 1 (1920x1080) | 6.73 / 47.4 | 6.71 / 47.2 | **56.8** (0.13 ms) | 7.38 / 43.6 |
+| 0.667 | 4.19 / 54.4 | 5.43 / 54.2 | **61.0** | 3.80 / 49.4 |
+| 0.5 | 3.10 / 58.2 | 3.01 / 58.2 | **63.6** | 2.86 / 52.2 |
+| 0.333 | 3.53 / 58.8 | 3.20 / 58.4 | **64.0** | 3.40 / 52.0 |
+| 1, `model_interval = 3` | | | **60.4** | |
+
+Reading it: the network itself costs the same in both (the same kernels); ours leaves the game 4 to 6 frames a second
+more at every size without the cache, and 12 to 13 more with it. Neural Forge's edit cache before DLSS carried 3 holds
+of about 1,500 per size here (`edit_cache: refresh_holds=… cached_holds=3`): on this screen it runs its network on
+every frame, so its `model_interval = 2` is not halving its cost before DLSS. Below about 3 ms the network stops
+getting cheaper with the size (0.333 is no cheaper than 0.5, for both).
+
+### 16.3 The launches and barriers
+
+The floor at small sizes is the 224 kernel launches and 25 dispatches with a barrier between each: in the hold test
+on the RTX 5080, 7.64 ms at 1920x1080, 3.40 ms at 960x540, 2.92 ms at 640x360. Tried: leaving out every barrier
+between two launches that name no buffer in common (the launches' parameters give their buffers' addresses). Not one
+of the 224 could go: each launch reads what the one before wrote. The network is a chain, so the code was taken out
+again. Chaining by device counters gave nothing either (section 13.1). FP8 paths: the network's matrices already run
+on FP8 cooperative matrices (`block32_e4m3`); there is no other precision to move to. NOT BUILT: running the viewer's
+network on a second queue so that it overlaps the viewer's own work (it is on the viewer's one queue, section 14.1).
+
+### 16.4 The viewer
+
+The module alone (`tests/viewer_test`, a 3840x2160 picture that moves with a flow, RTX 5080, 40 frames): the network at
+full size 21.3 ms a frame on average; with `model_interval = 2` 10.4 (a carried frame 0.6 ms); at half size 7.4, and
+3.9 with the cache. A page that has no `model_resolution` line now runs at half the picture (7.1 ms there; on the RTX
+4090 that drives the Odyssey, 9.2 against 28.8 at full size, section 14.10), and SpatialHub's pages start there too.
+Run on change was there already (14.9); the cache is what a video or a game through the viewer saves.
+
+### 16.5 Models
+
+docs/MODELS.md. In the game, measured in Raji with the user's models folder: switching `model` live (the official
+extraction, a renamed copy, a synthetic adapter merged onto it) reads the new model in 0.09 s and frees the one no
+graph uses; `compare_model` with the line in the middle runs both (13.5 ms at 1920x1080 against 6.7) and each side of
+the line is its model's; a name that is not installed leaves the frames untouched and the status file says why.
+
+
+## 17. Plugin 0.4.0: foveation steered by the head (6 Dec 2026)
+
+Rodolfo: «sí, hazlo, y en usuarios con ultrawide que se use su cámara», «y mides el ahorro, y lo pones como opción»,
+«que sea sencilla de entender», «el borde no debe tener un corte tan seco, sería muy notorio».
+
+### 17.1 The warp
+
+After FoveatedDLSS5's foveation (MIT, Copyright (c) 2025 Carlos Lopez Jr.; the algorithm, none of its code;
+`third_party/FoveatedDLSS5/NOTICE.md`). Per axis and separable (`src/fovea.h`, `shaders/nr_frame.glsl`):
+
+| Zone | Density of the network's grid | The edit |
+|---|---|---|
+| Full, half width `a` around the centre | 1 (the pass's own size: `model_resolution` still applies) | whole |
+| Fall-off, the next `t = (b - a) / 2` | smoothstep from 1 down to `contour` (0.5) | fading |
+| Plateau, out to `b` | `contour` | fading |
+| Edge, past `b` | none: no grid there | none: the picture as it came |
+
+The grid is the density's integral over `[c - b, c + b]` (cut at the picture's edges) scaled to 0..1. Picture to grid is
+closed form (`nr_post.comp`: the stretch, and the edit enlarged joint-bilaterally as before); grid to picture is closed
+form on the full zone and the plateau and four Newton steps on the fall-off (`nr_pre.comp`, `nr_blend.comp`,
+`nr_cache.comp`: the squeeze). The motion vectors, Weft's flow and the depth are read through the same warp, so they land
+on the grid. The edit's STRENGTH fades by a quintic step (zero slope and curvature at both ends) from the full zone's edge
+to `b`: across the whole contour, at least 8 % of the axis (16 % of a 16:9 width at the medium size). There is no line or
+step of tone: measured on a still test picture with a strong look, the edit kept per column goes 0, 0.07, 0.23, 0.44,
+0.60, 0.69… over 2.5 % steps, and the largest step between neighbouring columns of the mean edit is smaller than the one
+the uniform pass has from the picture's own content (5.8 against 7.5 of 255).
+
+The zones are visual angles: cones of half angle 10°, 12.5° and 15° (small, medium, large) for the full zone and 18°, 22.5°
+and 28° for the contour, times the user's scale (`foveated_scale`, 0.5..2, 1 the recommended), turned into parts of the
+screen by the screen's size (`foveated_panel_cm`, which SpatialHub reads from the EDID; else the head's writer's; else a
+guess by the picture's shape: 32" 16:9, 34" 21:9, 49" 32:9) and the distance (the camera's, in steps of 15 % held for two
+seconds, else 60 cm). The full zone stays on the screen (its centre is held flush with the edge), is at least a tenth of
+it, and the foveation stands down when it would save under 5 % of the pixels. The grid's size is that of the zones
+CENTRED, the largest they can need: moving the centre never changes the size, so it never builds a new graph.
+
+### 17.2 What the area follows
+
+`foveated_follow`:
+- `head`: SpatialHub's headshare (`/spatialhub-head-UID`). SpatialHub 2.7.9 adds a second part to it, marked by its own
+  word: where the head POINTS on the panel and the panel's size. A file of the first part alone (an older SpatialHub) is
+  read as one and the head's place stands for where it points. The writer is the 3D session's viewer (the monitor's
+  camera) or `spatialhub headstream --share` (any webcam, or the monitor's camera while no viewer has it). The plugin
+  reads it without SpatialHub's code, inside Steam's container too, and does not look at the writer's pid (another
+  process space there): a pose older than half a second is no pose. Lost for a second, the area follows the motion.
+- `motion` (the default without a camera): `shaders/fov_saliency.comp` takes the mean motion of 32x18 cells (16 samples
+  each, the game's vectors or the viewer's flow), the host reads it a frame or two later, takes the camera's own motion
+  out (the cells' median) and puts the centre on the weighted centroid of what moves on its own, more surely the more
+  moves; smoothed over half a second, the middle when nothing moves on its own. Measured: a box moving right of the
+  middle pulled the centre to x = 0.66; a picture panning as a whole left it in the middle. Its cost is below what the
+  timestamps tell apart (Raji, medium: 18.5–21.8 ms against 19.5 with the area fixed).
+- `middle`.
+
+Hysteresis for all of them: still until the target is a third of the full zone away, then a glide (time constant 0.12 s)
+until it is a twentieth away. A clear turn of the head moves it; a sway does not.
+
+### 17.3 The history through a move
+
+FoveatedDLSS5 resets the history whenever the centre moves. Here a grid pixel goes to the picture by THIS frame's warp,
+back along the motion, and onto the PREVIOUS frame's grid by THAT frame's warp (`previousUv`, with `fovPrev*` in the
+parameters); a point that was outside the previous grid has no history, as a pixel that came in from off the picture.
+Only a new grid size (another size or quality, a new distance step) starts it again.
+
+Measured with `viewer_test --head sweep --shimmer` (a head turning 22 cm left, back, right, back over 160 frames, a still
+picture, 1920x1080, RTX 5080): 4 moves; with the history carried 159 frames of 160 kept their history and the frame to
+frame change was 0.252 of 255 (0.183 in the middle, worst frame 0.937); resetting on each move as FoveatedDLSS5 does, 57
+frames went without history and the change was 0.264 (0.224 in the middle, worst 1.037). The area fixed: 0.154. In Raji,
+3,269 holds kept their history and 4 started it (the four size changes of the run).
+
+### 17.4 Measured
+
+SpatialHub's menu offers the three sizes as three STRENGTHS of the saving (Rodolfo: «Ligero», «Moderado», «Intenso»):
+Ligero is the large area, Moderado the medium one, Intenso the small one, all with the ring at 0.5 and the size
+recommended for the screen as the base (the user's own scale on top). The tables below are per strength.
+
+Summary, 4K, the network at full size in the game and at half size in the viewer (its default):
+
+| Strength | Pixels | Game after DLSS (RTX 4090): network · frames a second | Viewer (RTX 5080): network |
+|---|---|---|---|
+| Off | 100 % | 30.6 ms · 23.8 | 8.11 ms |
+| Ligero (large) | 72 % | 25.0 ms (−18 %) · 27.2 (+14 %) | 6.11 ms (−25 %) |
+| Moderado (medium) | 53 % | 19.5 ms (−36 %) · 32.5 (+37 %) | 4.99 ms (−38 %) |
+| Intenso (small) | 37 % | 15.5 ms (−49 %) · 36.6 (+54 %) | 4.06 ms (−50 %) |
+
+With or without a camera the cost is the same: what steers the area is read on the host (the headshare), or is the
+motion pass of 17.2, whose cost is below what the timestamps tell apart. Face boxes: not built (17.5), so not measured.
+Before DLSS: not measured.
+
+**In a game, after DLSS.** Raji (menu, 3840x2160 output, DLSS from 1920x1080), RTX 4090, 6 Dec 2026, model at full size,
+area in the middle, a 32" 16:9 screen at 60 cm; 20 s per row after 10 s to settle:
+
+| | Grid | Pixels | Network | Frames a second |
+|---|---|---|---|---|
+| Whole picture | 3840x2160 | 100 % | 30.6 ms (30.0 again at the end) | 23.8 (23.9) |
+| Small | 1753x1754 | 37 % | 15.5 ms (−49 %) | 36.6 (+54 %) |
+| Medium | 2227x1959 | 53 % | 19.5 ms (−36 %) | 32.5 (+37 %) |
+| Large | 2817x2124 | 72 % | 25.0 ms (−18 %) | 27.2 (+14 %) |
+
+**In the viewer.** `viewer_test` at 3840x2160 with the flow, RTX 5080 (no window; the 4090 had the user's 3D session):
+
+| | `model_resolution` 0.5 (the viewer's default) | 1 |
+|---|---|---|
+| Whole picture | 1920x1080, 8.11 ms | 3840x2160, 20.77 ms |
+| Small | 877x877, 4.06 ms (−50 %) | 1753x1754, 9.91 ms (−52 %) |
+| Medium | 1114x980, 4.99 ms (−38 %) | 2227x1959, 12.11 ms (−42 %) |
+| Large | 1409x1062, 6.11 ms (−25 %) | 2817x2124, 16.72 ms (−20 %) |
+
+The network's time follows the grid's pixels closely; the warp's own cost (Newton on the fall-off, the fade) is inside
+these numbers.
+
+### 17.5 What it does not do yet
+
+- **Faces.** Rodolfo asked for an extra full-detail box on every face. Not built: the plugin cannot run a face detector
+  inside a game (no OpenCV in Steam's container, and the network's own skin mask is internal to it), and a separable warp
+  has one plateau per axis: a face box needs either a band per axis (crossed bands make a grid of boxes: each 10 % band
+  adds about 5 % to the grid per axis at contour 0.5) or a second small pass on a crop with its own history. Both are
+  designs, not measured.
+- **Before DLSS** the warp works the same on the render-size grid (nothing in it is placement-specific), but it was
+  measured only after DLSS; the camera's jitter is still unknown from a layer (section 7).
+- A webcam's head direction (the face model on a pinhole camera of the assumed field) was not tried on a real webcam.
+
+## 18. Plugin 0.4.1: faces with detail (6 Dec 2026)
+
+Rodolfo: «Caras con detalle»: whenever a face is seen, a full-detail box on it besides the area (whatever the area
+follows), with a soft edge, followed smoothly, faded out when it is gone, at most three, with a camera or without, kept
+per game like the other choices. `foveated_faces = 1` (`src/fovea.h`, «faces»).
+
+### 18.1 Who sees the faces
+
+Not the plugin: a game's container has no OpenCV and the network's skin mask is internal to it. SpatialHub's viewer has
+the frame already (the small copy its depth and bar detectors read, 518² of the whole frame): it runs YuNet (the head
+tracker's model) on it at 480 points wide, brought back to the frame's shape, on the CPU in a thread of its own, at most ten
+times a second and only while a page asks for faces. It gives each face a number (the last look's box it overlaps most)
+and writes the boxes to `/spatialhub-faces-UID` (SpatialHub's `src/faceshare.h`; 264 bytes, a sequence number around each
+write like the headshare's). A file of its own: the headshare's writer is the camera's owner, which may be another process
+(`headstream --share`), and two writers cannot share one sequence number. The layer's module takes only a game's boxes
+(and only its own game's when both say which); the viewer's module takes what its viewer shows.
+
+MEASURED (Ryzen 9 9950X3D, random content; YuNet's cost does not depend on what it sees): 2.9–3.0 ms a look on the CPU,
+worst 5.6–7.2 ms; at ten looks a second about 3 % of one core. On a desktop scene drawn for the purpose (an editor, a video
+call and a video player with three drawn faces) it found the three, scores 0.85–0.89. Not tried on real footage: there is
+no video with real faces on this machine that is not someone's own.
+
+On the plugin's side (`FaceSteer`): a box 1.3 times the detector's (hair, chin, ears), its centre carried along the face's
+own velocity for the detection's age (at most 0.2 s), smoothed (0.08 s for the place, 0.25 s for the size); it fades in over
+a quarter of a second, and out over half a second once it has not been seen for 0.35 s. A face inside the area's full zone
+already has the detail: its box fades out, and its tile is free for another.
+
+### 18.2 How they get detail: tiles in the same run
+
+The two designs on the table (17.5) and what was measured:
+
+- **(b) a second run on a crop per face.** The network has a floor: `viewer_test` on the RTX 5080, full size, 60 frames,
+  median per frame: 128² 2.60 ms, 256² 2.60, 512² 2.76, 768² 2.94; 1114x980 4.44, 1920x1080 6.62. Three faces would add
+  7.8 ms, more than the whole uniform pass at the viewer's default (8.1 ms at 4K) and far more than the area saves. Out.
+- **(a) more full-density bands per axis.** No floor, but every face moves the whole warp: the area's history is then
+  resampled through a moving warp every frame a face moves, and 17.3 measured what that costs (0.252 of 255 frame to frame
+  against 0.154 with the warp still). And the grid's size changes with the faces (a new graph and a fresh history each
+  time) unless the bands are reserved, which pays for them anyway. Crossed bands also give detail to the boxes where no
+  face is, and a face out past the contour stretches the grid out to it.
+- **(b') what was built: the crops as tiles beside the warp's grid, in the same run.** The field the network runs on is the
+  warp's grid, a mirrored gutter (a twelfth of a tile, at least 8 px), and one column of three tiles, each a crop of the
+  picture around a face at the pass's own density. A tile is a fifth of the picture's shorter side wide (at density 1:
+  432 px of a 4K picture) and a third of the grid high; a face larger than that gets a larger crop at a lower density.
+  Its outer 8 % on each side is context only; the edit fades from the face's box to there by the same quintic step as the
+  area's contour, times the face's fade. In `nr_post.comp` a pixel takes the edit of the face whose box weighs most there
+  on top of the area's: kept = area + max(0, face − area), each edit by its own weight, so a face in the contour gets its
+  detail and nothing changes where the area is whole already. Each tile has its own history, through its crop of this
+  frame and the crop of the previous one (`pictureToPreviousField`); a new face in a tile starts with none, and the history
+  taps stay inside their own region (`gRegion`). The warp is never touched by the faces. The column is there while the
+  option is on, faces or not: one size, one graph.
+
+### 18.3 Measured
+
+Cost, `viewer_test` at 3840x2160 on the RTX 5080 (no window; the 4090 had the user's Full 3D session), Moderado, the
+flow moving the picture, 60 frames, median per frame:
+
+| `model_resolution` | The area alone | With «Caras con detalle», two faces | The same, no face in sight |
+|---|---|---|---|
+| 0.5 (the viewer's default) | 1114x980, 5.22 ms | 1348x980, 5.53 ms (+0.31) | 5.57 ms |
+| 1 (as in a game after DLSS) | 2227x1959, 12.63 ms | 2695x1959, 15.08 ms (+2.45, +19 %) | 15.04 ms |
+
+The column costs what its pixels cost (+21 % of the grid's) whether faces are seen or not. Not measured in a game: the
+user's Full 3D session was on the 4090 throughout. The same field through SpatialHub's layer (`run_hold_test.sh`, the
+network on the 5080 at 1920x1080, half size, the faces from a test faceshare, the settings only in `[4242@TESTKEY]` with
+`SPATIALHUB_SCREEN=TESTKEY`): 384 holds held and run, the status saying two faces seen and shown.
+
+History, `viewer_test --shimmer` at 1920x1080, half size, Moderado, a still picture, 160 frames: frame to frame change in
+the middle of the picture (of 255) and inside the right face's box:
+
+| | Middle | Right face's box | History kept / fresh |
+|---|---|---|---|
+| The area alone | 0.155 | 0.007 (not edited: past the contour) | 159 / 1 |
+| Faces on, none seen | 0.225 | 0.013 | 159 / 1 |
+| Two faces, still | 0.240 | 0.217 | 159 / 1 |
+| The left face crossing the picture | 0.216 | 0.205 | 159 / 1 |
+| Both faces there 30 frames, gone 30 | 0.251 | 0.226 | 159 / 1 |
+
+Faces coming, moving and going leave the area's history alone (159 of 160 frames kept it in every case) and its change
+where it was (0.216–0.251 against 0.225 with the column and no face). The rise from 0.155 comes with the field's size, not
+with the faces: the area alone at other ring qualities measured 0.138 (0.85, a 639x525 grid) to 0.229 (0.75, 616x515). A
+face's box changes as little as the area's middle (0.205–0.226).
+
+Picture: the zones over a 4K desktop drawn for it (`viewer_test --image … --faces file:…` with the boxes YuNet found on it),
+green the area, cyan each face's box, blue where its fade ends.
+
+### 18.4 The zones for SpatialHub's debug view
+
+Rodolfo: «que el debug visor muestre el área de foveat, no se ve». The viewer module's status file says the zones as they
+are now: `foveated_full` and `foveated_outer` (centre and half size of the full area and of where the fade ends),
+`foveated_point` (where the area is going: what it follows) and `face_box0..2` (each face's box and how much of it shows).
+While the foveation runs the module writes the file ten times a second instead of once, so SpatialHub's debug view draws
+them as they move. The layer's module writes the same lines.
+
+### 18.5 What it does not do yet
+
+- Faces in a game come from SpatialHub's viewer, so only while a viewer shows that game (a 3D session, Full 3D's viewer
+  with the game, the viewer's game pages). A game on a plain desktop gets no boxes and runs as without the option, the
+  column included.
+- With several passes (0.3.1), the tiles are in the first pass only.
+- The detector was not tried on real footage.
+
+## 19. Plugin 0.4.7: several passes with the foveation, and each pass's coverage (6 Dec 2026)
+
+Rodolfo: «que el segundo y tercer pase no corran parciales en monitores no ultrawide … o checa cómo arreglarlos y que sigan en
+un área moderada, porque se ve muy clara el área que se aplica cuando se excede 1», «se nota también mucho el movimiento del
+modelo en el área, cuando está así», then «que a cada pase se le pueda decir si es completo o por área». His priority: keep
+the extra passes on a moderate area if the edge can be made invisible; whole passes only if it cannot.
+
+### 19.1 What was wrong
+
+Every pass ran on the first one's area (17.1) and faded over the same narrow contour. Two or three passes put two or three
+edits inside the area and none outside, over the same band: the edge took them all at once, in strength, in tone, and in
+how much the picture moves frame to frame. With one pass the area's inside moved 0.41 of 255 a frame and the outside 0;
+with three, 0.95 against 0. That is the «movement of the model in the area»: not the area sliding (it was in the middle in
+every measurement) but the network's frame-to-frame change, amplified by each pass, stopping at a line.
+
+### 19.2 How it was measured
+
+`viewer_test --shimmer-map` (new): a 4K frame of a real video (waves from above; and a night scene with lights) moving 4 px
+a frame with the flow that says so; each frame compared with the one before at the place each pixel came from, so what is
+left is what the network invents differently. RTX 5080, Rodolfo's video page (Remix, the re-detailer model, a single-frame
+model: no history), `model_resolution` 0.667, «Intenso» at half its size (his settings), the area in the middle; 40 frames.
+The edge is read along the rows of the middle third, in bins of 2.5 % of the width, as the largest step between
+neighbouring bins, each run against the same picture edited on the whole frame with the same passes so that the content
+cancels: `keep` = the foveated run's edit over the uniform run's, `tone` = their mean luminance edit apart (of 255),
+`moves` = their frame-to-frame change over each other. Scripts and every run: `/var/tmp/spatialhub-passes-zones/`
+(`bench.sh`, `analyze.py`, `edge.py`, `runs/`, `pictures/`).
+
+### 19.3 What was tried
+
+| 3 passes, waves, 4K | edge: keep | tone | moves | moves inside / outside | frame on the card |
+|---|---|---|---|---|---|
+| 1 pass (for reference) | 0.56 | 1.18 | 0.57 | 0.41 / 0 | 3.5 ms |
+| All passes on the first one's area (0.4.5; Rodolfo's «all passes share one area») | 0.53 | 3.16 | 0.56 | 0.95 / 0 | 10.4 ms |
+| The same, plus a TAA blend of each later pass's last answer (0.6, clamped to its 3x3 neighbours) | | 3.48 | | 0.77 / 0 | 10.6 ms |
+| The same, the later passes without their noise lanes | | 3.25 | | 0.92 / 0 | 10.5 ms |
+| **Later passes on the wide area (built)** | **0.18** | **2.08** | **0.13** | 0.75 / 0.18 | 16.9 ms |
+| Wide, plus the TAA blend on the later passes | | 1.36 (raw step) | | 0.74, with bands up to 1.3 | 17.5 ms |
+| Wide, plus the TAA blend on the first pass too | | 1.39 (raw step) | | 0.55, with bands up to 1.3 | 17.5 ms |
+| Later passes on the whole picture | 0.16 | 0.93 | 0.10 | 0.81 / 0.66 | 26.1 ms |
+| All three on the whole picture | | | | 0.96 / 0.92 | 33.8 ms |
+
+- The **shared area** is what 0.4.5 did: one rectangle, one falloff, one motion, and the worst edge.
+- The **TAA blend** (`passes_steady`, taken out again) barely lowered the change inside, and on the grid's thin part, where a
+  grid pixel covers several of the picture's, the clamped history drew bands of change (steps up to 0.70 against 0.11).
+  It was also a stage of its own on every frame, which Rodolfo asked not to add. Not kept.
+- The **noise lanes** are not where the change comes from: without them, 0.92 against 0.95.
+- What makes the change is each later pass answering what the pass before it changed: the change grows with the passes on
+  the whole picture too (0.39, 0.92 for one and three). What can be done about it is where it stops: on the wide area it
+  fades out over the screen instead of stopping at the area's edge, so the area no longer shows as a box that moves.
+
+### 19.4 What was built
+
+`src/passes.h`, `fovea::wideZone`. Each pass says where it runs while the foveation is on, `passN_coverage = area | whole`
+(default `area`; without foveation everything is whole):
+- the first pass on `area` is the foveation as before (the one-pass runs measure the same within the noise);
+- a later pass on `area` takes the WIDE area: the same centre and full zone as the first (so it follows the same head or
+  motion, and its history is carried through moves as 17.3), its density falling over half the rest of each axis to
+  `passes_density` (0.4) and its edit fading by the same quintic step to the picture's farther edge. Its grid is the whole
+  picture at that density: centred is its largest, so the area's moves never build a new graph;
+- `whole`: the pass's own size on the whole picture.
+The zones' tint (`foveated_overlay`) is drawn once, by the last pass: drawn by an earlier one it was the next pass's input.
+`passes_area = shared` puts the later passes on the first one's area again, to measure.
+
+### 19.5 Measured
+
+Edge (`edge.py`, 3 passes against 1, the same scene; lower is less visible):
+
+| Scene, screen | 1 pass: keep · tone · moves | 3 before | 3 after |
+|---|---|---|---|
+| Waves, 16:9 4K, «Intenso» ×0.5 | 0.56 · 1.18 · 0.57 | 0.53 · 3.16 · 0.56 | **0.18 · 2.08 · 0.13** |
+| Night street, 16:9 4K, «Intenso» ×0.5 | 0.50 · 1.37 · 0.80 | 0.51 · 4.48 · 0.37 | **0.22 · 1.88 · 0.19** |
+| Night street, 32:9 5120x1440, «Moderado» ×1.25 | 0.39 · 0.84 · 0.95 | 0.48 · 2.95 · 0.29 | **0.22 · 1.63 · 0.28** |
+| Waves, 16:9 4K, «Moderado» ×1, half size | 0.28 · 0.73 · 0.22 | 0.22 · 2.32 · 0.21 | **0.18 · 2.44 · 0.12** |
+
+The tone step left is the first pass's own edge, where the later passes already put about two thirds of their edit: with
+the later passes on the whole picture it is 0.93. With «Moderado» the first pass's contour is mostly past the screen's
+edges already, so the wide area changes little there but the moves. The rule Rodolfo gave for the other way out («completo
+fuera de ultrawide, zonas mucho más grandes en ultrawide») was not needed: the wide area is one rule for every screen, and it
+is wide by construction on an ultrawide too.
+
+Cost, the module alone (`viewer_test`, the frame's commands on the card, median of 40):
+
+| RTX 5080, 4K | 1 pass | 2 passes | 3 passes |
+|---|---|---|---|
+| «Intenso» ×0.5 at 0.667, before | 3.5 ms | 7.1 ms | 10.4 ms |
+| the same, after (later passes on the wide area) | 3.5 ms | 10.3 ms | 16.9 ms |
+| the same, all on the whole picture | 11.4 ms | | 33.8 ms |
+| 3 passes, mixed: area · whole · area / whole · area · area / area · whole · whole | | | 21.5 / 24.8 / 26.1 ms |
+| «Moderado» ×1 at 0.5: before / after / whole | 6.3 ms | | 18.2 / 19.1 / 22.6 ms |
+| 32:9 5120x1440, «Moderado» ×1.25 at 0.667: before / after / whole | 5.5 ms | | 16.4 / 21.8 / 29.8 ms |
+
+A later pass on the wide area costs about 6.6 ms here against 3.4 on the narrow one and 11.2 on the whole picture. In a
+game (`run_hold_test.sh` through SpatialHub's layer, the network on the RTX 5080, three passes before the upscaler, the
+second on `area` and on `whole`): held and edited, no failures. Not measured: Raji live (the RTX 4090 had Rodolfo's Full
+3D session), and the RTX 4090 figures below are from that busy card.
+
+The RTX 4090 at the same time drove Rodolfo's Full 3D session at about 90 % of its time, so its figures are the session's
+as much as ours: three passes before 23.6 and 48.6 ms a frame in two rounds, after 67.8 and 68.9, all whole 153.8 and
+181.8 (`runs/G1-*`, `runs/G2-*`). Read them as an order (area < whole), not as costs.
