@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
   std::string gpu, expect = "both";
   VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
   int frames = 8;
-  bool descriptorBuffer = false, presents = true, network = false;
+  bool descriptorBuffer = false, presents = true, network = false, both = false;
   uint32_t W = 320, H = 180;
   std::string imagePath;
   int guides = 0, guidesUntil = 1 << 30;   /* guide images the first launch names, as Ray Reconstruction's does, and until which frame */
@@ -173,6 +173,7 @@ int main(int argc, char **argv) {
     else if (a == "--descriptor-buffer") descriptorBuffer = true;
     else if (a == "--no-present") presents = false;
     else if (a == "--network") network = true;
+    else if (a == "--both") both = true;   /* (0.4.2) another model right of the line (compare_model): both halves edited */
     else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%ux%u", &W, &H) == 2 && W >= 64 && H >= 64) {
     } else if (a == "--image" && i + 1 < argc) imagePath = argv[++i];
     else if (a == "--guides" && i + 1 < argc) guides = std::max(0, std::min(3, std::atoi(argv[++i])));
@@ -569,13 +570,13 @@ int main(int argc, char **argv) {
          was. In the colour (edited before the «upscaler») and in the output (which carries that edit, or its own) */
       const float tolerance = colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0.002f : 0.03f;
       struct Half {
-        double leftMean = 0.0, rightMax = 0.0;
+        double leftMean = 0.0, rightMax = 0.0, rightMean = 0.0;   /* (0.4.2) rightMean: with --both, another model's edit */
         size_t bad = 0;
       } seen[2];
       for (int which = 0; which < 2; which++) {
         const uint16_t *got = (const uint16_t *)(which ? outOutput.mapped : outColor.mapped);
-        double leftSum = 0.0;
-        size_t leftN = 0;
+        double leftSum = 0.0, rightSum = 0.0;
+        size_t leftN = 0, rightN = 0;
         for (uint32_t y = 0; y < H; y += 3)
           for (uint32_t x = 0; x < W; x += 3) {
             const bool isLeft = x + 8 < W / 2, isRight = x > W / 2 + 8;
@@ -585,15 +586,17 @@ int main(int argc, char **argv) {
               if (!(a == a) || std::fabs(a) > 60000.0f) seen[which].bad++;
               const double d = std::fabs((double)a - (double)b) / (1.0 + std::fabs((double)b));
               if (isLeft) leftSum += d, leftN++;
-              else seen[which].rightMax = std::fmax(seen[which].rightMax, d);
+              else seen[which].rightMax = std::fmax(seen[which].rightMax, d), rightSum += d, rightN++;
             }
           }
         seen[which].leftMean = leftN ? leftSum / (double)leftN : 0.0;
+        seen[which].rightMean = rightN ? rightSum / (double)rightN : 0.0;
       }
       /* a change the format's own rounding cannot make: R11G11B10 keeps six bits of each value, a quarter of this */
       const double changed = colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0.004 : 0.010;
       const bool edited = seen[0].leftMean > changed, editedOut = seen[1].leftMean > changed;
-      const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = seen[0].rightMax <= tolerance * 4.0 && seen[1].rightMax <= tolerance * 4.0;
+      const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = both ? !(edited || editedOut) || std::fmax(seen[0].rightMean, seen[1].rightMean) > changed
+                                                                              : seen[0].rightMax <= tolerance * 4.0 && seen[1].rightMax <= tolerance * 4.0;
       const size_t bad = seen[0].bad + seen[1].bad;
       static int shown = 0;
       static int was = -1;
@@ -603,7 +606,8 @@ int main(int argc, char **argv) {
         std::printf("hold_test: frame %d: colour's left half %s (mean change %.4f) · output's %s (%.4f) · right halves %s (largest change %.4f) · values not finite "
                     "%zu · game's markers %s\n",
                     frame, edited ? "EDITED before the upscaler" : "untouched", seen[0].leftMean,
-                    editedOut ? (edited ? "carries it" : "EDITED after the upscaler") : "untouched", seen[1].leftMean, rightOk ? "untouched" : "CHANGED",
+                    editedOut ? (edited ? "carries it" : "EDITED after the upscaler") : "untouched", seen[1].leftMean,
+                    both ? (rightOk ? "edited by the other model" : "NOT EDITED") : rightOk ? "untouched" : "CHANGED",
                     std::fmax(seen[0].rightMax, seen[1].rightMax), bad, stateOk ? "ok" : "WRONG");
       was = now;
       if (!stateOk || !rightOk || bad) failures++;
