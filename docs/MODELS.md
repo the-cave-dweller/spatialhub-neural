@@ -22,7 +22,7 @@ Every claim is marked MEASURED (run on the development machine on 6 Dec 2026), R
 |---|---|
 | `schema` | 1. A newer one is refused («update the plugin») |
 | `name`, `source`, `author`, `licence` | where it came from and on what terms, as its author says |
-| `format` | `extraction`, `lora`, `canonical` |
+| `format` | `extraction`, `lora`, `canonical`, `logical` (MLX-DLSS's layout) |
 | `network` | `ht`: the 71-block network. musubi's «CC» (31 blocks) is refused: this plugin's network code is HT only |
 | `training` | `temporal`, `single-frame`, `unknown`. A single-frame model gets no history in the viewer |
 | `base_sha256` | a LoRA merged onto the official extraction: that extraction's identity (the SHA-256 of its stages' ids and SHA-256s) |
@@ -56,6 +56,15 @@ A program next to the modules (`src/models/models.cpp`), which SpatialHub's «Mo
 - **A canonical model** (musubi's `model.safetensors` with its `model_config.json`: a full fine-tune or a merged
   model): every tensor put back into its record; what the canonical form leaves out (padding) comes from the official
   extraction. Native storage is copied byte for byte; FP32 storage is rounded to the record's own type.
+- **MLX-DLSS's logical weights** (a `.safetensors` whose metadata says `format = dlssnr-logical-v*`; MLX-DLSS, Apache-2.0,
+  is the macOS port of the network, and Bambushu's «Neural Re-Detailer» fine-tune is published in its layout): 649 tensors,
+  `blockN.layerM.<field>`, K-by-N matrices (`output = input @ weight`), f16 vectors and fragment matrices, f32 head scales.
+  Each is put back into its record (`importLogical`), from the official extraction's bytes for the padding: matrices
+  rounded to E4M3 (nearest, ties to even, beyond 448 refused), f16 and f32 fields copied bit for bit. Written from the
+  facts MLX-DLSS's unpacker states (`tools/unpack_dlssnr_weights.py`, v18: each field's byte in its record, the QMMA tile
+  order — k-major, or by 128 columns for the experts' shared matrix —, the chained row order, the head-interleaved qkv
+  columns it reorders, the tiled attention biases of the 64+ channel blocks, the HMMA fragments of the input adapter and
+  the head); no code of it is here. The file must have exactly the network's 649 names and shapes, or it is refused.
 - **A repacked `nvngx_dlssnr.dll`**: refused. The inside of its weights resource is not documented in anything read.
 
 **How the layouts were proven, without any published canonical file** (MEASURED):
@@ -81,18 +90,44 @@ official extraction changes, the merged model is refused («import it again»).
 
 ## Downloads
 
-`models/index.conf` in this repository, shipped with the plugin, is the curated list. The program fetches an entry
-only when `download = auto`, `nvidia_weights = no`, `kind = lora`, its `url` is https and its `sha256` is named; with
-curl (https only, redirects too), into `models/.downloads/`, checks the SHA-256 (and the size when named), imports it
-and deletes the download. Anything else (a full fine-tune, a merged model, a repacked DLL, a re-host of NVIDIA's
-weights) is never fetched: the menu shows its author, its licence in the author's words, its page, and how to import
-what the user gets there.
+`models/index.conf` in this repository, shipped with the plugin, is the curated list. The program fetches an entry only on
+the user's click, from an https `url` with its `sha256` named, in two cases:
 
-As of 6 Dec 2026 no LoRA adapter for this network is published anywhere searched (Hugging Face, GitHub, Civitai), so
-the list has nothing that can be fetched; its one entry is Bambushu's «Neural Re-Detailer», a full fine-tune for
-MLX-DLSS in that program's own layout, which this plugin cannot read yet (listed for its page). The download path was
-MEASURED with a synthetic adapter served over https on this machine: fetched, checked, imported; with a wrong SHA-256
-it was refused and nothing was kept.
+- `download = auto`: a LoRA adapter that holds no NVIDIA weights (`nvidia_weights = no`, `kind = lora`).
+- `download = notice` (Rodolfo's decision, 6 Dec 2026): a model derived from NVIDIA's weights **that its author publishes
+  himself**. SpatialHub never hosts or mirrors it; the program fetches it from the author's own address, and only with
+  `download ID --accept`, which the panel passes on the second click, after the first has shown the notice under the row:
+  a third party's model derived from NVIDIA's DLSS weights, used at the user's own risk, and its author's terms.
+
+With curl (https only, redirects too, given up below 10 kB/s for a minute), into `models/.downloads/`; the SHA-256 and the
+size are checked, it is imported and the download deleted. An entry may name `url_civitai`, a second address on
+civitai.com, tried only when the first fails and only with the user's Civitai API token (`CIVITAI_API_TOKEN`, or one line
+in `~/.config/spatialhub/civitai-token`), sent in a header file of mode 0600, never on the command line. Anything else (a
+repacked DLL, a re-host by someone who is not the author, a file behind a login) is never fetched: the menu shows its
+author, its licence in the author's words, its page, and how to import what the user gets there.
+
+### Bambushu's «Neural Re-Detailer» (the list's one entry, MEASURED 6 Dec 2026)
+
+| | |
+|---|---|
+| What | a full fine-tune of the network for soft sources (AI video, phone footage, upscaled frames), v1.0, file `dlssnr-ft-real-v2.safetensors`, made with MLX-DLSS |
+| Pages | civitai.com/models/2925631 (version 3310533; download needs a login: HTTP 401 «The creator of this asset requires you to be logged in»), huggingface.co/bambushu/neural-re-detailer (public, not gated: the address the author's own program fetches it from) |
+| File | 291,576,218 bytes, SHA-256 `1bcee6ef…084c2e1e` on both (Civitai's API and Hugging Face's LFS id agree); the URL is pinned to the repository's commit `634a922e` |
+| Format | safetensors, metadata `format = dlssnr-logical-v18`, `fully_logical = true`; 579 F16 tensors and 70 F32 (the head scales) |
+| Terms | Civitai: use, derivatives and commercial use allowed, no credit required; the author: «The weights carry the vendor's original terms, so don't redistribute them» (we do not: the user fetches it from him) |
+| Training | from single frames (the first-frame features of one picture), with an optional consistency loss: `training = single-frame` |
+
+Converted (`neural-models download neural-re-detailer --accept`, 8.6 s with the download): 649 tensors, 143,831,040 E4M3
+weights, of which 4,856,387 (3.4 %) take another value than the official extraction's; the folder is 148 MB.
+**What E4M3 keeps of the fine-tune**: its changes are mostly smaller than half an E4M3 step, so the rounded change is 0.78
+of the fine-tune's in size and its direction agrees with it at a cosine of 0.48. The network here runs FP8 matrices; MLX-DLSS
+runs the same weights in f16, so this is an approximation of the author's model, not his model bit for bit.
+
+**How the layout was proven** (`tests/mlx_logical.py`, a decoder of its own that gathers each element from its packed
+place, where the importer scatters): the official extraction decodes to exactly the file's 649 names and shapes, and every
+one of its tensors is correlated above 0.995 with the fine-tune's (median relative difference 0.45 %: a misplaced tensor
+would be uncorrelated); the imported model decodes back to every one of the file's 649 tensors (matrices rounded to E4M3
+first), equal.
 
 ## Tested, in a temporary home (MEASURED)
 
@@ -111,5 +146,5 @@ it was refused and nothing was kept.
 
 The frame tests are `tools/control-scan.py` with a points file of models (`HOLD_TEST_MODELS` puts a folder of models
 in the plugin's `models/`), on Raji's kept frame A, on the RTX 5080: `/var/tmp/spatialhub-neural-030/models-scan/`.
-NOT TESTED: a real third-party adapter or fine-tune (none is published), a model in a running game switched live (the
+NOT TESTED: a real third-party adapter (none is published), a model in a running game switched live (the
 same code path as a settings change, but not run in Raji), FP32-storage canonical files (only native storage was run).
