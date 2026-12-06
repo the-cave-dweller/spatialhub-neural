@@ -548,6 +548,37 @@ Not tested: any second game; a D3D12 game (vkd3d-proton: push descriptors in a r
 Reconstruction; DLAA; a native Vulkan NGX game; a game through Steam's own launch and container (the test started
 Proton directly, with the same line); `query_device` with a request; a game on a non-default queue; a long session.
 
+### Asked for, not built: switching between Neural Forge and this plugin while the game runs
+
+Rodolfo (6 Dec 2026): «sería genial si se pudiera cambiar entre los 2 activamente». Today's rule is «never both in one
+game» (`launchdecision::ownNeural` takes `NEURAL_FORGE_ENABLE` out of the launch, and the layer does not load the
+plugin where that variable is set). Switching live needs both layers in the game with exactly one acting. Nothing of
+it is written; this is what it needs, in order, and what must be measured before any of it ships.
+
+1. **Does Neural Forge stand aside with its model off?** `shmctl set enabled 0` in the channel: whether its layer
+   still records its hold (the copy of DLSS's input out and back) into the game's command buffer, or records
+   nothing. NOT MEASURED. What was measured on 6 Dec in Raji: with `enabled 0` the picture is the game's own and the
+   rate is the game's (55 frames a second against 28-31 with the model), which says the network does not run, not
+   that nothing is recorded. To measure: its status while off (`preupscale_state`, `preupscale_hold_ms`, the
+   `edit_cache` hold counters over ten seconds) and its layer's own log line for a skipped hold.
+2. **Which layer is nearer the game.** If Neural Forge's is above SpatialHub's, what it records comes down through
+   our hooks as if the game had recorded it (its kernel launches would be read as part of the evaluate, section 3);
+   if below, we never see it. The loader's order for two implicit layers has to be read on this machine, and the
+   identification checked with both loaded and Neural Forge's model off.
+3. **The guard.** Ours must never act on a frame Neural Forge edits. Neural Forge's channel is its own binary
+   format (AGPL: not read from here); its command line is the only way in, and it cannot be run from inside the
+   game. So the guard is the panel's, with the layer as a second lock: to go to ours, the panel sends `enabled 0`,
+   reads `shmctl status` until it says so, and only then writes a switch file the layer looks at (as the preview
+   line's, section 9); to go back, it takes the file away, waits for the layer's own «not holding» in its status
+   file, and only then sends `enabled 1`. A crash of the panel in between leaves both off, never both on.
+4. **The launch rule.** A third outcome of `ownNeural`: both loaded, one named as the one that starts. Still never
+   with an anticheat. The game's page says so when the running game was launched with only one («cambiar pide
+   volver a abrir el juego»).
+5. **The menu.** «Dónde corre» live between the two where the game has both, the shared compare line as it is, and
+   a key or controller shortcut for A/B.
+6. **Measured in a game before it ships:** twenty switches back and forth, no crash, no frame with both edits (a
+   dump of each hold around every switch), the time each switch takes.
+
 ## 11. Milestones
 
 1. **The hold** (this one): interface, hook, compute-state replay, identification by inference, the test pass, the
