@@ -36,6 +36,7 @@ struct Entry {
   void *graph = nullptr;                    /* the loader's: nr::Graph */
   std::string model;                        /* (0.3.0) the model's name it was built with («official» or one of the user's) */
   float blendScale = 1.0f;                  /* that model's own cap on the history */
+  double linger = 5.0;                      /* (0.4.2) seconds unused before it goes; less for a compare's crop (src/compare.h) */
 };
 
 struct Where {
@@ -68,6 +69,7 @@ class Network {
   bool busy() const { return state_.load(std::memory_order_acquire) == kLoading; }
   bool failed() const { return state_.load(std::memory_order_acquire) == kFailed; }
   std::string failure();           /* why the last build failed; empty when none did */
+  bool failedFor(const std::string &model);   /* (0.4.2) the last build that failed was this model's (held back for 30 s) */
   /* the settings changed (the user turned it off and on, or picked another size): what failed may be tried again at once
      instead of after its 30 s. Never after a lost device */
   void retry();

@@ -56,6 +56,10 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float cacheLow;    /* the edit cache (nr_cache.comp): a carried edit is kept whole where the previous proxy, carried, is this */
   float cacheHigh;   /* close to the new one, and dropped where it is this far (display code values) */
   uint cacheSlot;    /* where the cache pass counts the pixels it dropped and the ones it saw */
+  /* (0.4.2) two models compared (src/compare.h): the network runs on a crop of its grid, from cropLo for cropSpan of its
+     width (both in parts of the whole grid). 0 and 1: all of it */
+  float cropLo;
+  float cropSpan;
   /* (0.4.0) foveation (src/fovea.h): the network's grid warped per axis, this frame's and the previous frame's */
   uint fovOn;
   float fovRatio;    /* the contour's density */
@@ -178,24 +182,30 @@ float fovToPicture(float g, float c, float a, float t, float b, float r) {
   }
   return c + (target < 0.0 ? -x : x);
 }
+/* (0.4.2) the compare's crop: from the network's grid (0..1 of the crop) to the whole grid, and back */
+float cropSpan() { return p.cropSpan > 0.0 ? p.cropSpan : 1.0; }
+float cropToWhole(float g) { return p.cropLo + g * cropSpan(); }
+float wholeToCrop(float g) { return (g - p.cropLo) / cropSpan(); }
 /* a point of the grid (0..1) in the picture, this frame */
 vec2 gridToPicture(vec2 g) {
+  g.x = cropToWhole(g.x);
   if (p.fovOn == 0u) return g;
   return vec2(fovToPicture(g.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio), fovToPicture(g.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
 }
 /* a point of the picture on this frame's grid */
 vec2 pictureToGrid(vec2 s) {
-  if (p.fovOn == 0u) return s;
-  return vec2(fovToGrid(s.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio), fovToGrid(s.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
+  if (p.fovOn == 0u) return vec2(wholeToCrop(s.x), s.y);
+  return vec2(wholeToCrop(fovToGrid(s.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio)), fovToGrid(s.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
 }
 /* a point of the picture on the PREVIOUS frame's grid: the history stays good when the centre moves. Off the previous grid
    (where the network did not run then) it falls outside 0..1, and hasHistory says no */
 vec2 pictureToPreviousGrid(vec2 s) {
-  if (p.fovPrevOn == 0u) return s;
+  /* (0.4.2) the crop the history was written with is this frame's (a crop that moves starts its history again) */
+  if (p.fovPrevOn == 0u) return vec2(wholeToCrop(s.x), s.y);
   vec2 g = vec2(fovToGrid(s.x, p.fovPrevCx, p.fovPrevAx, p.fovPrevTx, p.fovPrevBx, p.fovRatio),
                 fovToGrid(s.y, p.fovPrevCy, p.fovPrevAy, p.fovPrevTy, p.fovPrevBy, p.fovRatio));
   if (abs(s.x - p.fovPrevCx) > p.fovPrevBx || abs(s.y - p.fovPrevCy) > p.fovPrevBy) return vec2(-1.0);
-  return g;
+  return vec2(wholeToCrop(g.x), g.y);
 }
 /* how much of the network's edit a pixel of the picture keeps: 1 in the full zone, then down to 0 at the contour's outer edge
    across the whole contour (at least 8 % of the axis: 16 % of a 16:9 screen's width at the medium size), by a quintic step whose slope and curvature
@@ -207,6 +217,11 @@ float fovSmoother(float e0, float e1, float x) {
   return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 float fovKeep(vec2 s) {
+  /* (0.4.2) past the compare's crop the network did not run either (only while the line moves: the crop then follows it) */
+  if (cropSpan() < 1.0) {
+    float g = pictureToGrid(s).x;
+    if (g < 0.0 || g > 1.0) return 0.0;
+  }
   if (p.fovOn == 0u) return 1.0;
   vec2 b = vec2(p.fovBx, p.fovBy), start = min(vec2(p.fovAx, p.fovAy), b - vec2(0.08));
   vec2 d = abs(s - vec2(p.fovCx, p.fovCy));

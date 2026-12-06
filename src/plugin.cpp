@@ -47,6 +47,7 @@
 #include <string>
 #include <vector>
 
+#include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"         /* (0.4.0) foveation steered by the head */
 #include "nr/network.h"
 #include "nr_blend_spv.h"    /* generated from shaders/nr_blend.comp */
@@ -58,7 +59,7 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.4.0"
+#define SHN_VERSION_TEXT "0.4.2"
 
 namespace {
 
@@ -115,6 +116,7 @@ struct Params {
   uint32_t keepOther;                     /* (0.3.0) nr_post.comp leaves the other side of the line as it is: a second model is there */
   float cacheLow, cacheHigh;              /* (0.3.0) the edit cache's test (nr_cache.comp) */
   uint32_t cacheSlot;
+  float cropLo, cropSpan;                 /* (0.4.2) the compare's crop of the grid (src/compare.h); 0 and 1: all of it */
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
 };
 
@@ -145,6 +147,7 @@ struct NetSets {
   bool fresh = true;                 /* the history images have never been written */
   uint64_t lastEvaluate = 0;
   double lastAt = 0.0;
+  uint32_t lastCrop = 0;             /* (0.4.2) where the compare's crop started when the history was written */
   fovea::Zone lastZone;              /* (0.4.0) the warp the history was written with (off: none) */
   fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
 };
@@ -256,6 +259,13 @@ struct Plugin {
      on the right: its lines come after the game's own */
   bool compare = false, editRight = false;
   float split = 0.5f;
+  /* (0.4.2) two models or two looks on the line (compare.h): the other side's `vs.` lines, the name SpatialHub gives it, the
+     sides swapped, and each side's crop of the grid (the last hold's widths: the chosen model's side, then the other's) */
+  cmp::Lines vsLines;
+  std::string compareLook;
+  bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
+  cmp::Sides sides;
+  uint32_t compareWidths[2] = {0, 0};
   /* what the network is conditioned with (presets.h): a strength preset, each of its values changeable by its own
      line, and a style. In the test pass only the intensity acts, as its strength */
   int strengthPreset = presets::kReference, style = 0;
@@ -790,6 +800,7 @@ void configure(void *self, const char *text) {
   p->fov = fovea::Options{};
   const std::string modelBefore = p->model, compareBefore = p->compareModel;
   p->model = "official", p->compareModel.clear();
+  p->vsLines.clear(), p->compareLook.clear(), p->compareSwap = false, p->compareCrop = true;
   p->modelInterval = 1, p->cacheLow = 0.03f, p->cacheHigh = 0.10f, p->cacheDropLimit = 0.20f;
   p->forceRun = true;   /* whatever changed, the next frame is the network's own */
   p->passes = 1;
@@ -847,6 +858,13 @@ void configure(void *self, const char *text) {
     else if (k == "history") p->history = yes(v);
     else if (k == "model" && !v.empty()) p->model = v;
     else if (k == "compare_model") p->compareModel = v == "none" || v == "off" ? std::string() : v;
+    else if (k == "compare_look") p->compareLook = v;
+    else if (k == "compare_swap") p->compareSwap = yes(v);
+    else if (k == "compare_crop") p->compareCrop = yes(v);
+    else if (k.size() > 3 && k.compare(0, 3, "vs.") == 0) {   /* (0.4.2) the other side's look; its `model` is the compare model */
+      if (k == "vs.model") p->compareModel = v;
+      else p->vsLines.push_back({k.substr(3), v});
+    }
     else if (k == "model_interval") p->modelInterval = std::max(1, std::min(4, std::atoi(v.c_str())));
     else if (k == "edit_cache") p->modelInterval = yes(v) ? std::max(2, p->modelInterval) : 1;
     else if (k == "cache_low") p->cacheLow = number(v, 0.0f, 0.5f);
@@ -875,6 +893,10 @@ void configure(void *self, const char *text) {
     else if (k == "placement") p->autoPlacement = v == "auto";
   }
   if (p->autoPlacement != wasAuto) p->actingAfter = false, p->beforeMissed = 0, p->beforeOffered = 0;
+  /* (0.4.2) a look and no other model: the page's model with that look. The swap goes after every line, the panel's own
+     line among them (it puts the edit on the right) */
+  if (!p->vsLines.empty() && p->compareModel.empty()) p->compareModel = p->model;
+  if (p->compareSwap) p->editRight = !p->editRight;
   if (p->cacheHigh <= p->cacheLow) p->cacheHigh = p->cacheLow + 0.01f;
   if (p->model != modelBefore || p->compareModel != compareBefore || p->modelOff.empty()) {
     /* (0.3.0) a model that is not installed, or not for this network, is said now and leaves the frames untouched: no name falls
@@ -900,8 +922,9 @@ void configure(void *self, const char *text) {
     std::snprintf(cache, sizeof cache, " · edit cache: the network on 1 frame of %d, the edit carried between (dropped where the proxy moved %.2f-%.2f)", p->modelInterval,
                   p->cacheLow, p->cacheHigh);
   if (p->network && (p->model != "official" || !p->compareModel.empty()))
-    std::snprintf(cache + std::strlen(cache), sizeof cache - std::strlen(cache), " · model «%s»%s%s", p->model.c_str(),
-                  p->compareModel.empty() ? "" : ", against ", p->compareModel.c_str());
+    std::snprintf(cache + std::strlen(cache), sizeof cache - std::strlen(cache), " · model «%s»%s%s%s%s", p->model.c_str(),
+                  p->compareModel.empty() ? "" : ", against ", p->compareModel.c_str(), p->vsLines.empty() ? "" : " with a look of its own",
+                  p->compareSwap ? " (sides swapped)" : "");
   char grade[120] = "";
   if (p->gradeShadows != 0.0f || p->gradeContrast != 0.0f || p->gradeSaturation != 0.0f || p->gradeWarmth != 0.0f)
     std::snprintf(grade, sizeof grade, " · grade: shadows %+.2f, contrast %+.2f, saturation %+.2f, warmth %+.2f", p->gradeShadows, p->gradeContrast,
@@ -965,6 +988,22 @@ uint32_t refuse(Plugin *p, bool *told, const char *fmt, ...) {
   return SHN_RECORD_NOTHING;
 }
 
+/* (0.4.2) the page's look as compare.h has it, and put back (what runPasses reads for the network and the grade) */
+cmp::Look lookOf(const Plugin *p) {
+  cmp::Look l;
+  l.preset = p->strengthPreset, l.style = p->style;
+  l.intensity = p->intensity, l.localTone = p->localTone, l.localStructure = p->localStructure, l.skinStructure = p->skinStructure;
+  l.gradeShadows = p->gradeShadows, l.gradeContrast = p->gradeContrast, l.gradeSaturation = p->gradeSaturation, l.gradeWarmth = p->gradeWarmth;
+  l.colorStrength = p->colorStrength, l.exposure = p->exposure, l.autoMask = p->autoMask;
+  return l;
+}
+void wearLook(Plugin *p, const cmp::Look &l) {
+  p->strengthPreset = l.preset, p->style = l.style;
+  p->intensity = l.intensity, p->localTone = l.localTone, p->localStructure = l.localStructure, p->skinStructure = l.skinStructure;
+  p->gradeShadows = l.gradeShadows, p->gradeContrast = l.gradeContrast, p->gradeSaturation = l.gradeSaturation, p->gradeWarmth = l.gradeWarmth;
+  p->colorStrength = l.colorStrength, p->exposure = l.exposure, p->autoMask = l.autoMask;
+}
+
 uint32_t record(void *self, const ShnFrame *f) {
   Plugin *p = (Plugin *)self;
   if (!p->enabled || !f || f->struct_size < sizeof(ShnFrame) || f->color.image == VK_NULL_HANDLE) return SHN_RECORD_NOTHING;
@@ -1021,7 +1060,11 @@ uint32_t record(void *self, const ShnFrame *f) {
   const int passes = p->network ? p->passes : 0;
   /* (0.3.0) the compare model's, on the other side of the line: only while the line is there */
   nrnet::Entry *against[kPasses] = {};
-  const bool comparing = p->network && p->compare && !p->compareModel.empty() && p->compareModel != p->model;
+  const bool comparing = p->network && p->compare && !p->compareModel.empty() && (p->compareModel != p->model || !p->vsLines.empty());
+  /* (0.4.2) each model on its side only (compare.h): the chosen model's side and its crop, the other's, for each pass */
+  const int mineSide = p->editRight ? 1 : 0;
+  cmp::Crop crops[2][kPasses] = {};
+  uint32_t grids[kPasses] = {};
   if (p->network) {
     if (!p->modelOff.empty()) {
       sayNetwork(p, p->modelOff);
@@ -1059,10 +1102,16 @@ uint32_t record(void *self, const ShnFrame *f) {
         if (k == 0) p->fovShare = (float)((double)vw * vh / ((double)p->fovUniform[0] * p->fovUniform[1]));
       }
       const uint32_t family = f->queue_family == UINT32_MAX ? 0 : f->queue_family;
-      entries[k] = net->want(vw, vh, p->chain ? 1 : 0, family, p->model);
+      grids[k] = vw;
+      crops[0][k] = crops[1][k] = cmp::Crop{vw, 0};
+      if (comparing && !fovNow && p->compareCrop) {
+        if (k == 0) p->sides.update(p->split, now());
+        crops[0][k] = cmp::cropOf(vw, p->sides.span[mineSide], mineSide), crops[1][k] = cmp::cropOf(vw, p->sides.span[1 - mineSide], 1 - mineSide);
+      }
+      entries[k] = net->want(crops[0][k].width, vh, p->chain ? 1 : 0, family, p->model);
       if (entries[k] && comparing) {
-        against[k] = net->want(vw, vh, p->chain ? 1 : 0, family, p->compareModel);
-        if (!against[k] && !net->busy() && net->failed()) {
+        against[k] = net->want(crops[1][k].width, vh, p->chain ? 1 : 0, family, p->compareModel);
+        if (!against[k] && !net->busy() && net->failedFor(p->compareModel)) {
           /* the other model cannot be had: the compare goes on as it was, against the picture as it came */
           if (p->netSaid != net->failure()) sayNetwork(p, "compare model: " + net->failure());
         } else if (!against[k]) {
@@ -1071,11 +1120,15 @@ uint32_t record(void *self, const ShnFrame *f) {
       }
       if (!entries[k]) {
         if (net->failed()) sayNetwork(p, net->failure());
-        else if (!p->toldWaiting) p->toldWaiting = true, p->log("the network is being made ready for %ux%u: the frames go on untouched until it is", vw, vh);
+        else if (!p->toldWaiting) p->toldWaiting = true, p->log("the network is being made ready for %ux%u: the frames go on untouched until it is", crops[0][k].width, vh);
         p->netSkipped++;
         return SHN_RECORD_NOTHING;
       }
-      if (k == 0) p->netSize[0] = vw, p->netSize[1] = vh;
+      /* a crop's graph goes soon after the line leaves its width: the widths a moving line passes are not kept on the card */
+      if (crops[0][k].width != vw) entries[k]->linger = cmp::kLinger;
+      if (against[k] && crops[1][k].width != vw) against[k]->linger = cmp::kLinger;
+      if (k == 0) p->netSize[0] = crops[0][k].width, p->netSize[1] = vh;
+      if (k == 0) p->compareWidths[0] = comparing ? crops[0][k].width : 0, p->compareWidths[1] = against[k] ? crops[1][k].width : 0;
     }
     entry = entries[0];
     p->fovActive = fovNow;
@@ -1221,8 +1274,12 @@ uint32_t record(void *self, const ShnFrame *f) {
         nrnet::Entry *e = list[k];
         const bool cache = base == 0 && caching;
         NetSets *sets = netSetsFor(p, w, e, base + k, cache);   /* made above: found */
+        /* (0.4.2) the side's crop of this pass's grid */
+        const cmp::Crop &crop = crops[base == 0 ? 0 : 1][k];
+        params.cropLo = (float)((double)crop.offset / grids[k]), params.cropSpan = (float)((double)crop.width / grids[k]);
         /* the history holds the previous frame's answer only if the previous evaluate was held here too, a moment ago */
-        const bool follows = !sets->fresh && f->evaluate > sets->lastEvaluate && f->evaluate - sets->lastEvaluate <= 4 && t - sets->lastAt < 0.25;
+        const bool follows = !sets->fresh && f->evaluate > sets->lastEvaluate && f->evaluate - sets->lastEvaluate <= 4 && t - sets->lastAt < 0.25 &&
+                             sets->lastCrop == crop.offset;
         const bool useHistory = p->history && s.hasMotion && follows && !(f->flags & SHN_FRAME_RESET);
         /* (0.3.0) the edit cache: this pass carries its last edit instead of running the network, while the interval allows it,
            the history follows, and the last cache pass did not drop too much of the picture */
@@ -1241,7 +1298,7 @@ uint32_t record(void *self, const ShnFrame *f) {
         const bool last = k == passes - 1;
         params.gradeShadows = last ? p->gradeShadows : 0.0f, params.gradeContrast = last ? p->gradeContrast : 0.0f;
         params.gradeSaturation = last ? p->gradeSaturation : 0.0f, params.gradeWarmth = last ? p->gradeWarmth : 0.0f;
-        params.scaled = e->width != s.extent.width || e->height != s.extent.height || p->fovActive ? 1u : 0u;
+        params.scaled = e->width != s.extent.width || e->height != s.extent.height || p->fovActive || crop.width != grids[k] ? 1u : 0u;
         params.historyValid = useHistory ? 1u : 0u;
         params.blendScale = e->blendScale;
         params.keepOther = keepOther ? 1u : 0u;
@@ -1314,7 +1371,7 @@ uint32_t record(void *self, const ShnFrame *f) {
           p->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
           sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         }
-        sets->turn = 1 - turn, sets->lastEvaluate = f->evaluate, sets->lastAt = t;
+        sets->turn = 1 - turn, sets->lastEvaluate = f->evaluate, sets->lastAt = t, sets->lastCrop = crop.offset;
         if (timed) p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps + 2 + (uint32_t)k);
       }
     };
@@ -1333,7 +1390,12 @@ uint32_t record(void *self, const ShnFrame *f) {
       /* (0.3.0) the compare model on the other side of the line, from the picture as it came, over what the first left there */
       const float side = params.side;
       params.side = 1.0f - side;
+      /* (0.4.2) with its own look, when it has one: the page's values put back after it */
+      const cmp::Look mine = lookOf(p), theirs = cmp::over(mine, p->vsLines);
+      wearLook(p, theirs);
+      params.autoMask = theirs.autoMask ? 1.0f : 0.0f, params.paperWhite = 1.0f / theirs.exposure, params.colorStrength = theirs.colorStrength;
       runPasses(against, kPasses, true, false);
+      wearLook(p, mine);
       params.side = side;
     }
     for (int k = passes; k < kPasses; k++) p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps + 2 + (uint32_t)k);
@@ -1400,6 +1462,9 @@ void writeStatus(Plugin *p, bool closing) {
     else if (p->net->failed()) net = "failed", why = p->net->failure();
     else net = "ready";
   }
+  /* (0.4.2) what the compare line divides: the chosen model's side, the other side's name and both crops' widths (0: whole) */
+  fprintf(f, "compare_side = %s\ncompare_look = %s\ncompare_swap = %d\ncompare_widths = %u %u\n", p->editRight ? "right" : "left", p->compareLook.c_str(),
+          p->compareSwap ? 1 : 0, p->compareWidths[0], p->compareWidths[1]);
   fprintf(f, "pid = %d\napp = %s\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\nenabled = %d\nholding = %d\npass = %s\nnetwork = %s\nreason = %s\n"
              "network_size = %ux%u\nnetwork_ms = %.3f\nhold_ms = %.3f\nheld = %ld\nran = %ld\nskipped = %ld\nplacement = %s\nplacement_now = %s\n"
              "placement_reason = %s\nhistory = %d\npasses = %d\npass_ms = %.3f,%.3f,%.3f\nmodel_resolution = %.3f\n"
