@@ -24,13 +24,14 @@ name=spatialhub-neural-$version
 stage=$(mktemp -d "${TMPDIR:-/tmp}/shn-release.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 d=$stage/$name
-mkdir -p "$d/tools" "$d/licenses/OpenDLSS-NR"
+mkdir -p "$d/tools" "$d/licenses/OpenDLSS-NR" "$d/licenses/FoveatedDLSS5"
 cp -r "$build/plugin" "$d/plugin"
 rm -f "$d/plugin/nr/kernels.stamp" "$d/plugin/profiles/profiles.stamp"
 cp "$here/install.sh" "$d/"
 cp "$here/tools/find-model.sh" "$d/tools/"
 cp "$here/README.md" "$here/LICENSE" "$d/"
 cp "$here/third_party/OpenDLSS-NR/LICENSE" "$here/third_party/OpenDLSS-NR/NOTICE" "$d/licenses/OpenDLSS-NR/"
+cp "$here/third_party/FoveatedDLSS5/NOTICE.md" "$d/licenses/FoveatedDLSS5/"   # (0.4.0) the foveation's algorithm
 chmod 755 "$d/install.sh" "$d/tools/find-model.sh"
 # never NVIDIA's files: only the kinds of file the build makes
 bad=$(find "$d" -type f ! \( -name '*.spv' -o -name '*.ptx' -o -name layer.so -o -name viewer.so -o -name neural-models -o -name '*.conf' -o -name '*.sh' -o -name '*.md' -o -name LICENSE -o -name NOTICE \))
