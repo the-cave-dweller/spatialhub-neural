@@ -1614,3 +1614,96 @@ these numbers.
 - **Before DLSS** the warp works the same on the render-size grid (nothing in it is placement-specific), but it was
   measured only after DLSS; the camera's jitter is still unknown from a layer (section 7).
 - A webcam's head direction (the face model on a pinhole camera of the assumed field) was not tried on a real webcam.
+
+## 18. Plugin 0.4.1: faces with detail (6 Dec 2026)
+
+Rodolfo: «Caras con detalle»: whenever a face is seen, a full-detail box on it besides the area (whatever the area
+follows), with a soft edge, followed smoothly, faded out when it is gone, at most three, with a camera or without, kept
+per game like the other choices. `foveated_faces = 1` (`src/fovea.h`, «faces»).
+
+### 18.1 Who sees the faces
+
+Not the plugin: a game's container has no OpenCV and the network's skin mask is internal to it. SpatialHub's viewer has
+the frame already (the small copy its depth and bar detectors read, 518² of the whole frame): it runs YuNet (the head
+tracker's model) on it at 480 points wide, brought back to the frame's shape, on the CPU in a thread of its own, at most ten
+times a second and only while a page asks for faces. It gives each face a number (the last look's box it overlaps most)
+and writes the boxes to `/spatialhub-faces-UID` (SpatialHub's `src/faceshare.h`; 264 bytes, a sequence number around each
+write like the headshare's). A file of its own: the headshare's writer is the camera's owner, which may be another process
+(`headstream --share`), and two writers cannot share one sequence number. The layer's module takes only a game's boxes
+(and only its own game's when both say which); the viewer's module takes what its viewer shows.
+
+MEASURED (Ryzen 9 9950X3D, random content; YuNet's cost does not depend on what it sees): 2.9–3.0 ms a look on the CPU,
+worst 5.6–7.2 ms; at ten looks a second about 3 % of one core. On a desktop scene drawn for the purpose (an editor, a video
+call and a video player with three drawn faces) it found the three, scores 0.85–0.89. Not tried on real footage: there is
+no video with real faces on this machine that is not someone's own.
+
+On the plugin's side (`FaceSteer`): a box 1.3 times the detector's (hair, chin, ears), its centre carried along the face's
+own velocity for the detection's age (at most 0.2 s), smoothed (0.08 s for the place, 0.25 s for the size); it fades in over
+a quarter of a second, and out over half a second once it has not been seen for 0.35 s. A face inside the area's full zone
+already has the detail: its box fades out, and its tile is free for another.
+
+### 18.2 How they get detail: tiles in the same run
+
+The two designs on the table (17.5) and what was measured:
+
+- **(b) a second run on a crop per face.** The network has a floor: `viewer_test` on the RTX 5080, full size, 60 frames,
+  median per frame: 128² 2.60 ms, 256² 2.60, 512² 2.76, 768² 2.94; 1114x980 4.44, 1920x1080 6.62. Three faces would add
+  7.8 ms, more than the whole uniform pass at the viewer's default (8.1 ms at 4K) and far more than the area saves. Out.
+- **(a) more full-density bands per axis.** No floor, but every face moves the whole warp: the area's history is then
+  resampled through a moving warp every frame a face moves, and 17.3 measured what that costs (0.252 of 255 frame to frame
+  against 0.154 with the warp still). And the grid's size changes with the faces (a new graph and a fresh history each
+  time) unless the bands are reserved, which pays for them anyway. Crossed bands also give detail to the boxes where no
+  face is, and a face out past the contour stretches the grid out to it.
+- **(b') what was built: the crops as tiles beside the warp's grid, in the same run.** The field the network runs on is the
+  warp's grid, a mirrored gutter (a twelfth of a tile, at least 8 px), and one column of three tiles, each a crop of the
+  picture around a face at the pass's own density. A tile is a fifth of the picture's shorter side wide (at density 1:
+  432 px of a 4K picture) and a third of the grid high; a face larger than that gets a larger crop at a lower density.
+  Its outer 8 % on each side is context only; the edit fades from the face's box to there by the same quintic step as the
+  area's contour, times the face's fade. In `nr_post.comp` a pixel takes the edit of the face whose box weighs most there
+  on top of the area's: kept = area + max(0, face − area), each edit by its own weight, so a face in the contour gets its
+  detail and nothing changes where the area is whole already. Each tile has its own history, through its crop of this
+  frame and the crop of the previous one (`pictureToPreviousField`); a new face in a tile starts with none, and the history
+  taps stay inside their own region (`gRegion`). The warp is never touched by the faces. The column is there while the
+  option is on, faces or not: one size, one graph.
+
+### 18.3 Measured
+
+Cost, `viewer_test` at 3840x2160 on the RTX 5080 (no window; the 4090 had the user's Full 3D session), Moderado, the
+flow moving the picture, 60 frames, median per frame:
+
+| `model_resolution` | The area alone | With «Caras con detalle», two faces | The same, no face in sight |
+|---|---|---|---|
+| 0.5 (the viewer's default) | 1114x980, 5.22 ms | 1348x980, 5.53 ms (+0.31) | 5.57 ms |
+| 1 (as in a game after DLSS) | 2227x1959, 12.63 ms | 2695x1959, 15.08 ms (+2.45, +19 %) | 15.04 ms |
+
+The column costs what its pixels cost (+21 % of the grid's) whether faces are seen or not. Not measured in a game: the
+user's Full 3D session was on the 4090 throughout. The same field through SpatialHub's layer (`run_hold_test.sh`, the
+network on the 5080 at 1920x1080, half size, the faces from a test faceshare, the settings only in `[4242@TESTKEY]` with
+`SPATIALHUB_SCREEN=TESTKEY`): 384 holds held and run, the status saying two faces seen and shown.
+
+History, `viewer_test --shimmer` at 1920x1080, half size, Moderado, a still picture, 160 frames: frame to frame change in
+the middle of the picture (of 255) and inside the right face's box:
+
+| | Middle | Right face's box | History kept / fresh |
+|---|---|---|---|
+| The area alone | 0.155 | 0.007 (not edited: past the contour) | 159 / 1 |
+| Faces on, none seen | 0.225 | 0.013 | 159 / 1 |
+| Two faces, still | 0.240 | 0.217 | 159 / 1 |
+| The left face crossing the picture | 0.216 | 0.205 | 159 / 1 |
+| Both faces there 30 frames, gone 30 | 0.251 | 0.226 | 159 / 1 |
+
+Faces coming, moving and going leave the area's history alone (159 of 160 frames kept it in every case) and its change
+where it was (0.216–0.251 against 0.225 with the column and no face). The rise from 0.155 comes with the field's size, not
+with the faces: the area alone at other ring qualities measured 0.138 (0.85, a 639x525 grid) to 0.229 (0.75, 616x515). A
+face's box changes as little as the area's middle (0.205–0.226).
+
+Picture: the zones over a 4K desktop drawn for it (`viewer_test --image … --faces file:…` with the boxes YuNet found on it),
+green the area, cyan each face's box, blue where its fade ends.
+
+### 18.4 What it does not do yet
+
+- Faces in a game come from SpatialHub's viewer, so only while a viewer shows that game (a 3D session, Full 3D's viewer
+  with the game, the viewer's game pages). A game on a plain desktop gets no boxes and runs as without the option, the
+  column included.
+- With several passes (0.3.1), the tiles are in the first pass only.
+- The detector was not tried on real footage.

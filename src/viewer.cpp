@@ -178,6 +178,7 @@ struct NetSets {
   uint64_t lastFrame = 0;
   double lastAt = 0.0;
   fovea::Zone lastZone;  /* (0.4.0) the warp the history was written with (off: none) */
+  fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
 };
 struct Work {
   Shape shape;
@@ -254,6 +255,10 @@ struct Module {
   float fovShare = 1.0f;
   uint32_t fovUniform[2] = {0, 0};
   long fovHistoryKept = 0, fovFresh = 0;
+  /* (0.4.1) faces: the boxes SpatialHub sees, followed, and where their tiles go in the field */
+  fovea::FaceSteer faces;
+  fovea::FaceLayout faceLayout;
+  bool facesActive = false;
   double statusWritten = 0.0, lastRecordedAt = 0.0, lastRanAt = 0.0;
   std::string statusSaid;
 
@@ -883,6 +888,11 @@ uint32_t record(void *self, const ShvFrame *f) {
     if (k == 0) m->fovUniform[0] = vw, m->fovUniform[1] = vh;
     if (fovNow) {
       vw = fovea::gridSize(vw, m->steer.centred.x, s.fov.contour), vh = fovea::gridSize(vh, m->steer.centred.y, s.fov.contour);
+      /* (0.4.1) the faces' column right of the grid: there while the option is on, faces or not (one size, one graph) */
+      if (k == 0 && s.fov.faces) {
+        m->faceLayout = fovea::faceLayout(vw, vh, m->fovUniform[0], m->fovUniform[1]);
+        vw = m->faceLayout.width;
+      }
       if (k == 0) m->fovShare = (float)((double)vw * vh / ((double)m->fovUniform[0] * m->fovUniform[1]));
     }
     entries[k] = net->want(vw, vh, s.chain ? 1 : 0, m->queueFamily);
@@ -895,6 +905,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   nrnet::Entry *e = entries[0];
   m->fovActive = fovNow;
+  m->facesActive = fovNow && s.fov.faces;
+  if (m->facesActive) m->faces.update(false, "", m->fovZone, m->faceLayout);
   if (!fovNow) m->fovShare = 1.0f;
   m->netSaid.clear(), m->toldWaiting = false;
   /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
@@ -1023,6 +1035,14 @@ uint32_t record(void *self, const ShvFrame *f) {
       if (k == 0) (history[0] != kNoHistory ? m->fovHistoryKept : m->fovFresh)++;
     }
     n->lastZone = m->fovActive ? m->fovZone : fovea::Zone{};
+    /* (0.4.1) the faces' tiles, in the first pass's field only */
+    if (k == 0 && m->facesActive) {
+      fovea::FaceHistory after;
+      fovea::packFaces(m->faces, m->faceLayout, history[k] != kNoHistory ? n->lastFaces : fovea::FaceHistory{}, params.fov, after);
+      n->lastFaces = after;
+    } else {
+      n->lastFaces = fovea::FaceHistory{};
+    }
     m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
     const uint32_t turn = n->turn;
     if (n->fresh) {
@@ -1132,6 +1152,7 @@ void writeStatus(Module *m, bool closing) {
           !s.fov.on ? "off" : m->fovActive ? "on" : m->fovStoodDown ? "standing-down" : "waiting", fovea::kSizeNames[s.fov.size], (double)m->fovShare,
           m->fovUniform[0], m->fovUniform[1], (double)m->fovZone.x.c, (double)m->fovZone.y.c,
           m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle", m->steer.moves, m->fovHistoryKept, m->fovFresh);
+  fovea::writeFaces(out, s.fov.faces, m->facesActive, m->faces);
   fclose(out);
   rename(tmp, path);
 }

@@ -31,7 +31,12 @@
    (never the user's): none writes nothing (the centre stays in the middle), still a head looking at the middle, sweep a head
    that turns left, holds, turns right and holds, every 40 frames. --shimmer reads back every edited frame and says how
    much it changed from the one before (mean of 255, over the whole picture and over its middle tenth), a measure of
-   flicker on a still picture (use --flow zero). */
+   flicker on a still picture (use --flow zero).
+   (0.4.1) --faces none|still|move|blink writes faces of its own for «Caras con detalle» (`foveated_faces = 1`), in a
+   faceshare of the test's (never the user's): still two faces, one left and high, one right and low, both outside the
+   area's full zone; move the left one crossing the picture over 160 frames; blink both there for 30 frames and gone for
+   30; file:PATH the boxes in PATH, one a line, «x y w h score» in parts of the picture (as YuNet gives them), still. With
+   --shimmer it also says the change frame to frame inside the still right face's box. */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -213,7 +218,7 @@ int main(int argc, char **argv) {
   int frames = 30;
   float split = 0.5f;
   bool hdr = false, every = false, shimmer = false;
-  std::string headMode;
+  std::string headMode, facesMode;
   std::vector<std::pair<int, std::string>> later;   /* --then */
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -235,6 +240,7 @@ int main(int argc, char **argv) {
     else if (a == "--every") every = true;
     else if (a == "--shimmer") shimmer = true;
     else if (a == "--head") headMode = next();
+    else if (a == "--faces") facesMode = next();
     else if (a == "--then") {
       const int at = std::atoi(next());
       later.emplace_back(at, std::string(next()) + "\n");
@@ -260,8 +266,53 @@ int main(int argc, char **argv) {
       if (fd >= 0) close(fd);
     }
   }
+  /* (0.4.1) the test's own faceshare, so that a session's real faces never come into this run */
+  fovea::faceshare::Shared *faces = nullptr;
+  static std::string facesName;
+  {
+    const std::string name = facesName = "/shn-viewer-test-faces-" + std::to_string((int)getpid());
+    std::atexit([] { shm_unlink(facesName.c_str()); });
+    setenv("SPATIALHUB_FACESHARE", name.c_str(), 1);
+    if (!facesMode.empty() && facesMode != "none") {
+      const int fd = shm_open(name.c_str(), O_RDWR | O_CREAT, 0600);
+      if (fd >= 0 && ftruncate(fd, sizeof(fovea::faceshare::Shared)) == 0) {
+        void *m = mmap(nullptr, sizeof(fovea::faceshare::Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) faces = (fovea::faceshare::Shared *)m;
+      }
+      if (fd >= 0) close(fd);
+    }
+  }
+  /* the still right face's box (top left, size), in parts of the picture */
+  const float rightFace[4] = {0.80f, 0.55f, 0.06f, 0.11f};
+  std::vector<fovea::faceshare::Face> fromFile;
+  if (facesMode.rfind("file:", 0) == 0)
+    if (FILE *ff = std::fopen(facesMode.c_str() + 5, "r")) {
+      fovea::faceshare::Face f{};
+      while (fromFile.size() < (size_t)fovea::faceshare::kMax && std::fscanf(ff, "%f %f %f %f %f", &f.x, &f.y, &f.w, &f.h, &f.score) == 5)
+        f.id = (uint32_t)fromFile.size() + 1, fromFile.push_back(f);
+      std::fclose(ff);
+    }
+  const auto writeFaces = [&](int index) {
+    if (!faces) return;
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const uint32_t q = faces->seq;
+    __atomic_store_n(&faces->seq, q | 1u, __ATOMIC_RELEASE);
+    faces->magic = fovea::faceshare::kMagic, faces->pid = (int32_t)getpid(), faces->at = (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+    faces->content = 0, faces->width = width, faces->height = height, faces->serial = (uint32_t)index + 1, faces->app[0] = 0;
+    const bool there = facesMode != "blink" || (index / 30) % 2 == 0;
+    faces->count = there ? 2 : 0;
+    const float x = facesMode == "move" ? 0.05f + 0.85f * (float)(index % 160) / 160.0f : 0.12f;
+    faces->faces[0] = {x, 0.20f, 0.06f, 0.11f, 0.9f, 1};
+    faces->faces[1] = {rightFace[0], rightFace[1], rightFace[2], rightFace[3], 0.9f, 2};
+    if (!fromFile.empty()) {
+      faces->count = (uint32_t)fromFile.size();
+      for (size_t i = 0; i < fromFile.size(); i++) faces->faces[i] = fromFile[i];
+    }
+    __atomic_store_n(&faces->seq, (q | 1u) + 1u, __ATOMIC_RELEASE);
+  };
   long shimmerN = 0;
-  double shimmerSum = 0.0, shimmerMax = 0.0, shimmerMiddleSum = 0.0;
+  double shimmerSum = 0.0, shimmerMax = 0.0, shimmerMiddleSum = 0.0, shimmerFaceSum = 0.0;
   std::vector<uint8_t> shimmerLast;
   const auto writeHead = [&](int index) {
     if (!head) return;
@@ -495,6 +546,7 @@ int main(int argc, char **argv) {
   const double patience = expect == "edit" ? 180.0 : 6.0;
   while (edited < frames && now() - started < patience) {
     writeHead(offered);
+    writeFaces(offered);
     const int shift = flowMode == "shift" ? 4 * offered : 0;
     if (shift) fillColour(shift);
     begin();
@@ -538,8 +590,8 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> got((size_t)width * height * 4);
         std::memcpy(got.data(), down.mapped, got.size());
         if (shimmerLast.size() == got.size() && edited > 2) {
-          double all = 0.0, middle = 0.0;
-          long middleN = 0;
+          double all = 0.0, middle = 0.0, face = 0.0;
+          long middleN = 0, faceN = 0;
           for (uint32_t y = 0; y < height; y++)
             for (uint32_t x = 0; x < width; x++) {
               const size_t i = ((size_t)y * width + x) * 4;
@@ -547,9 +599,12 @@ int main(int argc, char **argv) {
                                 std::abs((int)got[i + 2] - (int)shimmerLast[i + 2])) / 3.0;
               all += d;
               if (std::abs((int)x - (int)width / 2) < (int)width / 20 && std::abs((int)y - (int)height / 2) < (int)height / 20) middle += d, middleN++;
+              const float fx = ((float)x + 0.5f) / (float)width, fy = ((float)y + 0.5f) / (float)height;
+              if (fx >= rightFace[0] && fx < rightFace[0] + rightFace[2] && fy >= rightFace[1] && fy < rightFace[1] + rightFace[3]) face += d, faceN++;
             }
           all /= (double)width * height;
           shimmerSum += all, shimmerMax = std::max(shimmerMax, all), shimmerMiddleSum += middleN ? middle / (double)middleN : 0.0, shimmerN++;
+          shimmerFaceSum += faceN ? face / (double)faceN : 0.0;
         }
         shimmerLast.swap(got);
       }
@@ -625,6 +680,8 @@ int main(int argc, char **argv) {
   if (shimmerN)
     std::printf("viewer_test: shimmer, frame to frame: mean %.3f of 255 over the picture (worst frame %.3f), %.3f in its middle, over %ld frames\n",
                 shimmerSum / (double)shimmerN, shimmerMax, shimmerMiddleSum / (double)shimmerN, shimmerN);
+  if (shimmerN)
+    std::printf("viewer_test: shimmer inside the right face's box: mean %.3f of 255\n", shimmerFaceSum / (double)shimmerN);
 
   int status = 0;
   if (expect == "nothing" || expect == "refusal") {

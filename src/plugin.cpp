@@ -146,6 +146,7 @@ struct NetSets {
   uint64_t lastEvaluate = 0;
   double lastAt = 0.0;
   fovea::Zone lastZone;              /* (0.4.0) the warp the history was written with (off: none) */
+  fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
 };
 struct Work {
   Shape shape;
@@ -271,6 +272,10 @@ struct Plugin {
   fovea::Zone fovZone;
   uint32_t fovUniform[2] = {0, 0};
   long fovHistoryKept = 0, fovFresh = 0;   /* foveated holds that carried the history, and those that started it again */
+  /* (0.4.1) faces: the boxes SpatialHub sees, followed, and where their tiles go in the field */
+  fovea::FaceSteer faces;
+  fovea::FaceLayout faceLayout;
+  bool facesActive = false;
   long presents = 0;
   double presentsSince = 0.0, fps = 0.0;   /* the game's frames a second (present) */
 
@@ -1046,6 +1051,11 @@ uint32_t record(void *self, const ShnFrame *f) {
       if (k == 0) p->fovUniform[0] = vw, p->fovUniform[1] = vh;
       if (fovNow) {
         vw = fovea::gridSize(vw, p->steer.centred.x, p->fov.contour), vh = fovea::gridSize(vh, p->steer.centred.y, p->fov.contour);
+        /* (0.4.1) the faces' column right of the grid: there while the option is on, faces or not (one size, one graph) */
+        if (k == 0 && p->fov.faces) {
+          p->faceLayout = fovea::faceLayout(vw, vh, p->fovUniform[0], p->fovUniform[1]);
+          vw = p->faceLayout.width;
+        }
         if (k == 0) p->fovShare = (float)((double)vw * vh / ((double)p->fovUniform[0] * p->fovUniform[1]));
       }
       const uint32_t family = f->queue_family == UINT32_MAX ? 0 : f->queue_family;
@@ -1069,6 +1079,8 @@ uint32_t record(void *self, const ShnFrame *f) {
     }
     entry = entries[0];
     p->fovActive = fovNow;
+    p->facesActive = fovNow && p->fov.faces;
+    if (p->facesActive) p->faces.update(true, p->appId, p->fovZone, p->faceLayout);
     if (!fovNow) p->fovShare = 1.0f;
     p->netSaid.clear(), p->toldWaiting = false;
     if (!p->history) s.hasMotion = false;   /* the vectors are only held for the history */
@@ -1242,6 +1254,14 @@ uint32_t record(void *self, const ShnFrame *f) {
           if (k == 0 && base == 0) (useHistory ? p->fovHistoryKept : p->fovFresh)++;
         }
         sets->lastZone = p->fovActive ? p->fovZone : fovea::Zone{};
+        /* (0.4.1) the faces' tiles, in the first pass's field only */
+        if (k == 0 && p->facesActive) {
+          fovea::FaceHistory after;
+          fovea::packFaces(p->faces, p->faceLayout, useHistory ? sets->lastFaces : fovea::FaceHistory{}, params.fov, after);
+          sets->lastFaces = after;
+        } else {
+          sets->lastFaces = fovea::FaceHistory{};
+        }
         if (k == 0 && base == 0) (useHistory ? p->historyHolds : p->freshHolds)++;
         if (k > 0) {
           /* the next pass reads what this one wrote */
@@ -1394,6 +1414,7 @@ void writeStatus(Plugin *p, bool closing) {
           p->cacheLast, p->droppedLast, !p->fov.on ? "off" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : "waiting", fovea::kFollowNames[p->fov.follow],
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
           p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
+  fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces);
   fclose(f);
   rename(tmp, path);
 }

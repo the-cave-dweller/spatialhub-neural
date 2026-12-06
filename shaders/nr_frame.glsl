@@ -63,6 +63,17 @@ layout(set = 0, binding = 2, std140) uniform Params {
   uint fovPrevOn;
   float fovCx, fovCy, fovAx, fovAy, fovTx, fovTy, fovBx, fovBy;
   float fovPrevCx, fovPrevCy, fovPrevAx, fovPrevAy, fovPrevTx, fovPrevTy, fovPrevBx, fovPrevBy;
+  /* (0.4.1) faces (src/fovea.h, «faces»): a column of three tiles right of the warp's grid, each a crop around a face.
+     Per tile: the crop (centre, half size), the face's box, how much shows, and the crop its history was written with */
+  uint faceSlots;      /* 0: no tiles, the whole field is the grid */
+  uint faceMainWidth;
+  uint faceTileX;
+  uint faceTileWidth;
+  uint faceTileHeight;
+  float faceGutter;
+  float face0Rx, face0Ry, face0Rw, face0Rh, face0Bx, face0By, face0Bw, face0Bh, face0Alpha, face0PrevOn, face0Px, face0Py, face0Pw, face0Ph;
+  float face1Rx, face1Ry, face1Rw, face1Rh, face1Bx, face1By, face1Bw, face1Bh, face1Alpha, face1PrevOn, face1Px, face1Py, face1Pw, face1Ph;
+  float face2Rx, face2Ry, face2Rw, face2Rh, face2Bx, face2By, face2Bw, face2Bh, face2Alpha, face2PrevOn, face2Px, face2Py, face2Pw, face2Ph;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */
@@ -202,10 +213,56 @@ float fovKeep(vec2 s) {
   return (1.0 - fovSmoother(start.x, b.x, d.x)) * (1.0 - fovSmoother(start.y, b.y, d.y));
 }
 
+/* ---- (0.4.1) the faces' tiles ---- */
+vec4 faceRect(int k) { return k == 0 ? vec4(p.face0Rx, p.face0Ry, p.face0Rw, p.face0Rh) : k == 1 ? vec4(p.face1Rx, p.face1Ry, p.face1Rw, p.face1Rh) : vec4(p.face2Rx, p.face2Ry, p.face2Rw, p.face2Rh); }
+vec4 faceBox(int k) { return k == 0 ? vec4(p.face0Bx, p.face0By, p.face0Bw, p.face0Bh) : k == 1 ? vec4(p.face1Bx, p.face1By, p.face1Bw, p.face1Bh) : vec4(p.face2Bx, p.face2By, p.face2Bw, p.face2Bh); }
+vec4 facePrev(int k) { return k == 0 ? vec4(p.face0Px, p.face0Py, p.face0Pw, p.face0Ph) : k == 1 ? vec4(p.face1Px, p.face1Py, p.face1Pw, p.face1Ph) : vec4(p.face2Px, p.face2Py, p.face2Pw, p.face2Ph); }
+float faceAlpha(int k) { return k == 0 ? p.face0Alpha : k == 1 ? p.face1Alpha : p.face2Alpha; }
+bool facePrevOn(int k) { return (k == 0 ? p.face0PrevOn : k == 1 ? p.face1PrevOn : p.face2PrevOn) > 0.5; }
+/* the field's regions: -1 the warp's grid (all of it without faces), -2 the gutter, 0..2 a tile */
+int regionOf(ivec2 q) {
+  if (p.faceSlots == 0u || q.x < int(p.faceMainWidth)) return -1;
+  if (q.x < int(p.faceTileX)) return -2;
+  return min(q.y / int(p.faceTileHeight), int(p.faceSlots) - 1);
+}
+/* a region's pixels: lo.xy, hi.zw (what the history's taps stay inside) */
+vec4 regionBounds(int r) {
+  if (p.faceSlots == 0u) return vec4(0.0, 0.0, float(p.validWidth), float(p.validHeight));
+  if (r == -1) return vec4(0.0, 0.0, float(p.faceMainWidth), float(p.validHeight));
+  if (r == -2) return vec4(float(p.faceMainWidth), 0.0, float(p.faceTileX), float(p.validHeight));
+  return vec4(float(p.faceTileX), float(r * int(p.faceTileHeight)), float(p.faceTileX + p.faceTileWidth), float((r + 1) * int(p.faceTileHeight)));
+}
+/* the warp's grid in the field: its own size */
+vec2 gridSize() { return vec2(p.faceSlots == 0u ? p.validWidth : p.faceMainWidth, p.validHeight); }
+/* a tile's point (0..1) in the picture, and back */
+vec2 tileToPicture(int k, vec2 t) { vec4 r = faceRect(k); return r.xy + (t * 2.0 - 1.0) * r.zw; }
+/* a pixel of the field in the picture: the warp's grid, its mirror in the gutter, or a tile's crop */
+vec2 fieldToPicture(ivec2 q) {
+  int r = regionOf(q);
+  if (r == -1) return gridToPicture((vec2(q) + 0.5) / gridSize());
+  if (r == -2) return gridToPicture((vec2(2 * int(p.faceMainWidth) - q.x - 1, q.y) + 0.5) / gridSize());
+  vec2 t = (vec2(q.x - int(p.faceTileX), q.y - r * int(p.faceTileHeight)) + 0.5) / vec2(p.faceTileWidth, p.faceTileHeight);
+  return tileToPicture(r, t);
+}
+/* how much of a tile's edit a pixel of the picture takes: 1 in the face's box, down to 0 at the tile's context edge by the
+   same quintic step as the area's, times how much the face shows */
+float faceWeight(vec2 s, int k) {
+  float alpha = faceAlpha(k);
+  if (alpha <= 0.0) return 0.0;
+  vec4 b = faceBox(k), r = faceRect(k);
+  vec2 inner = r.zw * (1.0 - 2.0 * p.faceGutter);
+  vec2 d = abs(s - b.xy), e = abs(s - r.xy);
+  if (any(greaterThanEqual(e, inner))) return 0.0;
+  /* the fade runs from the box's edge out to the tile's inner edge, measured from the box's centre */
+  vec2 reach = max(inner - abs(b.xy - r.xy), b.zw + vec2(1e-4));
+  float wx = 1.0 - fovSmoother(b.z, reach.x, d.x), wy = 1.0 - fovSmoother(b.w, reach.y, d.y);
+  return alpha * wx * wy;
+}
+
 /* the scene at a pixel of the network's valid picture: the colour's own pixel, or the linear sample that makes it smaller
    (and, with foveation, the sample where the warp puts that grid pixel) */
 vec3 sceneAt(ivec2 q) {
-  vec3 raw = p.scaled != 0u ? textureLod(uColorLinear, gridToPicture((vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight)), 0.0).rgb : texelFetch(uColor, q, 0).rgb;
+  vec3 raw = p.scaled != 0u ? textureLod(uColorLinear, fieldToPicture(q), 0.0).rgb : texelFetch(uColor, q, 0).rgb;
   return finiteNonnegative3(raw);
 }
 
@@ -214,19 +271,37 @@ vec3 sceneAt(ivec2 q) {
    motionScale is the step from this pixel to its place in the previous frame, in parts of the picture. A pixel whose
    previous place is off the picture has no history. The camera's jitter is not known from here, so the sample is off by a
    part of a pixel: the five-tap filter and the network's own blend weight live with that. */
+/* (0.4.1) the region the pixel whose history is being read is in: the history's taps stay inside it */
+vec4 gRegion;
+/* a point of the picture in the PREVIOUS frame's field, for a pixel of region r (outside 0..1: no history) */
+vec2 pictureToPreviousField(vec2 s, int r) {
+  if (r == -1) {
+    vec2 g = pictureToPreviousGrid(s);
+    if (p.faceSlots == 0u || g.x < 0.0) return g;
+    return vec2(g.x * float(p.faceMainWidth) / float(p.validWidth), g.y);
+  }
+  if (r == -2 || !facePrevOn(r)) return vec2(-1.0);
+  vec4 b = facePrev(r);
+  vec2 t = (s - b.xy) / (2.0 * b.zw) + 0.5;
+  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(1.0)))) return vec2(-1.0);
+  return (vec2(float(p.faceTileX), float(r * int(p.faceTileHeight))) + t * vec2(p.faceTileWidth, p.faceTileHeight)) / vec2(p.validWidth, p.validHeight);
+}
 vec2 previousUv(ivec2 q) {
   /* (0.4.0) with foveation: the grid pixel's place in the picture by this frame's warp, the motion read there, and the place
-     it was on the previous frame's grid by that frame's warp. Without it both warps are the identity */
-  vec2 uv = gridToPicture((vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight));
+     it was on the previous frame's grid by that frame's warp. Without it both warps are the identity. (0.4.1) A tile's pixel
+     goes by its crop, this frame's and the previous one's */
+  int r = regionOf(q);
+  gRegion = regionBounds(r);
+  vec2 uv = fieldToPicture(q);
 #ifdef SHN_VIEWER
-  if (p.stillHistory > 0.5) return pictureToPreviousGrid(uv);
+  if (p.stillHistory > 0.5) return pictureToPreviousField(uv, r);
   vec4 lanes = textureLod(uMotion, uv, 0.0);
   vec2 stored = p.motionLanes > 0.5 ? lanes.ba : lanes.rg;
 #else
   vec2 stored = textureLod(uMotion, uv, 0.0).rg;
 #endif
   if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);
-  return pictureToPreviousGrid(uv + stored * vec2(p.motionScaleX, p.motionScaleY));
+  return pictureToPreviousField(uv + stored * vec2(p.motionScaleX, p.motionScaleY), r);
 }
 bool hasHistory(vec2 uv) { return p.historyValid != 0u && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
 /* five-tap Catmull-Rom (the four axis taps and the centre, with the bilinear-weight trick): a box or bilinear filter here
@@ -243,9 +318,10 @@ vec3 historySample(vec2 uv) {
   vec2 w3 = (cube - square) * 0.5;
   vec2 w2 = ((1.0 - w0) - w1) - w3;
   vec2 middle = w1 + w2;
-  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
-  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
-  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 lo = gRegion.xy + 0.5, hi = gRegion.zw - 0.5;   /* (0.4.1) inside the pixel's own region */
+  vec2 low = clamp(base - 1.0, lo, hi) / valid;
+  vec2 center = clamp(base + w2 / middle, lo, hi) / valid;
+  vec2 high = clamp(base + 2.0, lo, hi) / valid;
   vec3 left = textureLod(uHistory, vec2(low.x, center.y), 0.0).rgb;
   vec3 top = textureLod(uHistory, vec2(center.x, low.y), 0.0).rgb;
   vec3 mid = textureLod(uHistory, center, 0.0).rgb;

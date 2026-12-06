@@ -35,9 +35,10 @@ vec3 proxySample(vec2 uv) {
   vec2 w3 = (cube - square) * 0.5;
   vec2 w2 = ((1.0 - w0) - w1) - w3;
   vec2 middle = w1 + w2;
-  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
-  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
-  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 lo = gRegion.xy + 0.5, hi = gRegion.zw - 0.5;   /* (0.4.1) inside the pixel's own region (previousUv set it) */
+  vec2 low = clamp(base - 1.0, lo, hi) / valid;
+  vec2 center = clamp(base + w2 / middle, lo, hi) / valid;
+  vec2 high = clamp(base + 2.0, lo, hi) / valid;
   vec3 left = textureLod(uProxyPrev, vec2(low.x, center.y), 0.0).rgb;
   vec3 top = textureLod(uProxyPrev, vec2(center.x, low.y), 0.0).rgb;
   vec3 mid = textureLod(uProxyPrev, center, 0.0).rgb;
