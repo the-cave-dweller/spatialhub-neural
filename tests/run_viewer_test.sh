@@ -55,6 +55,15 @@ rm -f -- "$tmp"/neural-viewer-status-*
 run "two passes with the edit cache: the chain runs or carries as one" --size 1280x720 --frames 10 --flow shift --split -1 \
   --set "model_resolution = 0.5" --set "passes = 2" --set "pass2_scale = 0.25" --set "model_interval = 2"
 grep -Eq "^cached = [1-9]" "$tmp"/neural-viewer-status-* || { echo "FAILED  two passes with the edit cache carried no frame"; failed=1; }
+# (0.4.7) three passes with the foveation: the later ones on the wide area, then the second on the whole picture
+rm -f -- "$tmp"/neural-viewer-status-*
+run "three passes on the area: the later ones fade out over the whole picture" --size 1280x720 --frames 8 --flow shift --split -1 \
+  --set "model_resolution = 0.5" --set "passes = 3" --set "foveated = 1" --set "foveated_follow = middle"
+passes 3
+rm -f -- "$tmp"/neural-viewer-status-*
+run "three passes, the second on the whole picture" --size 1280x720 --frames 8 --flow shift --split -1 \
+  --set "model_resolution = 0.5" --set "passes = 3" --set "foveated = 1" --set "foveated_follow = middle" --set "pass2_coverage = whole"
+passes 3
 run "no flow: the history in place" --size 1280x720 --frames 6 --flow none --set "history = still"
 run "no flow and no history" --size 1280x720 --frames 6 --flow none --set "history = 0" --content game
 run "an HDR capture, through the game's proxy" --size 1280x720 --frames 6 --hdr

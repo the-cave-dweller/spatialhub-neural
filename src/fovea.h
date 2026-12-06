@@ -153,6 +153,29 @@ inline uint32_t gridSize(uint32_t valid, const Axis &centred, double r) {
   return std::max(64u, std::min(valid, (uint32_t)std::ceil((double)valid * span(ax, r))));
 }
 
+/* ---- (0.4.7) the area of the passes after the first ----
+   Rodolfo: «se ve muy clara el área que se aplica cuando se excede 1». With every pass on the first one's area, two or three
+   passes put two or three edits inside it and none outside, over the same narrow fade (8 % of the axis at least): the
+   area's edge was two to three times as marked as with one pass, in strength and in tone (MEASURED, docs/DESIGN.md 19).
+   A later pass keeps the same centre and the same full zone (density 1 where the first pass has it), and from there its
+   grid's density falls off over half of the rest of the axis to `ratio` and its edit fades by the same quintic step all the
+   way to the picture's farther edge: its grid is the whole picture, and the fade it adds to the first pass's is spread over
+   the whole half of the screen, so it has no edge of its own anywhere inside the picture. Its size is that of the zones
+   centred (the density falls away from the centre: centred is the largest), so the area's moves never build a new graph */
+inline Axis wideAxis(const Axis &ax) {
+  Axis w = ax;
+  if (ax.a >= 0.5f) return w;
+  w.t = std::max(ax.t, 0.5f * (0.5f - ax.a));
+  w.b = std::max(std::max(ax.c, 1.0f - ax.c), w.a + w.t);
+  return w;
+}
+inline Zone wideZone(const Zone &z, float ratio) {
+  Zone w = z;
+  if (!z.on) return w;
+  w.x = wideAxis(z.x), w.y = wideAxis(z.y), w.ratio = ratio;
+  return w;
+}
+
 /* ---- the head: SpatialHub's headshare (src/headshare.h there), read here without SpatialHub's code ----
    Version 1 is the head's place; SpatialHub 2.7.9 adds after it where the head points on the panel and the panel's size.
    A file of version 1 is read as one: the head's place is then where it points */

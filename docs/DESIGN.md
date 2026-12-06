@@ -1717,3 +1717,103 @@ them as they move. The layer's module writes the same lines.
   column included.
 - With several passes (0.3.1), the tiles are in the first pass only.
 - The detector was not tried on real footage.
+
+## 19. Plugin 0.4.7: several passes with the foveation, and each pass's coverage (6 Dec 2026)
+
+Rodolfo: «que el segundo y tercer pase no corran parciales en monitores no ultrawide … o checa cómo arreglarlos y que sigan en
+un área moderada, porque se ve muy clara el área que se aplica cuando se excede 1», «se nota también mucho el movimiento del
+modelo en el área, cuando está así», then «que a cada pase se le pueda decir si es completo o por área». His priority: keep
+the extra passes on a moderate area if the edge can be made invisible; whole passes only if it cannot.
+
+### 19.1 What was wrong
+
+Every pass ran on the first one's area (17.1) and faded over the same narrow contour. Two or three passes put two or three
+edits inside the area and none outside, over the same band: the edge took them all at once, in strength, in tone, and in
+how much the picture moves frame to frame. With one pass the area's inside moved 0.41 of 255 a frame and the outside 0;
+with three, 0.95 against 0. That is the «movement of the model in the area»: not the area sliding (it was in the middle in
+every measurement) but the network's frame-to-frame change, amplified by each pass, stopping at a line.
+
+### 19.2 How it was measured
+
+`viewer_test --shimmer-map` (new): a 4K frame of a real video (waves from above; and a night scene with lights) moving 4 px
+a frame with the flow that says so; each frame compared with the one before at the place each pixel came from, so what is
+left is what the network invents differently. RTX 5080, Rodolfo's video page (Remix, the re-detailer model, a single-frame
+model: no history), `model_resolution` 0.667, «Intenso» at half its size (his settings), the area in the middle; 40 frames.
+The edge is read along the rows of the middle third, in bins of 2.5 % of the width, as the largest step between
+neighbouring bins, each run against the same picture edited on the whole frame with the same passes so that the content
+cancels: `keep` = the foveated run's edit over the uniform run's, `tone` = their mean luminance edit apart (of 255),
+`moves` = their frame-to-frame change over each other. Scripts and every run: `/var/tmp/spatialhub-passes-zones/`
+(`bench.sh`, `analyze.py`, `edge.py`, `runs/`, `pictures/`).
+
+### 19.3 What was tried
+
+| 3 passes, waves, 4K | edge: keep | tone | moves | moves inside / outside | frame on the card |
+|---|---|---|---|---|---|
+| 1 pass (for reference) | 0.56 | 1.18 | 0.57 | 0.41 / 0 | 3.5 ms |
+| All passes on the first one's area (0.4.5; Rodolfo's «all passes share one area») | 0.53 | 3.16 | 0.56 | 0.95 / 0 | 10.4 ms |
+| The same, plus a TAA blend of each later pass's last answer (0.6, clamped to its 3x3 neighbours) | | 3.48 | | 0.77 / 0 | 10.6 ms |
+| The same, the later passes without their noise lanes | | 3.25 | | 0.92 / 0 | 10.5 ms |
+| **Later passes on the wide area (built)** | **0.18** | **2.08** | **0.13** | 0.75 / 0.18 | 16.9 ms |
+| Wide, plus the TAA blend on the later passes | | 1.36 (raw step) | | 0.74, with bands up to 1.3 | 17.5 ms |
+| Wide, plus the TAA blend on the first pass too | | 1.39 (raw step) | | 0.55, with bands up to 1.3 | 17.5 ms |
+| Later passes on the whole picture | 0.16 | 0.93 | 0.10 | 0.81 / 0.66 | 26.1 ms |
+| All three on the whole picture | | | | 0.96 / 0.92 | 33.8 ms |
+
+- The **shared area** is what 0.4.5 did: one rectangle, one falloff, one motion, and the worst edge.
+- The **TAA blend** (`passes_steady`, taken out again) barely lowered the change inside, and on the grid's thin part, where a
+  grid pixel covers several of the picture's, the clamped history drew bands of change (steps up to 0.70 against 0.11).
+  It was also a stage of its own on every frame, which Rodolfo asked not to add. Not kept.
+- The **noise lanes** are not where the change comes from: without them, 0.92 against 0.95.
+- What makes the change is each later pass answering what the pass before it changed: the change grows with the passes on
+  the whole picture too (0.39, 0.92 for one and three). What can be done about it is where it stops: on the wide area it
+  fades out over the screen instead of stopping at the area's edge, so the area no longer shows as a box that moves.
+
+### 19.4 What was built
+
+`src/passes.h`, `fovea::wideZone`. Each pass says where it runs while the foveation is on, `passN_coverage = area | whole`
+(default `area`; without foveation everything is whole):
+- the first pass on `area` is the foveation as before (the one-pass runs measure the same within the noise);
+- a later pass on `area` takes the WIDE area: the same centre and full zone as the first (so it follows the same head or
+  motion, and its history is carried through moves as 17.3), its density falling over half the rest of each axis to
+  `passes_density` (0.4) and its edit fading by the same quintic step to the picture's farther edge. Its grid is the whole
+  picture at that density: centred is its largest, so the area's moves never build a new graph;
+- `whole`: the pass's own size on the whole picture.
+The zones' tint (`foveated_overlay`) is drawn once, by the last pass: drawn by an earlier one it was the next pass's input.
+`passes_area = shared` puts the later passes on the first one's area again, to measure.
+
+### 19.5 Measured
+
+Edge (`edge.py`, 3 passes against 1, the same scene; lower is less visible):
+
+| Scene, screen | 1 pass: keep · tone · moves | 3 before | 3 after |
+|---|---|---|---|
+| Waves, 16:9 4K, «Intenso» ×0.5 | 0.56 · 1.18 · 0.57 | 0.53 · 3.16 · 0.56 | **0.18 · 2.08 · 0.13** |
+| Night street, 16:9 4K, «Intenso» ×0.5 | 0.50 · 1.37 · 0.80 | 0.51 · 4.48 · 0.37 | **0.22 · 1.88 · 0.19** |
+| Night street, 32:9 5120x1440, «Moderado» ×1.25 | 0.39 · 0.84 · 0.95 | 0.48 · 2.95 · 0.29 | **0.22 · 1.63 · 0.28** |
+| Waves, 16:9 4K, «Moderado» ×1, half size | 0.28 · 0.73 · 0.22 | 0.22 · 2.32 · 0.21 | **0.18 · 2.44 · 0.12** |
+
+The tone step left is the first pass's own edge, where the later passes already put about two thirds of their edit: with
+the later passes on the whole picture it is 0.93. With «Moderado» the first pass's contour is mostly past the screen's
+edges already, so the wide area changes little there but the moves. The rule Rodolfo gave for the other way out («completo
+fuera de ultrawide, zonas mucho más grandes en ultrawide») was not needed: the wide area is one rule for every screen, and it
+is wide by construction on an ultrawide too.
+
+Cost, the module alone (`viewer_test`, the frame's commands on the card, median of 40):
+
+| RTX 5080, 4K | 1 pass | 2 passes | 3 passes |
+|---|---|---|---|
+| «Intenso» ×0.5 at 0.667, before | 3.5 ms | 7.1 ms | 10.4 ms |
+| the same, after (later passes on the wide area) | 3.5 ms | 10.3 ms | 16.9 ms |
+| the same, all on the whole picture | 11.4 ms | | 33.8 ms |
+| 3 passes, mixed: area · whole · area / whole · area · area / area · whole · whole | | | 21.5 / 24.8 / 26.1 ms |
+| «Moderado» ×1 at 0.5: before / after / whole | 6.3 ms | | 18.2 / 19.1 / 22.6 ms |
+| 32:9 5120x1440, «Moderado» ×1.25 at 0.667: before / after / whole | 5.5 ms | | 16.4 / 21.8 / 29.8 ms |
+
+A later pass on the wide area costs about 6.6 ms here against 3.4 on the narrow one and 11.2 on the whole picture. In a
+game (`run_hold_test.sh` through SpatialHub's layer, the network on the RTX 5080, three passes before the upscaler, the
+second on `area` and on `whole`): held and edited, no failures. Not measured: Raji live (the RTX 4090 had Rodolfo's Full
+3D session), and the RTX 4090 figures below are from that busy card.
+
+The RTX 4090 at the same time drove Rodolfo's Full 3D session at about 90 % of its time, so its figures are the session's
+as much as ours: three passes before 23.6 and 48.6 ms a frame in two rounds, after 67.8 and 68.9, all whole 153.8 and
+181.8 (`runs/G1-*`, `runs/G2-*`). Read them as an order (area < whole), not as costs.

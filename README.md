@@ -76,6 +76,9 @@ line. The zones are sized as viewing angles, using your screen's real size (from
 - **History survives every move.** Each pixel is carried through both frames' warps, so the area can glide without
   resetting and flickering. During a sweeping head turn, 159 of 160 frames kept their history.
 - **Show the zones** tints them on screen, as in the picture above, so you can tune the size.
+- **Several passes, no extra edge (0.4.7).** Each pass can cover the area or the whole picture. A later pass on the area
+  keeps the same full zone and then fades out over the rest of the screen, so its edit adds no edge of its own. With
+  three passes, the step at the area's edge fell to a third, and the frame-to-frame change no longer stops at a line.
 
 ![Light, Moderate and Intense: three sizes of the full-detail area](docs/img/foveation-strengths.jpg)
 
@@ -209,6 +212,7 @@ style = natural           # default | natural | cinematic
 model_resolution = 1      # the network on a fraction of the picture
 model_interval = 2        # the edit cache: the network on 1 frame of 2
 passes = 1                # up to 3
+pass2_coverage = area     # area | whole: where a pass runs while foveated (0.4.7)
 foveated = 1              # detail where you look (0.4.0)
 foveated_follow = head    # head | motion | middle
 foveated_size = medium    # large (Light) | medium (Moderate) | small (Intense)

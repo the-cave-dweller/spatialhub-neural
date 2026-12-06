@@ -49,6 +49,7 @@
 
 #include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"         /* (0.4.0) foveation steered by the head */
+#include "passes.h"        /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
 #include "nr_blend_spv.h"    /* generated from shaders/nr_blend.comp */
 #include "nr_blend_cache_spv.h"   /* the same with SHN_CACHE: it keeps the proxy too */
@@ -59,7 +60,7 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.4.5"
+#define SHN_VERSION_TEXT "0.4.7"
 
 namespace {
 
@@ -242,6 +243,7 @@ struct Plugin {
   float passBase[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passTone[kPasses] = {kAsFirst, kAsFirst, kAsFirst},
         passStructure[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passSkin[kPasses] = {kAsFirst, kAsFirst, kAsFirst};
   int passStyle[kPasses] = {-1, -1, -1};
+  passes::Options later;   /* (0.4.7) where each pass runs while the area is on (src/passes.h) */
   double passLast[kPasses] = {0, 0, 0};
   /* what the game's stored vectors are: 0 pixels of their own image (MEASURED in Raji: vectors at the output's size, in
      output pixels) · 1 pixels of the colour held · 2 parts of the picture · 3 clip space */
@@ -798,6 +800,7 @@ void configure(void *self, const char *text) {
   p->network = true, p->chain = false, p->autoMask = true, p->movingNoise = false, p->modelResolution = 1.0f, p->exposure = 1.0f, p->colorStrength = 1.0f;
   p->history = true, p->motionUnits = 0, p->motionSign = 1.0f;
   p->fov = fovea::Options{};
+  p->later = passes::Options{};
   const std::string modelBefore = p->model, compareBefore = p->compareModel;
   p->model = "official", p->compareModel.clear();
   p->vsLines.clear(), p->compareLook.clear(), p->compareSwap = false, p->compareCrop = true;
@@ -850,6 +853,7 @@ void configure(void *self, const char *text) {
     else if (k == "network") p->network = !(v == "off" || v == "0" || v == "none" || v == "test");
     else if (k == "model_resolution") p->modelResolution = number(v, 0.25f, 1.0f);
     else if (fovea::parse(k, v, p->fov)) {}
+    else if (passes::parse(k, v, p->later)) {}
     else if (k == "chain") p->chain = yes(v);
     else if (k == "auto_mask") p->autoMask = yes(v);
     else if (k == "noise") p->movingNoise = v == "moving";
@@ -1092,7 +1096,13 @@ uint32_t record(void *self, const ShnFrame *f) {
       uint32_t vw = scale >= 0.999f ? s.extent.width : std::max(64u, (uint32_t)std::lround((double)s.extent.width * scale)),
                vh = scale >= 0.999f ? s.extent.height : std::max(64u, (uint32_t)std::lround((double)s.extent.height * scale));
       if (k == 0) p->fovUniform[0] = vw, p->fovUniform[1] = vh;
-      if (fovNow) {
+      /* (0.4.7) each pass on the area or on the whole picture (src/passes.h) */
+      const bool area = fovNow && p->later.area[k];
+      if (area && k > 0 && p->later.wide) {
+        /* a later pass on the wide area: the whole picture, thinner away from the first pass's full zone */
+        const fovea::Zone wide = fovea::wideZone(p->steer.centred, p->later.density);
+        vw = fovea::gridSize(vw, wide.x, wide.ratio), vh = fovea::gridSize(vh, wide.y, wide.ratio);
+      } else if (area) {
         vw = fovea::gridSize(vw, p->steer.centred.x, p->fov.contour), vh = fovea::gridSize(vh, p->steer.centred.y, p->fov.contour);
         /* (0.4.1) the faces' column right of the grid: there while the option is on, faces or not (one size, one graph) */
         if (k == 0 && p->fov.faces) {
@@ -1132,9 +1142,9 @@ uint32_t record(void *self, const ShnFrame *f) {
     }
     entry = entries[0];
     p->fovActive = fovNow;
-    p->facesActive = fovNow && p->fov.faces;
+    p->facesActive = fovNow && p->later.area[0] && p->fov.faces;
     if (p->facesActive) p->faces.update(true, p->appId, p->fovZone, p->faceLayout);
-    if (!fovNow) p->fovShare = 1.0f;
+    if (!fovNow || !p->later.area[0]) p->fovShare = 1.0f;
     p->netSaid.clear(), p->toldWaiting = false;
     if (!p->history) s.hasMotion = false;   /* the vectors are only held for the history */
   } else {
@@ -1298,19 +1308,22 @@ uint32_t record(void *self, const ShnFrame *f) {
         const bool last = k == passes - 1;
         params.gradeShadows = last ? p->gradeShadows : 0.0f, params.gradeContrast = last ? p->gradeContrast : 0.0f;
         params.gradeSaturation = last ? p->gradeSaturation : 0.0f, params.gradeWarmth = last ? p->gradeWarmth : 0.0f;
-        params.scaled = e->width != s.extent.width || e->height != s.extent.height || p->fovActive || crop.width != grids[k] ? 1u : 0u;
+        const bool area = p->fovActive && p->later.area[k];   /* (0.4.7) this pass on the area (src/passes.h) */
+        params.scaled = e->width != s.extent.width || e->height != s.extent.height || area || crop.width != grids[k] ? 1u : 0u;
         params.historyValid = useHistory ? 1u : 0u;
         params.blendScale = e->blendScale;
         params.keepOther = keepOther ? 1u : 0u;
         /* (0.4.0) the warp, and the one the history was written with: a moved centre keeps the history (nr_frame.glsl) */
         params.fov = fovea::Params{};
-        if (p->fovActive) {
-          params.fov.on = 1, params.fov.ratio = p->fov.contour, params.fov.overlay = p->fov.overlay ? 1u : 0u;
-          fovea::pack(p->fovZone, params.fov.now);
+        /* (0.4.7) a later pass on the wide area: its own warp (src/passes.h) */
+        const fovea::Zone zone = k > 0 && p->later.wide ? fovea::wideZone(p->fovZone, p->later.density) : p->fovZone;
+        if (area) {
+          params.fov.on = 1, params.fov.ratio = k > 0 && p->later.wide ? zone.ratio : p->fov.contour, params.fov.overlay = p->fov.overlay && k == passes - 1 ? 1u : 0u;   /* (0.4.7) once, on the last: an earlier pass's tint would be the next one's input */
+          fovea::pack(zone, params.fov.now);
           if (sets->lastZone.on) params.fov.prevOn = 1, fovea::pack(sets->lastZone, params.fov.prev);
           if (k == 0 && base == 0) (useHistory ? p->fovHistoryKept : p->fovFresh)++;
         }
-        sets->lastZone = p->fovActive ? p->fovZone : fovea::Zone{};
+        sets->lastZone = area ? zone : fovea::Zone{};
         /* (0.4.1) the faces' tiles, in the first pass's field only */
         if (k == 0 && p->facesActive) {
           fovea::FaceHistory after;

@@ -52,6 +52,7 @@
 
 #include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"                  /* (0.4.0) foveation steered by the head */
+#include "passes.h"                 /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
 #include "nr_blend_viewer_spv.h"   /* generated from shaders/nr_blend.comp with SHN_VIEWER */
 #include "nr_blend_cache_viewer_spv.h"   /* the same with SHN_CACHE */
@@ -62,7 +63,7 @@
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
-#define SHN_VERSION_TEXT "0.4.5"
+#define SHN_VERSION_TEXT "0.4.7"
 #endif
 
 namespace {
@@ -150,6 +151,7 @@ struct Settings {
   float passBase[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passTone[kPasses] = {kAsFirst, kAsFirst, kAsFirst},
         passStructure[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passSkin[kPasses] = {kAsFirst, kAsFirst, kAsFirst};
   int passStyle[kPasses] = {-1, -1, -1};
+  passes::Options later;   /* (0.4.7) where each pass runs while the area is on (src/passes.h) */
   std::string model = "official";
   /* (0.4.2) two models or two looks on the preview's line (compare.h): the other side's model, its look's `vs.` lines, the name
      SpatialHub gives it, the sides swapped; how that model was trained, and why it cannot run (empty: it can) */
@@ -757,6 +759,7 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "compare_crop") s.compareCrop = yes(v);
     else if (k.size() > 3 && k.compare(0, 3, "vs.") == 0) s.vsLines.push_back({k.substr(3), v});
     else if (fovea::parse(k, v, s.fov)) {}
+    else if (passes::parse(k, v, s.later)) {}
     else if (k == "aside") s.aside = v;
     /* (0.3.1) the passes, with the layer module's keys, ranges and meaning (plugin.cpp) */
     else if (k == "passes") s.passes = std::max(1, std::min(kPasses, std::atoi(v.c_str())));
@@ -932,7 +935,13 @@ uint32_t record(void *self, const ShvFrame *f) {
     uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
              vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
     if (k == 0) m->fovUniform[0] = vw, m->fovUniform[1] = vh;
-    if (fovNow) {
+    /* (0.4.7) each pass on the area or on the whole picture (src/passes.h) */
+    const bool area = fovNow && s.later.area[k];
+    if (area && k > 0 && s.later.wide) {
+      /* a later pass on the wide area: the whole picture, thinner away from the first pass's full zone */
+      const fovea::Zone wide = fovea::wideZone(m->steer.centred, s.later.density);
+      vw = fovea::gridSize(vw, wide.x, wide.ratio), vh = fovea::gridSize(vh, wide.y, wide.ratio);
+    } else if (area) {
       vw = fovea::gridSize(vw, m->steer.centred.x, s.fov.contour), vh = fovea::gridSize(vh, m->steer.centred.y, s.fov.contour);
       /* (0.4.1) the faces' column right of the grid: there while the option is on, faces or not (one size, one graph) */
       if (k == 0 && s.fov.faces) {
@@ -964,9 +973,9 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   nrnet::Entry *e = entries[0];
   m->fovActive = fovNow;
-  m->facesActive = fovNow && s.fov.faces;
+  m->facesActive = fovNow && s.later.area[0] && s.fov.faces;
   if (m->facesActive) m->faces.update(false, "", m->fovZone, m->faceLayout);
-  if (!fovNow) m->fovShare = 1.0f;
+  if (!fovNow || !s.later.area[0]) m->fovShare = 1.0f;
   m->netSaid.clear(), m->toldWaiting = false;
   /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
   bool caching = s.modelInterval > 1 && m->netTraining != "single-frame";
@@ -1124,18 +1133,21 @@ uint32_t record(void *self, const ShvFrame *f) {
     const bool last = k == passes - 1;
     params.gradeShadows = last ? s.gradeShadows : 0.0f, params.gradeContrast = last ? s.gradeContrast : 0.0f;
     params.gradeSaturation = last ? s.gradeSaturation : 0.0f, params.gradeWarmth = last ? s.gradeWarmth : 0.0f;
-    params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height || m->fovActive || crop.width != grids[k] ? 1u : 0u;
+    const bool area = m->fovActive && s.later.area[k];   /* (0.4.7) this pass on the area (src/passes.h) */
+    params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height || area || crop.width != grids[k] ? 1u : 0u;
     params.historyValid = history[k] != kNoHistory ? 1u : 0u;
     params.stillHistory = history[k] == kStillHistory ? 1.0f : 0.0f;
     /* (0.4.0) the warp, and the one the history was written with: a moved centre keeps the history (nr_frame.glsl) */
     params.fov = fovea::Params{};
-    if (m->fovActive) {
-      params.fov.on = 1, params.fov.ratio = s.fov.contour, params.fov.overlay = s.fov.overlay ? 1u : 0u;
-      fovea::pack(m->fovZone, params.fov.now);
+    /* (0.4.7) a later pass on the wide area: its own warp (src/passes.h) */
+    const fovea::Zone zone = k > 0 && s.later.wide ? fovea::wideZone(m->fovZone, s.later.density) : m->fovZone;
+    if (area) {
+      params.fov.on = 1, params.fov.ratio = k > 0 && s.later.wide ? zone.ratio : s.fov.contour, params.fov.overlay = s.fov.overlay && k == passes - 1 ? 1u : 0u;   /* (0.4.7) once, on the last: an earlier pass's tint would be the next one's input */
+      fovea::pack(zone, params.fov.now);
       if (n->lastZone.on) params.fov.prevOn = 1, fovea::pack(n->lastZone, params.fov.prev);
       if (k == 0) (history[0] != kNoHistory ? m->fovHistoryKept : m->fovFresh)++;
     }
-    n->lastZone = m->fovActive ? m->fovZone : fovea::Zone{};
+    n->lastZone = area ? zone : fovea::Zone{};
     /* (0.4.1) the faces' tiles, in the first pass's field only */
     if (k == 0 && m->facesActive) {
       fovea::FaceHistory after;

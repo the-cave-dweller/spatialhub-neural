@@ -31,7 +31,8 @@
    (never the user's): none writes nothing (the centre stays in the middle), still a head looking at the middle, sweep a head
    that turns left, holds, turns right and holds, every 40 frames. --shimmer reads back every edited frame and says how
    much it changed from the one before (mean of 255, over the whole picture and over its middle tenth), a measure of
-   flicker on a still picture (use --flow zero).
+   flicker on a still picture (use --flow zero). (0.4.7) --shimmer-map FILE also writes each pixel's mean change (raw
+   32-bit floats, width x height), to tell the change inside the foveation's area from the change outside it.
    (0.4.1) --faces none|still|move|blink writes faces of its own for «Caras con detalle» (`foveated_faces = 1`), in a
    faceshare of the test's (never the user's): still two faces, one left and high, one right and low, both outside the
    area's full zone; move the left one crossing the picture over 160 frames; blink both there for 30 frames and gone for
@@ -213,6 +214,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   const char *modulePath = argv[1];
+  std::string shimmerMapPath;
   std::string gpu, imagePath, outPath, contentName = "desktop", flowMode = "zero", expect = "edit", aside, stateDir = "/tmp", settings = "enabled = 1\n";
   uint32_t width = 1920, height = 1080;
   int frames = 30;
@@ -239,6 +241,7 @@ int main(int argc, char **argv) {
     else if (a == "--quiet") g_quiet = true;
     else if (a == "--every") every = true;
     else if (a == "--shimmer") shimmer = true;
+    else if (a == "--shimmer-map") shimmer = true, shimmerMapPath = next();
     else if (a == "--head") headMode = next();
     else if (a == "--faces") facesMode = next();
     else if (a == "--then") {
@@ -314,6 +317,8 @@ int main(int argc, char **argv) {
   long shimmerN = 0;
   double shimmerSum = 0.0, shimmerMax = 0.0, shimmerMiddleSum = 0.0, shimmerFaceSum = 0.0;
   std::vector<uint8_t> shimmerLast;
+  int shimmerLastOffered = 0;
+  std::vector<float> shimmerMap;   /* (0.4.7) each pixel's frame to frame change, summed: --shimmer-map */
   const auto writeHead = [&](int index) {
     if (!head) return;
     double x = 0.0;
@@ -590,23 +595,31 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> got((size_t)width * height * 4);
         std::memcpy(got.data(), down.mapped, got.size());
         if (shimmerLast.size() == got.size() && edited > 2) {
+          if (!shimmerMapPath.empty() && shimmerMap.empty()) shimmerMap.assign((size_t)width * height, 0.0f);
           double all = 0.0, middle = 0.0, face = 0.0;
           long middleN = 0, faceN = 0;
+          /* (0.4.7) with --flow shift the picture moved left by 4 pixels a frame: the change is read against where each pixel
+             was (the motion taken out), so what is left is what the network invents differently frame to frame */
+          const uint32_t moved = flowMode == "shift" ? (uint32_t)(4 * (offered - shimmerLastOffered)) : 0u;
+          long counted = 0;
           for (uint32_t y = 0; y < height; y++)
-            for (uint32_t x = 0; x < width; x++) {
-              const size_t i = ((size_t)y * width + x) * 4;
-              const double d = (std::abs((int)got[i] - (int)shimmerLast[i]) + std::abs((int)got[i + 1] - (int)shimmerLast[i + 1]) +
-                                std::abs((int)got[i + 2] - (int)shimmerLast[i + 2])) / 3.0;
+            for (uint32_t x = 0; x + moved < width; x++) {
+              const size_t i = ((size_t)y * width + x) * 4, j = ((size_t)y * width + x + moved) * 4;
+              const double d = (std::abs((int)got[i] - (int)shimmerLast[j]) + std::abs((int)got[i + 1] - (int)shimmerLast[j + 1]) +
+                                std::abs((int)got[i + 2] - (int)shimmerLast[j + 2])) / 3.0;
+              counted++;
               all += d;
+              if (!shimmerMapPath.empty()) shimmerMap[(size_t)y * width + x] += (float)d;
               if (std::abs((int)x - (int)width / 2) < (int)width / 20 && std::abs((int)y - (int)height / 2) < (int)height / 20) middle += d, middleN++;
               const float fx = ((float)x + 0.5f) / (float)width, fy = ((float)y + 0.5f) / (float)height;
               if (fx >= rightFace[0] && fx < rightFace[0] + rightFace[2] && fy >= rightFace[1] && fy < rightFace[1] + rightFace[3]) face += d, faceN++;
             }
-          all /= (double)width * height;
+          all /= (double)std::max(1L, counted);
           shimmerSum += all, shimmerMax = std::max(shimmerMax, all), shimmerMiddleSum += middleN ? middle / (double)middleN : 0.0, shimmerN++;
           shimmerFaceSum += faceN ? face / (double)faceN : 0.0;
         }
         shimmerLast.swap(got);
+        shimmerLastOffered = offered;
       }
       if (every && !hdr) {
         /* every edited frame read back, its specks counted */
@@ -680,6 +693,11 @@ int main(int argc, char **argv) {
   if (shimmerN)
     std::printf("viewer_test: shimmer, frame to frame: mean %.3f of 255 over the picture (worst frame %.3f), %.3f in its middle, over %ld frames\n",
                 shimmerSum / (double)shimmerN, shimmerMax, shimmerMiddleSum / (double)shimmerN, shimmerN);
+  if (shimmerN && !shimmerMapPath.empty()) {
+    /* raw floats, width x height, each pixel's mean change of 255 frame to frame */
+    for (float &v : shimmerMap) v /= (float)shimmerN;
+    if (FILE *o = std::fopen(shimmerMapPath.c_str(), "wb")) std::fwrite(shimmerMap.data(), sizeof(float), shimmerMap.size(), o), std::fclose(o);
+  }
   if (shimmerN)
     std::printf("viewer_test: shimmer inside the right face's box: mean %.3f of 255\n", shimmerFaceSum / (double)shimmerN);
 
