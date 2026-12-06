@@ -19,7 +19,7 @@ die() { printf 'SpatialHub Neural: %s\n' "$*" >&2; exit 1; }
 if [ "${1:-}" = --remove ]; then
   rm -rf -- "$to/layer.so" "$to/viewer.so" "$to/neural-models" "$to/plugin.conf" "$to/nr" "$to/profiles" "$to/tools" "$to/install.sh" "$to/licenses"
   rm -f -- "$to/models/index.conf"
-  rmdir -- "$to/models" "$to" 2>/dev/null || true
+  rmdir -- "$to/models" "$to/import" "$to" 2>/dev/null || true
   echo "SpatialHub Neural removed (your own models in $to/models, if any, stay)."
   exit 0
 fi
