@@ -57,6 +57,7 @@
 #include "nr_cache_viewer_spv.h"   /* generated from shaders/nr_cache.comp with SHN_VIEWER */
 #include "nr_post_viewer_spv.h"    /* generated from shaders/nr_post.comp with SHN_VIEWER */
 #include "nr_pre_viewer_spv.h"     /* generated from shaders/nr_pre.comp with SHN_VIEWER */
+#include "fov_saliency_viewer_spv.h"   /* generated from shaders/fov_saliency.comp with SHN_VIEWER */
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
@@ -247,6 +248,8 @@ struct Module {
   /* (0.4.0) foveation: the centre steered by the head, and what the last frame ran */
   fovea::Steer steer;
   fovea::Zone fovZone;
+  VkPipeline saliencyPipeline = VK_NULL_HANDLE;
+  Buffer saliency;   /* where the picture moves, 32x18 cells (shaders/fov_saliency.comp), read on the host */
   bool fovActive = false, fovStoodDown = false;
   float fovShare = 1.0f;
   uint32_t fovUniform[2] = {0, 0};
@@ -397,7 +400,7 @@ NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, int pass, bool ca
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * 6},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * 6},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 6}};
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * 6}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 6, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
   const VkDescriptorSetLayout layouts[6] = {m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout};
@@ -441,6 +444,11 @@ NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, int pass, bool ca
       wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[7].pImageInfo = k == 2 ? &other : &write;
       wr[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[8].pImageInfo = &depth;
       m->vk.UpdateDescriptorSets(m->dev, 9, wr, 0, nullptr);
+      /* (0.4.0) the foveation's motion cells */
+      const VkDescriptorBufferInfo cells{m->saliency.buffer, 0, VK_WHOLE_SIZE};
+      VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      ws.dstSet = n.sets[turn][k], ws.dstBinding = 13, ws.descriptorCount = 1, ws.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ws.pBufferInfo = &cells;
+      m->vk.UpdateDescriptorSets(m->dev, 1, &ws, 0, nullptr);
     }
     if (cache) {
       /* the blend's set (the cache pass uses it too): the proxy the last answer stood on, the one this answer stands on, the counters */
@@ -619,9 +627,11 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
                                             /* (0.3.0) the edit cache's: written only in the sets made for it, used only by its passes */
                                             {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                                            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            /* (0.4.0) where the picture moves, for the foveation (shaders/fov_saliency.comp) */
+                                            {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 12, li.pBindings = b;
+  li.bindingCount = 13, li.pBindings = b;
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = kSlots * kStamps;
@@ -633,7 +643,10 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
     m->prePipeline = makePipeline(m.get(), kNrPreViewerSpv, sizeof kNrPreViewerSpv);
     m->blendPipeline = makePipeline(m.get(), kNrBlendViewerSpv, sizeof kNrBlendViewerSpv);
     m->postPipeline = makePipeline(m.get(), kNrPostViewerSpv, sizeof kNrPostViewerSpv);
-    ok = m->prePipeline && m->blendPipeline && m->postPipeline;
+    m->saliencyPipeline = makePipeline(m.get(), kFovSaliencyViewerSpv, sizeof kFovSaliencyViewerSpv);
+    ok = m->prePipeline && m->blendPipeline && m->postPipeline && m->saliencyPipeline &&
+         makeBuffer(m.get(), &m->saliency, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    if (ok) std::memset(m->saliency.mapped, 0, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell));
   }
   if (!ok) {
     m->log("could not make the passes on %s: staying out", m->deviceName.c_str());
@@ -650,8 +663,8 @@ void destroyModule(Module *m) {
   m->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : m->works) freeWork(m, w.get());
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
-  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost);
-  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline})
+  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency);
+  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline, m->saliencyPipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
   if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
   if (m->setLayout) m->vk.DestroyDescriptorSetLayout(m->dev, m->setLayout, nullptr);
@@ -856,7 +869,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   /* (0.4.0) foveation: this frame's zones, and whether they save enough to be worth it (5 % of the pixels at least) */
   bool fovNow = false;
   if (s.fov.on) {
-    m->fovZone = m->steer.update(s.fov, shape.extent.width, shape.extent.height);
+    const bool moving = s.fov.follow != fovea::kMiddle && flowGiven;
+    m->fovZone = m->steer.update(s.fov, shape.extent.width, shape.extent.height, moving ? (const fovea::Cell *)m->saliency.mapped : nullptr);
     const double share = fovea::span(m->steer.centred.x, s.fov.contour) * fovea::span(m->steer.centred.y, s.fov.contour);
     fovNow = share < 0.95;
     if (!fovNow && !m->fovStoodDown) m->log("foveation stands down: its zones cover %.0f %% of the picture, it would save under 5 %%", share * 100.0);
@@ -1042,6 +1056,12 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
     m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][2], 0, nullptr);
     m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
+    /* (0.4.0) where the picture moves, for the next frames' centre when no head steers it: one small dispatch, read on the host */
+    if (k == 0 && m->fovActive && s.fov.follow != fovea::kMiddle && history[0] == kFlowHistory) {
+      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->saliencyPipeline);
+      m->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    }
     n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t;
     m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
   }
@@ -1106,11 +1126,12 @@ void writeStatus(Module *m, bool closing) {
   fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
   fprintf(out, "model_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n", s.modelInterval, m->cachedFrames, m->cacheLast, m->droppedLast);
   /* (0.4.0) foveation: here, with the ages, because its centre moves by itself */
+  fprintf(out, "foveated_follow = %s\n", fovea::kFollowNames[s.fov.follow]);
   fprintf(out, "foveated = %s\nfoveated_size = %s\nfoveated_share = %.3f\nfoveated_uniform_size = %ux%u\nfoveated_center = %.3f %.3f\nfoveated_head = %s\n"
                "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\n",
           !s.fov.on ? "off" : m->fovActive ? "on" : m->fovStoodDown ? "standing-down" : "waiting", fovea::kSizeNames[s.fov.size], (double)m->fovShare,
           m->fovUniform[0], m->fovUniform[1], (double)m->fovZone.x.c, (double)m->fovZone.y.c,
-          m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle", m->steer.moves, m->fovHistoryKept, m->fovFresh);
+          m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle", m->steer.moves, m->fovHistoryKept, m->fovFresh);
   fclose(out);
   rename(tmp, path);
 }

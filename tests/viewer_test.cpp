@@ -19,6 +19,7 @@
                       [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]... [--every]
    --image is a binary PPM (P6, 8 bits); without it a picture is drawn here (blocks, ramps and a grid of fine lines).
    --flow shift moves the picture four pixels a frame and hands over the flow that says so, as Weft's last two channels.
+   (0.4.0) --flow object hands over a flow where only a box right of the middle moves (the picture itself stays).
    --set lines are the content's settings, as the viewer would hand them; `enabled = 1` comes first by itself.
    --then N "key = value": after the N-th frame offered the line is added to the settings and they are handed over again, as
    the panel does when the user changes one (a size, off and on). Every frame must come back from the card within 5 s, or
@@ -402,8 +403,12 @@ int main(int argc, char **argv) {
     uint16_t *fp = (uint16_t *)flowUp.mapped;
     /* Weft's flow: xy where a texel of the previous frame went, zw where a texel of this one came from, in flow texels */
     const float cameFrom = flowMode == "shift" ? 4.0f * (float)flowW / (float)width : 0.0f;
-    for (size_t i = 0; i < (size_t)flowW * flowH; i++)
-      fp[i * 4 + 0] = floatToHalf(-cameFrom), fp[i * 4 + 1] = 0, fp[i * 4 + 2] = floatToHalf(cameFrom), fp[i * 4 + 3] = 0;
+    for (size_t i = 0; i < (size_t)flowW * flowH; i++) {
+      /* (0.4.0) --flow object: only a box at (0.8, 0.35) moves, ten flow texels a frame, for the foveation's motion steering */
+      const float fx = (float)(i % flowW) / (float)flowW, fy = (float)(i / flowW) / (float)flowH;
+      const float here = flowMode == "object" && std::fabs(fx - 0.8f) < 0.08f && std::fabs(fy - 0.35f) < 0.1f ? 10.0f : cameFrom;
+      fp[i * 4 + 0] = floatToHalf(-here), fp[i * 4 + 1] = 0, fp[i * 4 + 2] = floatToHalf(here), fp[i * 4 + 3] = 0;
+    }
     uint8_t *dp = (uint8_t *)depthUp.mapped;
     for (uint32_t y = 0; y < 288; y++)
       for (uint32_t x = 0; x < 512; x++) dp[(y * 512 + x) * 2] = (uint8_t)(x / 2), dp[(y * 512 + x) * 2 + 1] = 0;   /* far on the left, near on the right */

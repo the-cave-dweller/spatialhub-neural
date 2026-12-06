@@ -186,14 +186,20 @@ vec2 pictureToPreviousGrid(vec2 s) {
   if (abs(s.x - p.fovPrevCx) > p.fovPrevBx || abs(s.y - p.fovPrevCy) > p.fovPrevBy) return vec2(-1.0);
   return g;
 }
-/* how much of the network's edit a pixel of the picture keeps: 1 inside the contour, 0 past it, with a soft fade of a quarter
-   of the contour's width (at least 2 % of the axis) */
+/* how much of the network's edit a pixel of the picture keeps: 1 in the full zone, then down to 0 at the contour's outer edge
+   across the whole contour (at least 8 % of the axis: 16 % of a 16:9 screen's width at the medium size), by a quintic step whose slope and curvature
+   are both zero at its ends. Rodolfo: «el borde no debe tener un corte tan seco, sería muy notorio». The edit's strength, not
+   only the grid's density, fades: no line, no step of tone or sharpness, and nothing that crawls as the area moves (the
+   fade moves with the centre, smoothly, as the warp does) */
+float fovSmoother(float e0, float e1, float x) {
+  float t = clamp((x - e0) / max(e1 - e0, 1e-6), 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
 float fovKeep(vec2 s) {
   if (p.fovOn == 0u) return 1.0;
-  vec2 b = vec2(p.fovBx, p.fovBy), fade = max(0.25 * (b - vec2(p.fovAx, p.fovAy)), vec2(0.02));
+  vec2 b = vec2(p.fovBx, p.fovBy), start = min(vec2(p.fovAx, p.fovAy), b - vec2(0.08));
   vec2 d = abs(s - vec2(p.fovCx, p.fovCy));
-  vec2 keep = vec2(1.0) - smoothstep(b - fade, b, d);
-  return keep.x * keep.y;
+  return (1.0 - fovSmoother(start.x, b.x, d.x)) * (1.0 - fovSmoother(start.y, b.y, d.y));
 }
 
 /* the scene at a pixel of the network's valid picture: the colour's own pixel, or the linear sample that makes it smaller

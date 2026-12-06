@@ -71,9 +71,13 @@ inline double span(const Axis &ax, double r) {
 }
 
 /* what the user chose (the settings' `foveated*` lines) */
+/* what the area follows: the head (a camera through SpatialHub), where the picture moves, or the middle */
+enum Follow { kHead = 0, kMotion = 1, kMiddle = 2 };
+const char *const kFollowNames[3] = {"head", "motion", "middle"};
+
 struct Options {
   bool on = false;
-  bool followHead = true;
+  int follow = kMotion;      /* `foveated_follow`; with the head and no head in sight, the motion */
   bool overlay = false;
   int size = 1;              /* 0 small · 1 medium · 2 large */
   float contour = 0.5f;      /* the contour's density: 0.25..0.9 */
@@ -87,7 +91,7 @@ struct Options {
 inline bool parse(const std::string &k, const std::string &v, Options &o) {
   const auto yes = [](const std::string &s) { return !(s == "0" || s == "no" || s == "off" || s.empty()); };
   if (k == "foveated") o.on = yes(v);
-  else if (k == "foveated_follow_head") o.followHead = yes(v);
+  else if (k == "foveated_follow") o.follow = v == "head" ? kHead : v == "middle" ? kMiddle : kMotion;
   else if (k == "foveated_overlay") o.overlay = yes(v);
   else if (k == "foveated_size") o.size = v == "small" ? 0 : v == "large" ? 2 : 1;
   else if (k == "foveated_scale") o.scale = std::min(2.0f, std::max(0.5f, (float)std::atof(v.c_str())));
@@ -242,17 +246,48 @@ class HeadReader {
   double lookedAt_ = -10.0;
 };
 
+/* ---- where the picture moves (shaders/fov_saliency.comp): 32x18 cells, each its mean motion in parts of the picture ---- */
+constexpr int kCellsX = 32, kCellsY = 18;
+struct Cell {
+  float x, y, n, unused;
+};
+/* the point things move to against the camera's own motion (the cells' median), and how sure: 0 nothing moves on its own,
+   1 plenty does. `cells` may be a frame or two old and half written: it is only a hint */
+inline double movingPoint(const Cell *cells, double out[2]) {
+  float xs[kCellsX * kCellsY], ys[kCellsX * kCellsY];
+  int n = 0;
+  for (int i = 0; i < kCellsX * kCellsY; i++)
+    if (cells[i].n > 0.0f && std::isfinite(cells[i].x) && std::isfinite(cells[i].y)) xs[n] = cells[i].x, ys[n] = cells[i].y, n++;
+  if (n < kCellsX * kCellsY / 4) return 0.0;
+  std::nth_element(xs, xs + n / 2, xs + n), std::nth_element(ys, ys + n / 2, ys + n);
+  const double mx = xs[n / 2], my = ys[n / 2];
+  double sum = 0.0, sx = 0.0, sy = 0.0;
+  for (int j = 0; j < kCellsY; j++)
+    for (int i = 0; i < kCellsX; i++) {
+      const Cell &c = cells[j * kCellsX + i];
+      if (!(c.n > 0.0f) || !std::isfinite(c.x) || !std::isfinite(c.y)) continue;
+      /* what moves on its own, past a floor of about a pixel and a half a frame at 4K (the noise of the vectors) */
+      const double w = std::max(0.0, std::hypot((double)c.x - mx, (double)c.y - my) - 0.0004);
+      sum += w, sx += w * (i + 0.5) / kCellsX, sy += w * (j + 0.5) / kCellsY;
+    }
+  if (sum <= 0.0) return 0.0;
+  out[0] = sx / sum, out[1] = sy / sum;
+  /* sure when the moving part adds up to ten cells (a sixtieth of the picture) moving 1 % of it a frame */
+  return std::min(1.0, sum / 0.1);
+}
+
 /* ---- the centre, steered ---- */
 class Steer {
  public:
-  /* this frame's zones for a picture of this shape. Never null: without a head, the middle */
-  Zone update(const Options &o, uint32_t width, uint32_t height) {
+  /* this frame's zones for a picture of this shape. Never null: without a head or motion, the middle. `cells`: where the
+     picture moves (null: not known) */
+  Zone update(const Options &o, uint32_t width, uint32_t height, const Cell *cells = nullptr) {
     const double t = clockNow();
     const double dt = last_ > 0.0 ? std::min(0.1, std::max(0.0, t - last_)) : 0.0;
     last_ = t;
     const double aspect = height ? (double)width / (double)height : 16.0 / 9.0;
     Head h;
-    const bool have = o.followHead && reader_.read(h);
+    const bool have = o.follow == kHead && reader_.read(h);
     /* the screen's size: SpatialHub's word in the settings, else the head's writer's, else a guess by the shape */
     double panel[2];
     if (o.panelCm[0] > 0) panel[0] = o.panelCm[0], panel[1] = o.panelCm[1];
@@ -279,11 +314,19 @@ class Steer {
     if (have) {
       tx = 0.5 + h.look[0] / panel[0], ty = 0.5 - h.look[1] / panel[1];
       lostAt_ = -1.0, kind = h.kind;
-    } else {
-      if (lostAt_ < 0.0) lostAt_ = t;
-      /* held where it was for a second (a blink of the tracker), then back to the middle */
-      if (t - lostAt_ < 1.0) tx = cx_, ty = cy_;
+    } else if (o.follow == kHead && t - (lostAt_ < 0.0 ? (lostAt_ = t) : lostAt_) < 1.0) {
+      tx = cx_, ty = cy_;   /* a head that was there a moment ago: held where it was for a second (a blink of the tracker) */
       kind = 0;
+    } else {
+      /* no head (none asked for, or lost for a second): where the picture moves, smoothed over half a second, and the middle
+         when nothing moves on its own */
+      kind = 0;
+      double at[2] = {0.5, 0.5};
+      const double sure = o.follow != kMiddle && cells ? movingPoint(cells, at) : 0.0;
+      const double k = 1.0 - std::exp(-dt / 0.5);
+      mx_ += (0.5 + (at[0] - 0.5) * sure - mx_) * k, my_ += (0.5 + (at[1] - 0.5) * sure - my_) * k;
+      tx = mx_, ty = my_;
+      if (sure > 0.0) kind = 3;
     }
     tx = std::min(1.0, std::max(0.0, tx)), ty = std::min(1.0, std::max(0.0, ty));
     const Zone probe = zoneAt(o, 0.5, 0.5, bucket_, panel);
@@ -301,13 +344,14 @@ class Steer {
     centred = probe;
     return z;
   }
-  int kind = 0;            /* where this frame's centre came from: 0 the middle (no head) · 1 the head's place · 2 its direction */
+  int kind = 0;            /* where this frame's centre came from: 0 the middle · 1 the head's place · 2 its direction · 3 motion */
   long moves = 0;          /* glides started: each a clear turn of the head */
   long distanceSteps = 0;  /* new distance steps: each a new grid */
   Zone centred;            /* the same zones in the middle: what the grid's size is made from */
 
  private:
   HeadReader reader_;
+  double mx_ = 0.5, my_ = 0.5;
   double cx_ = 0.5, cy_ = 0.5, last_ = -1.0, lostAt_ = -1.0, bucket_ = 0.0, awaySince_ = -1.0;
   bool gliding_ = false;
 };

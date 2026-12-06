@@ -35,6 +35,8 @@ shn_shader(nr_post shaders/nr_post.comp kNrPostSpv)
 # with the cache on; without it the blend above runs and nothing of the cache is made
 shn_shader(nr_cache shaders/nr_cache.comp kNrCacheSpv)
 shn_shader(nr_blend_cache shaders/nr_blend.comp kNrBlendCacheSpv -DSHN_CACHE=1)
+# (0.4.0) where the picture moves, for the foveation without a head (src/fovea.h)
+shn_shader(fov_saliency shaders/fov_saliency.comp kFovSaliencySpv)
 # the same three passes for the viewer's module: a captured frame instead of a game's (SHN_VIEWER in shaders/nr_frame.glsl)
 function(shn_viewer_shader name source symbol)
   add_custom_command(
@@ -49,6 +51,7 @@ shn_viewer_shader(nr_blend_viewer shaders/nr_blend.comp kNrBlendViewerSpv)
 shn_viewer_shader(nr_post_viewer shaders/nr_post.comp kNrPostViewerSpv)
 shn_viewer_shader(nr_cache_viewer shaders/nr_cache.comp kNrCacheViewerSpv)
 shn_viewer_shader(nr_blend_cache_viewer shaders/nr_blend.comp kNrBlendCacheViewerSpv -DSHN_CACHE=1)
+shn_viewer_shader(fov_saliency_viewer shaders/fov_saliency.comp kFovSaliencyViewerSpv)
 
 # The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
 # table of its CPU reference), compiled against src/nr/volk.h, with src/nr/nr_host.cpp as their Vulkan host in place of
@@ -58,7 +61,7 @@ set(NR_SOURCES ${NR}/src/kernels.cpp ${NR}/src/nr_graph.cpp ${NR}/src/nr_model.c
 set_source_files_properties(${NR_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 add_library(spatialhub_neural SHARED src/plugin.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
             ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_blend_spv.h ${GEN}/nr_post_spv.h
-            ${GEN}/nr_cache_spv.h ${GEN}/nr_blend_cache_spv.h)
+            ${GEN}/nr_cache_spv.h ${GEN}/nr_blend_cache_spv.h ${GEN}/fov_saliency_spv.h)
 # src/nr first: <volk.h> must be ours
 target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
@@ -74,7 +77,7 @@ set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURC
 # both), with src/viewer.cpp in place of src/plugin.cpp. Its own copy of everything: the two modules never share a process.
 add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
             ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h
-            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h)
+            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h ${GEN}/fov_saliency_viewer_spv.h)
 target_include_directories(spatialhub_neural_viewer PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural_viewer PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
 target_compile_options(spatialhub_neural_viewer PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
