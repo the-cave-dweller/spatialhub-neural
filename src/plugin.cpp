@@ -59,7 +59,7 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.4.2"
+#define SHN_VERSION_TEXT "0.4.5"
 
 namespace {
 

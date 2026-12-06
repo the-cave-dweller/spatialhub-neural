@@ -62,7 +62,7 @@
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
-#define SHN_VERSION_TEXT "0.4.0"
+#define SHN_VERSION_TEXT "0.4.5"
 #endif
 
 namespace {

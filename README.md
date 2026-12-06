@@ -165,10 +165,13 @@ To switch it off without uninstalling, set `enabled = 0` in its settings.
 
 The network needs weights. **This project doesn't ship or download NVIDIA's weights.** You can get a model in two ways.
 
-**1. The official model, from your own files.** It is extracted from your own copy of `nvngx_dlssnr.dll`. The
-installer uses an extraction already on the computer (Neural Forge's, for example). Otherwise it looks for your DLL in
-the plugin's `import/` folder and your downloads folder, and extracts it with Neural Forge's `extract-model`. If it
-finds nothing, it tells you where to put the DLL. This project has no extractor of its own yet; it uses Neural Forge's.
+**1. The official model, from your own files.** It is extracted from your own copy of `nvngx_dlssnr.dll`. Since 0.4.3
+the plugin has an extractor of its own: `neural-models extract` (in the plugin folder) reads your DLL and writes the
+official model next to your other models, with no third-party tool needed. The installer uses an extraction already on
+the computer (Neural Forge's, for example) if there is one; otherwise it looks for your DLL in the plugin's `import/`
+folder and your downloads folder and runs the extraction. If it finds nothing, it tells you where to put the DLL.
+The Neural Re-Detailer also works without the official extraction (its layout is generated in code), so you can use
+it on its own.
 
 **2. Third-party models**, from SpatialHub's **Models** section or `neural-models` in the plugin folder:
 
