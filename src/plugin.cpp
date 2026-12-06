@@ -47,6 +47,7 @@
 #include <string>
 #include <vector>
 
+#include "fovea.h"         /* (0.4.0) foveation steered by the head */
 #include "nr/network.h"
 #include "nr_blend_spv.h"    /* generated from shaders/nr_blend.comp */
 #include "nr_blend_cache_spv.h"   /* the same with SHN_CACHE: it keeps the proxy too */
@@ -56,7 +57,7 @@
 #include "presets.h"
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 
-#define SHN_VERSION_TEXT "0.3.2"
+#define SHN_VERSION_TEXT "0.4.0"
 
 namespace {
 
@@ -113,6 +114,7 @@ struct Params {
   uint32_t keepOther;                     /* (0.3.0) nr_post.comp leaves the other side of the line as it is: a second model is there */
   float cacheLow, cacheHigh;              /* (0.3.0) the edit cache's test (nr_cache.comp) */
   uint32_t cacheSlot;
+  fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
 };
 
 /* what one stage works with at one size: made when a frame of that shape first comes, kept while they keep coming */
@@ -142,6 +144,7 @@ struct NetSets {
   bool fresh = true;                 /* the history images have never been written */
   uint64_t lastEvaluate = 0;
   double lastAt = 0.0;
+  fovea::Zone lastZone;              /* (0.4.0) the warp the history was written with (off: none) */
 };
 struct Work {
   Shape shape;
@@ -257,6 +260,14 @@ struct Plugin {
   float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
   /* a grade of our own on the network's answer, after the style's and before the intensity (presets.h): each -1..1, 0 none */
   float gradeShadows = 0.0f, gradeContrast = 0.0f, gradeSaturation = 0.0f, gradeWarmth = 0.0f;
+  /* (0.4.0) foveation (src/fovea.h): the user's choice, the centre steered by the head, and what the last hold ran */
+  fovea::Options fov;
+  fovea::Steer steer;
+  bool fovActive = false, fovStoodDown = false;
+  float fovShare = 1.0f;        /* the grid's pixels against the uniform pass's */
+  fovea::Zone fovZone;
+  uint32_t fovUniform[2] = {0, 0};
+  long fovHistoryKept = 0, fovFresh = 0;   /* foveated holds that carried the history, and those that started it again */
 
   /* each hold's four timestamps (start, before the network, after it, end): when all are there, the card ran it */
   struct Slot {
@@ -756,6 +767,7 @@ void configure(void *self, const char *text) {
   p->enabled = true, p->debug = 1, p->split = 0.5f, p->compare = false, p->editRight = false;
   p->network = true, p->chain = false, p->autoMask = true, p->movingNoise = false, p->modelResolution = 1.0f, p->exposure = 1.0f, p->colorStrength = 1.0f;
   p->history = true, p->motionUnits = 0, p->motionSign = 1.0f;
+  p->fov = fovea::Options{};
   const std::string modelBefore = p->model, compareBefore = p->compareModel;
   p->model = "official", p->compareModel.clear();
   p->modelInterval = 1, p->cacheLow = 0.03f, p->cacheHigh = 0.10f, p->cacheDropLimit = 0.20f;
@@ -806,6 +818,7 @@ void configure(void *self, const char *text) {
        open implementation) */
     else if (k == "network") p->network = !(v == "off" || v == "0" || v == "none" || v == "test");
     else if (k == "model_resolution") p->modelResolution = number(v, 0.25f, 1.0f);
+    else if (fovea::parse(k, v, p->fov)) {}
     else if (k == "chain") p->chain = yes(v);
     else if (k == "auto_mask") p->autoMask = yes(v);
     else if (k == "noise") p->movingNoise = v == "moving";
@@ -873,9 +886,13 @@ void configure(void *self, const char *text) {
   if (p->gradeShadows != 0.0f || p->gradeContrast != 0.0f || p->gradeSaturation != 0.0f || p->gradeWarmth != 0.0f)
     std::snprintf(grade, sizeof grade, " · grade: shadows %+.2f, contrast %+.2f, saturation %+.2f, warmth %+.2f", p->gradeShadows, p->gradeContrast,
                   p->gradeSaturation, p->gradeWarmth);
-  p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»%s%s", p->enabled ? "on" : "off",
+  char fov[160] = "";
+  if (p->network && p->fov.on)
+    std::snprintf(fov, sizeof fov, " · foveated, %s zones at %.0f %%, contour at %.0f %%, %s%s", fovea::kSizeNames[p->fov.size], p->fov.scale * 100.0, p->fov.contour * 100.0,
+                  p->fov.followHead ? "following the head" : "in the middle", p->fov.overlay ? ", zones shown" : "");
+  p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»%s%s%s", p->enabled ? "on" : "off",
          pass, line, presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure,
-         presets::kStyles[p->style].name, grade, cache);
+         presets::kStyles[p->style].name, grade, cache, fov);
   p->toldWaiting = false;
 }
 
@@ -996,10 +1013,24 @@ uint32_t record(void *self, const ShnFrame *f) {
       p->netSkipped++;
       return SHN_RECORD_NOTHING;
     }
+    /* (0.4.0) foveation: this hold's zones, and whether they save enough to be worth it (5 % of the pixels at least) */
+    bool fovNow = false;
+    if (p->fov.on) {
+      p->fovZone = p->steer.update(p->fov, s.extent.width, s.extent.height);
+      const double share = fovea::span(p->steer.centred.x, p->fov.contour) * fovea::span(p->steer.centred.y, p->fov.contour);
+      fovNow = share < 0.95;
+      if (!fovNow && !p->fovStoodDown) p->log("foveation stands down: its zones cover %.0f %% of the picture, it would save under 5 %%", share * 100.0);
+      p->fovStoodDown = !fovNow;
+    }
     for (int k = 0; k < passes; k++) {
       const float scale = k > 0 && p->passScale[k] > 0.0f ? p->passScale[k] : p->modelResolution;
-      const uint32_t vw = scale >= 0.999f ? s.extent.width : std::max(64u, (uint32_t)std::lround((double)s.extent.width * scale)),
-                     vh = scale >= 0.999f ? s.extent.height : std::max(64u, (uint32_t)std::lround((double)s.extent.height * scale));
+      uint32_t vw = scale >= 0.999f ? s.extent.width : std::max(64u, (uint32_t)std::lround((double)s.extent.width * scale)),
+               vh = scale >= 0.999f ? s.extent.height : std::max(64u, (uint32_t)std::lround((double)s.extent.height * scale));
+      if (k == 0) p->fovUniform[0] = vw, p->fovUniform[1] = vh;
+      if (fovNow) {
+        vw = fovea::gridSize(vw, p->steer.centred.x, p->fov.contour), vh = fovea::gridSize(vh, p->steer.centred.y, p->fov.contour);
+        if (k == 0) p->fovShare = (float)((double)vw * vh / ((double)p->fovUniform[0] * p->fovUniform[1]));
+      }
       const uint32_t family = f->queue_family == UINT32_MAX ? 0 : f->queue_family;
       entries[k] = net->want(vw, vh, p->chain ? 1 : 0, family, p->model);
       if (entries[k] && comparing) {
@@ -1020,6 +1051,8 @@ uint32_t record(void *self, const ShnFrame *f) {
       if (k == 0) p->netSize[0] = vw, p->netSize[1] = vh;
     }
     entry = entries[0];
+    p->fovActive = fovNow;
+    if (!fovNow) p->fovShare = 1.0f;
     p->netSaid.clear(), p->toldWaiting = false;
     if (!p->history) s.hasMotion = false;   /* the vectors are only held for the history */
   } else {
@@ -1179,10 +1212,19 @@ uint32_t record(void *self, const ShnFrame *f) {
         const bool last = k == passes - 1;
         params.gradeShadows = last ? p->gradeShadows : 0.0f, params.gradeContrast = last ? p->gradeContrast : 0.0f;
         params.gradeSaturation = last ? p->gradeSaturation : 0.0f, params.gradeWarmth = last ? p->gradeWarmth : 0.0f;
-        params.scaled = e->width != s.extent.width || e->height != s.extent.height ? 1u : 0u;
+        params.scaled = e->width != s.extent.width || e->height != s.extent.height || p->fovActive ? 1u : 0u;
         params.historyValid = useHistory ? 1u : 0u;
         params.blendScale = e->blendScale;
         params.keepOther = keepOther ? 1u : 0u;
+        /* (0.4.0) the warp, and the one the history was written with: a moved centre keeps the history (nr_frame.glsl) */
+        params.fov = fovea::Params{};
+        if (p->fovActive) {
+          params.fov.on = 1, params.fov.ratio = p->fov.contour, params.fov.overlay = p->fov.overlay ? 1u : 0u;
+          fovea::pack(p->fovZone, params.fov.now);
+          if (sets->lastZone.on) params.fov.prevOn = 1, fovea::pack(sets->lastZone, params.fov.prev);
+          if (k == 0 && base == 0) (useHistory ? p->fovHistoryKept : p->fovFresh)++;
+        }
+        sets->lastZone = p->fovActive ? p->fovZone : fovea::Zone{};
         if (k == 0 && base == 0) (useHistory ? p->historyHolds : p->freshHolds)++;
         if (k > 0) {
           /* the next pass reads what this one wrote */
@@ -1318,13 +1360,17 @@ void writeStatus(Plugin *p, bool closing) {
   fprintf(f, "pid = %d\napp = %s\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\nenabled = %d\nholding = %d\npass = %s\nnetwork = %s\nreason = %s\n"
              "network_size = %ux%u\nnetwork_ms = %.3f\nhold_ms = %.3f\nheld = %ld\nran = %ld\nskipped = %ld\nplacement = %s\nplacement_now = %s\n"
              "placement_reason = %s\nhistory = %d\npasses = %d\npass_ms = %.3f,%.3f,%.3f\nmodel_resolution = %.3f\n"
-             "model = %s\ncompare_model = %s\nmodel_reason = %s\nmodel_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n",
+             "model = %s\ncompare_model = %s\nmodel_reason = %s\nmodel_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n"
+             "foveated = %s\nfoveated_size = %s\nfoveated_share = %.3f\nfoveated_uniform_size = %ux%u\nfoveated_center = %.3f %.3f\nfoveated_head = %s\n"
+             "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\n",
           (int)getpid(), p->appId.c_str(), p->deviceName.c_str(), closing ? 1 : 0, p->enabled ? 1 : 0, holding ? 1 : 0, p->network ? "network" : "test", net.c_str(),
           why.c_str(), p->netSize[0], p->netSize[1], p->netLast, p->lastStage ? p->gpuLast[1] : p->gpuLast[0], p->held[0] + p->held[1],
           p->ran[0] + p->ran[1], p->netSkipped, p->autoPlacement ? "auto" : "fixed", p->lastStage ? "after" : "before",
           p->autoPlacement && p->actingAfter ? p->beforeWhy.c_str() : "", p->history ? 1 : 0, p->network ? p->passes : 0, p->passLast[0], p->passLast[1],
           p->passLast[2], (double)p->modelResolution, p->model.c_str(), p->compareModel.c_str(), p->modelOff.c_str(), p->modelInterval, p->cachedHolds,
-          p->cacheLast, p->droppedLast);
+          p->cacheLast, p->droppedLast, !p->fov.on ? "off" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : "waiting",
+          fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
+          p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh);
   fclose(f);
   rename(tmp, path);
 }

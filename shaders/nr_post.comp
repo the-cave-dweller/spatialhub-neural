@@ -167,6 +167,20 @@ vec3 publishedAt(ivec2 q, vec3 proxyCode) {
   return published;
 }
 
+/* (0.4.0) the foveation's zones over the picture, to tune them (`foveated_overlay`): the full zone a little green, the
+   contour a little yellow, where the network does not run a little red, and a thin line on each zone's edge */
+vec3 fovTint(vec2 s, vec3 color, float white) {
+  vec2 d = abs(s - vec2(p.fovCx, p.fovCy));
+  bool full = d.x <= p.fovAx && d.y <= p.fovAy;
+  bool contour = d.x <= p.fovBx && d.y <= p.fovBy;
+  vec3 tint = full ? vec3(0.85, 1.12, 0.85) : contour ? vec3(1.1, 1.06, 0.78) : vec3(1.15, 0.82, 0.82);
+  vec2 pixel = 1.5 / vec2(p.size);
+  bool line = (abs(d.x - p.fovAx) < pixel.x && d.y <= p.fovAy) || (abs(d.y - p.fovAy) < pixel.y && d.x <= p.fovAx) ||
+              (abs(d.x - p.fovBx) < pixel.x && d.y <= p.fovBy) || (abs(d.y - p.fovBy) < pixel.y && d.x <= p.fovBx);
+  if (line) return (full || contour ? vec3(0.2, 1.0, 0.3) : vec3(1.0, 0.3, 0.2)) * white;
+  return color * tint;
+}
+
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(xy, p.size))) return;
@@ -178,6 +192,17 @@ void main() {
   if (p.side > 0.5 ? u < p.split : u >= p.split) {   /* the other side of the compare line: as it was */
     if (p.keepOther != 0u) return;                    /* or what another model left there */
     imageStore(uOut, xy, raw);
+    return;
+  }
+  /* (0.4.0) foveation: past the contour the network did not run, and the picture keeps its own pixels */
+  vec2 here = (vec2(xy) + 0.5) / vec2(p.size);
+  float keep = fovKeep(here);
+  float white = max(p.paperWhite, 0.05);
+#ifdef SHN_VIEWER
+  if (p.displayReferred > 0.5) white = 1.0;
+#endif
+  if (keep <= 0.0) {
+    imageStore(uOut, xy, p.fovOverlay != 0u ? vec4(fovTint(here, raw.rgb, white), raw.a) : raw);
     return;
   }
   vec3 scene = finiteNonnegative3(raw.rgb);
@@ -195,7 +220,7 @@ void main() {
        pixel takes the edit of the neighbours that saw something like it, and where none did it keeps less of the edit.
        In the viewer's module only (a desktop's text and buttons); the layer's keeps the plain bilinear edit */
     vec2 valid = vec2(p.validWidth, p.validHeight);
-    vec2 at = (vec2(xy) + 0.5) / vec2(p.size) * valid - 0.5;
+    vec2 at = pictureToGrid(here) * valid - 0.5;
     ivec2 q0 = ivec2(floor(at));
     vec2 f = at - vec2(q0);
     vec3 edit = vec3(0.0);
@@ -226,7 +251,9 @@ void main() {
   }
   /* display-referred: the answer is the picture, with no tone to carry back */
   if (p.displayReferred > 0.5) {
-    imageStore(uOut, xy, vec4(published, 1.0));
+    vec3 shown = keep < 1.0 ? mix(raw.rgb, published, keep) : published;
+    if (p.fovOverlay != 0u && p.fovOn != 0u) shown = fovTint(here, shown, 1.0);
+    imageStore(uOut, xy, vec4(shown, 1.0));
     return;
   }
 #endif
@@ -237,6 +264,8 @@ void main() {
   float upgradedY = luminance(upgraded);
   float ratio = originalY == 0.0 ? 1.0 : clamp(upgradedY / originalY, 0.0, 4.0);
   vec3 luminanceOnly = original * ratio;
-  vec3 result = (luminanceOnly + (upgraded - luminanceOnly) * p.colorStrength) * paper;
-  imageStore(uOut, xy, vec4(max(result, vec3(0.0)), raw.a));
+  vec3 result = max((luminanceOnly + (upgraded - luminanceOnly) * p.colorStrength) * paper, vec3(0.0));
+  if (keep < 1.0) result = mix(raw.rgb, result, keep);
+  if (p.fovOverlay != 0u && p.fovOn != 0u) result = fovTint(here, result, white);
+  imageStore(uOut, xy, vec4(result, raw.a));
 }

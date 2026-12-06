@@ -56,6 +56,13 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float cacheLow;    /* the edit cache (nr_cache.comp): a carried edit is kept whole where the previous proxy, carried, is this */
   float cacheHigh;   /* close to the new one, and dropped where it is this far (display code values) */
   uint cacheSlot;    /* where the cache pass counts the pixels it dropped and the ones it saw */
+  /* (0.4.0) foveation (src/fovea.h): the network's grid warped per axis, this frame's and the previous frame's */
+  uint fovOn;
+  float fovRatio;    /* the contour's density */
+  uint fovOverlay;   /* 1: nr_post.comp tints the zones */
+  uint fovPrevOn;
+  float fovCx, fovCy, fovAx, fovAy, fovTx, fovTy, fovBx, fovBy;
+  float fovPrevCx, fovPrevCy, fovPrevAx, fovPrevAy, fovPrevTx, fovPrevTy, fovPrevBx, fovPrevBy;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */
@@ -124,9 +131,75 @@ float proxyComponent(float scene, float paperWhite) {
 }
 vec3 proxyOf(vec3 scene) { return vec3(proxyComponent(scene.r, p.paperWhite), proxyComponent(scene.g, p.paperWhite), proxyComponent(scene.b, p.paperWhite)); }
 
-/* the scene at a pixel of the network's valid picture: the colour's own pixel, or the linear sample that makes it smaller */
+/* ---- (0.4.0) foveation: the warp between the network's grid and the picture, per axis (src/fovea.h says what it is) ----
+   An axis is its centre c, the full zone's half width a, the fall-off's width t and the contour's outer half width b, all
+   in parts of the axis; r is the contour's density. The grid is the density's integral over [c - b, c + b] (cut at the
+   picture's edges), scaled to 0..1 */
+float fovIntegral(float x, float a, float t, float r) {
+  if (x <= a) return x;
+  float u = t > 1e-6 ? min((x - a) / t, 1.0) : 1.0;
+  return a + r * (x - a) + (1.0 - r) * t * (u - u * u * u + 0.5 * u * u * u * u);
+}
+float fovSigned(float s, float c, float a, float t, float r) {
+  float d = s - c;
+  return d < 0.0 ? -fovIntegral(-d, a, t, r) : fovIntegral(d, a, t, r);
+}
+/* picture → grid: closed form */
+float fovToGrid(float s, float c, float a, float t, float b, float r) {
+  float lo = fovSigned(max(0.0, c - b), c, a, t, r), hi = fovSigned(min(1.0, c + b), c, a, t, r);
+  return (fovSigned(s, c, a, t, r) - lo) / max(hi - lo, 1e-6);
+}
+/* grid → picture: closed form on the full zone and the contour's plateau, four Newton steps on the fall-off */
+float fovToPicture(float g, float c, float a, float t, float b, float r) {
+  float lo = fovSigned(max(0.0, c - b), c, a, t, r), hi = fovSigned(min(1.0, c + b), c, a, t, r);
+  float target = lo + g * (hi - lo);
+  float y = abs(target), x;
+  float plateau = fovIntegral(a + t, a, t, r);
+  if (y <= a) x = y;
+  else if (y >= plateau) x = a + t + (y - plateau) / r;
+  else {
+    x = a + (y - a) * 2.0 / (1.0 + r);
+    for (int k = 0; k < 4; k++) {
+      float u = clamp((x - a) / t, 0.0, 1.0);
+      float density = r + (1.0 - r) * (1.0 - u * u * (3.0 - 2.0 * u));
+      x = clamp(x - (fovIntegral(x, a, t, r) - y) / density, a, a + t);
+    }
+  }
+  return c + (target < 0.0 ? -x : x);
+}
+/* a point of the grid (0..1) in the picture, this frame */
+vec2 gridToPicture(vec2 g) {
+  if (p.fovOn == 0u) return g;
+  return vec2(fovToPicture(g.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio), fovToPicture(g.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
+}
+/* a point of the picture on this frame's grid */
+vec2 pictureToGrid(vec2 s) {
+  if (p.fovOn == 0u) return s;
+  return vec2(fovToGrid(s.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio), fovToGrid(s.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
+}
+/* a point of the picture on the PREVIOUS frame's grid: the history stays good when the centre moves. Off the previous grid
+   (where the network did not run then) it falls outside 0..1, and hasHistory says no */
+vec2 pictureToPreviousGrid(vec2 s) {
+  if (p.fovPrevOn == 0u) return s;
+  vec2 g = vec2(fovToGrid(s.x, p.fovPrevCx, p.fovPrevAx, p.fovPrevTx, p.fovPrevBx, p.fovRatio),
+                fovToGrid(s.y, p.fovPrevCy, p.fovPrevAy, p.fovPrevTy, p.fovPrevBy, p.fovRatio));
+  if (abs(s.x - p.fovPrevCx) > p.fovPrevBx || abs(s.y - p.fovPrevCy) > p.fovPrevBy) return vec2(-1.0);
+  return g;
+}
+/* how much of the network's edit a pixel of the picture keeps: 1 inside the contour, 0 past it, with a soft fade of a quarter
+   of the contour's width (at least 2 % of the axis) */
+float fovKeep(vec2 s) {
+  if (p.fovOn == 0u) return 1.0;
+  vec2 b = vec2(p.fovBx, p.fovBy), fade = max(0.25 * (b - vec2(p.fovAx, p.fovAy)), vec2(0.02));
+  vec2 d = abs(s - vec2(p.fovCx, p.fovCy));
+  vec2 keep = vec2(1.0) - smoothstep(b - fade, b, d);
+  return keep.x * keep.y;
+}
+
+/* the scene at a pixel of the network's valid picture: the colour's own pixel, or the linear sample that makes it smaller
+   (and, with foveation, the sample where the warp puts that grid pixel) */
 vec3 sceneAt(ivec2 q) {
-  vec3 raw = p.scaled != 0u ? textureLod(uColorLinear, (vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight), 0.0).rgb : texelFetch(uColor, q, 0).rgb;
+  vec3 raw = p.scaled != 0u ? textureLod(uColorLinear, gridToPicture((vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight)), 0.0).rgb : texelFetch(uColor, q, 0).rgb;
   return finiteNonnegative3(raw);
 }
 
@@ -136,16 +209,18 @@ vec3 sceneAt(ivec2 q) {
    previous place is off the picture has no history. The camera's jitter is not known from here, so the sample is off by a
    part of a pixel: the five-tap filter and the network's own blend weight live with that. */
 vec2 previousUv(ivec2 q) {
-  vec2 uv = (vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight);
+  /* (0.4.0) with foveation: the grid pixel's place in the picture by this frame's warp, the motion read there, and the place
+     it was on the previous frame's grid by that frame's warp. Without it both warps are the identity */
+  vec2 uv = gridToPicture((vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight));
 #ifdef SHN_VIEWER
-  if (p.stillHistory > 0.5) return uv;
+  if (p.stillHistory > 0.5) return pictureToPreviousGrid(uv);
   vec4 lanes = textureLod(uMotion, uv, 0.0);
   vec2 stored = p.motionLanes > 0.5 ? lanes.ba : lanes.rg;
 #else
   vec2 stored = textureLod(uMotion, uv, 0.0).rg;
 #endif
   if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);
-  return uv + stored * vec2(p.motionScaleX, p.motionScaleY);
+  return pictureToPreviousGrid(uv + stored * vec2(p.motionScaleX, p.motionScaleY));
 }
 bool hasHistory(vec2 uv) { return p.historyValid != 0u && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
 /* five-tap Catmull-Rom (the four axis taps and the centre, with the bilinear-weight trick): a box or bilinear filter here

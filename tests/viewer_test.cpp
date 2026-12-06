@@ -25,7 +25,12 @@
    the run fails as a freeze.
    --every reads back every edited frame (an 8-bit capture) and counts specks, a measure and not a check (the network's own
    sharpening makes a few at full size): a pixel at an edge of the capture that the edit takes more than 16 past
-   the darkest or brightest of the capture around it (7x7), as a dark rim outside a bright button or a bright dash on a line. */
+   the darkest or brightest of the capture around it (7x7), as a dark rim outside a bright button or a bright dash on a line.
+   (0.4.0) --head none|still|sweep writes a head of its own for the foveation (`foveated = 1`), in a headshare of the test's
+   (never the user's): none writes nothing (the centre stays in the middle), still a head looking at the middle, sweep a head
+   that turns left, holds, turns right and holds, every 40 frames. --shimmer reads back every edited frame and says how
+   much it changed from the one before (mean of 255, over the whole picture and over its middle tenth), a measure of
+   flicker on a still picture (use --flow zero). */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -41,6 +46,10 @@
 #include <vector>
 
 #include "spatialhub/neural_viewer.h"
+#include "../src/fovea.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
 
 #define CHECK(x) \
   do { \
@@ -202,7 +211,8 @@ int main(int argc, char **argv) {
   uint32_t width = 1920, height = 1080;
   int frames = 30;
   float split = 0.5f;
-  bool hdr = false, every = false;
+  bool hdr = false, every = false, shimmer = false;
+  std::string headMode;
   std::vector<std::pair<int, std::string>> later;   /* --then */
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -222,6 +232,8 @@ int main(int argc, char **argv) {
     else if (a == "--state") stateDir = next();
     else if (a == "--quiet") g_quiet = true;
     else if (a == "--every") every = true;
+    else if (a == "--shimmer") shimmer = true;
+    else if (a == "--head") headMode = next();
     else if (a == "--then") {
       const int at = std::atoi(next());
       later.emplace_back(at, std::string(next()) + "\n");
@@ -231,6 +243,42 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
+  /* (0.4.0) the test's own headshare, so that a session's real head never steers this run */
+  fovea::share::Shared *head = nullptr;
+  static std::string headName;
+  {
+    const std::string name = headName = "/shn-viewer-test-head-" + std::to_string((int)getpid());
+    std::atexit([] { shm_unlink(headName.c_str()); });
+    setenv("SPATIALHUB_HEADSHARE", name.c_str(), 1);
+    if (headMode == "still" || headMode == "sweep") {
+      const int fd = shm_open(name.c_str(), O_RDWR | O_CREAT, 0600);
+      if (fd >= 0 && ftruncate(fd, sizeof(fovea::share::Shared)) == 0) {
+        void *m = mmap(nullptr, sizeof(fovea::share::Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) head = (fovea::share::Shared *)m;
+      }
+      if (fd >= 0) close(fd);
+    }
+  }
+  long shimmerN = 0;
+  double shimmerSum = 0.0, shimmerMax = 0.0, shimmerMiddleSum = 0.0;
+  std::vector<uint8_t> shimmerLast;
+  const auto writeHead = [&](int index) {
+    if (!head) return;
+    double x = 0.0;
+    if (headMode == "sweep") {
+      const int phase = (index / 40) % 4;   /* middle, left, middle, right: a turn every 40 frames */
+      x = phase == 1 ? -22.0 : phase == 3 ? 22.0 : 0.0;
+    }
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const uint32_t q = head->seq;
+    __atomic_store_n(&head->seq, q | 1u, __ATOMIC_RELEASE);
+    head->magic = fovea::share::kMagic, head->pid = (int32_t)getpid(), head->seen = 1, head->at = (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+    head->cm[0] = x * 0.3, head->cm[1] = 0.0, head->cm[2] = 60.0;
+    head->more = fovea::share::kMoreMagic, head->lookKind = 2, head->look[0] = x, head->look[1] = 0.0;
+    head->panelCm[0] = 70.8, head->panelCm[1] = 39.8;
+    __atomic_store_n(&head->seq, (q | 1u) + 1u, __ATOMIC_RELEASE);
+  };
   const uint32_t content = contentName == "video" ? SHV_CONTENT_VIDEO : contentName == "game" ? SHV_CONTENT_GAME : SHV_CONTENT_DESKTOP;
   if (!aside.empty()) settings += "aside = " + aside + "\n";
   std::vector<uint8_t> picture;
@@ -441,6 +489,7 @@ int main(int argc, char **argv) {
   const double started = now();
   const double patience = expect == "edit" ? 180.0 : 6.0;
   while (edited < frames && now() - started < patience) {
+    writeHead(offered);
     const int shift = flowMode == "shift" ? 4 * offered : 0;
     if (shift) fillColour(shift);
     begin();
@@ -472,6 +521,33 @@ int main(int argc, char **argv) {
       const double ms = (double)(v[1] - v[0]) * pp.limits.timestampPeriod * 1e-6;
       /* the first one carries the weights' upload: not a frame's cost */
       if (++edited > 1) sum += ms, lowest = std::min(lowest, ms), highest = std::max(highest, ms), times.push_back(ms);
+      if (shimmer && !hdr) {
+        /* how much this frame differs from the last edited one */
+        begin();
+        layout(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {width, height, 1};
+        vkCmdCopyImageToBuffer(cb, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down.buffer, 1, &r);
+        layout(cb, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        submit();
+        std::vector<uint8_t> got((size_t)width * height * 4);
+        std::memcpy(got.data(), down.mapped, got.size());
+        if (shimmerLast.size() == got.size() && edited > 2) {
+          double all = 0.0, middle = 0.0;
+          long middleN = 0;
+          for (uint32_t y = 0; y < height; y++)
+            for (uint32_t x = 0; x < width; x++) {
+              const size_t i = ((size_t)y * width + x) * 4;
+              const double d = (std::abs((int)got[i] - (int)shimmerLast[i]) + std::abs((int)got[i + 1] - (int)shimmerLast[i + 1]) +
+                                std::abs((int)got[i + 2] - (int)shimmerLast[i + 2])) / 3.0;
+              all += d;
+              if (std::abs((int)x - (int)width / 2) < (int)width / 20 && std::abs((int)y - (int)height / 2) < (int)height / 20) middle += d, middleN++;
+            }
+          all /= (double)width * height;
+          shimmerSum += all, shimmerMax = std::max(shimmerMax, all), shimmerMiddleSum += middleN ? middle / (double)middleN : 0.0, shimmerN++;
+        }
+        shimmerLast.swap(got);
+      }
       if (every && !hdr) {
         /* every edited frame read back, its specks counted */
         begin();
@@ -541,6 +617,9 @@ int main(int argc, char **argv) {
   char said[1600] = "";
   if (plugin->status) plugin->status(self, said, sizeof said);
   std::printf("viewer_test: %s\n", said);
+  if (shimmerN)
+    std::printf("viewer_test: shimmer, frame to frame: mean %.3f of 255 over the picture (worst frame %.3f), %.3f in its middle, over %ld frames\n",
+                shimmerSum / (double)shimmerN, shimmerMax, shimmerMiddleSum / (double)shimmerN, shimmerN);
 
   int status = 0;
   if (expect == "nothing" || expect == "refusal") {

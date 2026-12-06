@@ -668,6 +668,8 @@ What it takes:
 - **OpenDLSS-NR**: MIT, under `third_party/OpenDLSS-NR` with its `LICENSE` and `NOTICE` unchanged and
   `UPSTREAM.md` naming the commit and what was left out. MIT code may be kept inside a CC BY-NC-SA project; its
   notice stays with it.
+- **FoveatedDLSS5** (0.4.0, section 17): MIT. Its foveation's algorithm is ported, none of its code;
+  `third_party/FoveatedDLSS5/NOTICE.md` keeps its notice and says what came from it.
 - **Neural Forge**: AGPL-3.0-or-later. Read for understanding only. No code, shader, table or file format of it is
   here. Its AGPL layer could not be combined with CC BY-NC-SA code in one library, which is one reason this is a
   separate implementation and not a fork.
