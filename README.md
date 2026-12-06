@@ -1,155 +1,260 @@
+<div align="center">
+
 # SpatialHub Neural
 
-An optional plugin for [SpatialHub](https://github.com/the-cave-dweller/SpatialHub) that runs a neural rendering pass
-inside the game, on the picture DLSS is about to read ("before DLSS") or on the one it has just written ("after
-DLSS"). SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls this plugin there; the
-plugin records its work into that same command buffer.
+**Neural rendering inside your games on Linux, before or after DLSS, and on any picture SpatialHub shows.**
 
-Status: early development. **Milestone 2:** the network runs in the hold. NVIDIA's DLSS 5 Neural Rendering
-network, as [OpenDLSS-NR](third_party/OpenDLSS-NR) (MIT) implements it, on the model the user extracted from their own
-files: before DLSS at the render size (and after it), with its history, at a model resolution of its own, up to three
-passes, and a placement that moves after DLSS by itself where it cannot work before. Measured in one real game (Raji,
-DLSS through DXVK, RTX 4090): 9.6 ms a frame on a 1920x1080 input. It can share a game with Neural Forge, one of the
-two acting, switched while the game runs. The design, what is measured and what is not are in
-[docs/DESIGN.md](docs/DESIGN.md) (section 13 for this milestone).
+NVIDIA's DLSS 5 Neural Rendering network, run by [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) on your own
+card, as an optional plugin for [SpatialHub](https://github.com/the-cave-dweller/SpatialHub).
 
-**Since 0.3.0, also in the viewer.** A second module, `viewer.so`, runs the same network in SpatialHub's viewer on the
-finished frame it has captured: the desktop (Full 3D), videos, and any game, with DLSS or without. It has settings and
-profiles of its own (`[desktop]`, `[video]`, `[viewer]`), and stands aside while a renderer inside the game acts on the
-same picture. Section 14 of the design says how it works, what it costs and what was not tested.
+![A desktop with a game window split down the middle: DLSS only on the left, DLSS plus SpatialHub Neural on the right](docs/img/hero.jpg)
 
-**Also in 0.3.0:** the edit cache (`model_interval = 2`: the network on one frame of two, its edit carried along the
-motion in between; in Raji 47 → 57 frames a second at full size), and models of your own (`model = <name>`, a LoRA
-adapter merged onto your own extraction, a fine-tune, compared with the official one across the compare line): see
-[docs/MODELS.md](docs/MODELS.md) and section 16 of the design.
+<sub>A painted desktop around a real in-game crop: Raji: An Ancient Epic, DLSS 1920x1080 → 3840x2160, the network
+before DLSS. Left of the line: DLSS only. Right: DLSS + SpatialHub Neural. HUD figures measured on an RTX 5080.</sub>
 
-**In 0.3.1:** the viewer runs up to three passes too (`passes`, `pass2_scale`, `pass2_intensity`, `pass2_preset`… as
-in a game), each at its own size and with its own history; its status file says each pass's time (`pass_each_ms`).
-Section 14.14 of the design.
+</div>
 
-**In 0.3.2:** no more specks on a desktop at a small network size: the viewer enlarges the edit joint-bilaterally, so a
-button's edge, a thin line or a small glyph no longer gets a dark rim or a bright dash that flickers (section 14.9).
+---
 
-- The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
-  changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
-- The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
-  shipped or downloaded. Running NVIDIA's weights outside NVIDIA's own runtime is not covered by NVIDIA's licence and
-  is at the user's own risk.
-- Our own code is under CC BY-NC-SA 4.0, as SpatialHub is (`LICENSE`).
+[What's new](#whats-new) · [Performance](#performance) · [Install](#install) · [Models](#models) ·
+[Settings](#settings) · [Build and test](#build-and-test-developers) · [Licences](#licences) · [Credits](#credits)
+
+## What's new
+
+| | |
+|---|---|
+| **The real network, in the game** | DLSS 5's Neural Rendering network runs inside the game's own command buffer. It works on the picture DLSS is about to read, or on the one it has just written, and carries its history along the game's motion vectors. Up to three passes, each at its own size. |
+| **Live switch with Neural Forge** | Both can share one game, with only one acting. Switch between them while the game runs (F9, or X on the controller). They never both run on the same frame. |
+| **Looks** | Five looks come with the plugin. Save your own for every game or for a single game. |
+| **The viewer pass** | The same network on the finished frame in SpatialHub's viewer: the desktop (Full 3D), videos and any game, with or without DLSS. |
+| **Detail where you look** (0.4.0) | Foveation: the network runs at full strength where you look and lighter towards the sides. The area follows your head (through the 3D monitor's camera or a webcam) or follows what moves. Up to 49 % less network time. |
+| **Edit cache** | The network runs on one frame out of two (or three), and its edit is carried along the motion in between: +9.6 fps in Raji at full size. |
+| **Your own models** | LoRA adapters, fine-tunes and the Neural Re-Detailer, downloaded from its author's own page with one click. You can compare two models across the split line. |
+| **4K fixed in the viewer** | «Full» at 4K works now (about 22 ms a frame on an RTX 5080). If the network fails, frames pass through untouched and the video keeps playing. |
+| **One-line installer** | Prebuilt and checksum-verified, for your user only. No root. |
+
+### The real network, in the game
+
+![Where it runs: two holds inside the game around DLSS, and one in SpatialHub's viewer](docs/img/pipeline.svg)
+
+SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls the plugin there. The plugin
+records the network into that same command buffer. The 224 kernel launches are recorded once per size and replayed each
+frame, which takes 0.21 to 0.26 ms of the game's CPU time. **Before DLSS**, the network works at the render size, so
+the upscaler sees its result. **After DLSS**, it works on the upscaled frame. **Auto** starts before DLSS and moves
+after it by itself when a game's input can't be held (with Ray Reconstruction-style guide images, for example). It
+says why when it moves.
+
+### Live switch with Neural Forge
+
+![Timeline of 20 live switches between SpatialHub Neural and Neural Forge in Raji](docs/img/live-switch.svg)
+
+With both installed, a game opened through SpatialHub carries both, but only one acts. A hand-over takes under a
+second. In 80 seconds of switching, no frame carried both networks. The panel has a switch to turn this off, which
+brings back the old rule: never both in one game.
+
+### Looks
+
+![The same Raji crop with no model and with the five looks that come with the plugin](docs/img/looks.jpg)
+
+The five looks are **SpatialHub** (Remix + Natural, the plugin's own), **Fiel** (faithful), **Luz cálida** (warm
+light), **Intenso** (intense) and **Rendimiento** (performance). A look stores a value for every slider: strength,
+intensity, local tone, local structure, skin, style, and the grade (shadows, contrast, saturation, warmth and the
+model's colour). You can save profiles for one game, for all games, or for a viewer page (desktop, videos, or a game
+through the viewer).
+
+### Detail where you look
+
+![A desktop with windows, tinted to show the foveation zones: full detail around where you look, a fall-off, and the untouched edges](docs/img/foveation-zones.jpg)
+
+The network's grid is warped on each axis. It is dense where you look and sparser towards the sides. Past the outer
+edge of the area, the picture stays exactly as it came. The edit fades out over a wide, smooth band, so you don't see a
+line. The zones are sized as viewing angles, using your screen's real size (from its EDID) and your distance from it
+(from the camera).
+
+- **Follows:** *Your head* (the 3D monitor's camera, or a webcam if you allow it), *Motion* (whatever moves on its own
+  in the picture; the default without a camera), or *Centre*.
+- **History survives every move.** Each pixel is carried through both frames' warps, so the area can glide without
+  resetting and flickering. During a sweeping head turn, 159 of 160 frames kept their history.
+- **Show the zones** tints them on screen, as in the picture above, so you can tune the size.
+
+![Light, Moderate and Intense: three sizes of the full-detail area](docs/img/foveation-strengths.jpg)
+
+| Saving | Network's pixels | Game after DLSS, RTX 4090, 4K | Viewer, RTX 5080, 4K at half size |
+|---|---|---|---|
+| Off | 100 % | 30.6 ms · 23.8 fps | 8.11 ms |
+| Light | 72 % | 25.0 ms (−18 %) · 27.2 fps (+14 %) | 6.11 ms (−25 %) |
+| Moderate | 53 % | 19.5 ms (−36 %) · 32.5 fps (+37 %) | 4.99 ms (−38 %) |
+| Intense | 37 % | 15.5 ms (−49 %) · 36.6 fps (+54 %) | 4.06 ms (−50 %) |
+
+<sub>Measured 6 Dec 2026 in Raji's menu, with the area in the middle and a 32" 16:9 screen at 60 cm. Steering by head
+or by motion has no measurable cost. Not measured yet: before DLSS.</sub>
+
+### The viewer pass: desktop, videos, any game
+
+The second module, `viewer.so`, runs the same network inside SpatialHub's viewer, on the frame the viewer has
+captured. The desktop, videos and games through the viewer each have their own page, settings and profiles. If an
+in-game pass is already working on the same picture, the viewer pass stands aside, so the network never runs twice on
+one image.
+
+- **A still desktop costs nothing.** The network runs only when the screen changes: once in 12 seconds on a still 4K
+  picture.
+- **Videos run once per source frame.** A 24 fps film gets 24 runs a second, and frame generation (Weft) carries the
+  edit onto the frames in between.
+- **Small text and edges stay clean.** At small network sizes the edit is enlarged with a joint bilateral filter, so
+  buttons, thin lines and small glyphs don't get dark rims or flickering specks.
+- **Up to three passes**, each with its own size, strength and look.
+
+## Performance
+
+Everything below was **measured** on the development machine (RTX 4090 and RTX 5080, driver 620.85.02). Game figures
+come from Raji: An Ancient Epic running through Proton. Nothing here is a prediction. The method and the raw tables are
+in [docs/DESIGN.md](docs/DESIGN.md) (sections 13.4, 14.10, 16.2 and 17.4).
+
+### Against Neural Forge: same game, same frame
+
+![Frames per second in Raji before DLSS on an RTX 5080: SpatialHub Neural every frame, with the edit cache, and Neural Forge](docs/img/chart-vs-neural-forge-5080.svg)
+
+Both run the same kernels, so the network costs the same in each. The difference is the work around it: our hold adds
+only two image copies and three small passes. That leaves the game 4 to 6 fps more at every size, and 12 to 13 fps
+more with the edit cache. Below about 3 ms, a smaller network size stops saving time, because each of the 224 launches
+needs a barrier.
+
+<details>
+<summary>The earlier run on the RTX 4090, with several passes (plugin 0.2.0)</summary>
+
+![Raji before DLSS on an RTX 4090: frames per second and network time, SpatialHub Neural against Neural Forge, one to three passes](docs/img/chart-vs-neural-forge-4090.svg)
+
+</details>
+
+### In the viewer, by size
+
+![Network time in the viewer at 3840x2160 per model resolution on the RTX 5080 and RTX 4090](docs/img/chart-viewer-cost.svg)
+
+The cost depends only on the size. A desktop, a video frame and a game frame all cost the same. A page switched on for
+the first time starts at 0.5, which keeps 60 Hz even when the picture changes every frame.
+
+### Foveation
+
+![What foveation saves: network time and frames per second, Off against Light, Moderate and Intense](docs/img/chart-foveation.svg)
 
 ## Install
 
-Needs SpatialHub 2.7.5 or newer, an x86_64 computer and an NVIDIA RTX 40 or newer. One command, for your user only (no
-root):
+Requirements:
+
+- **SpatialHub 2.7.5 or newer.** Its Vulkan layer carries the plugin hook (interface version 1). Passes in the viewer
+  need SpatialHub 2.7.7, and *Detail where you look* needs 2.7.9.
+- **An NVIDIA RTX 40 series card or newer.** The network's kernels need `VK_NV_cuda_kernel_launch`, cooperative
+  matrices and FP8. On any other card, the plugin leaves frames untouched and says why.
+- **An x86_64 Linux computer** and **a model** (see [Models](#models)).
+
+Install with one command, for your user only (no root):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/main/install.sh | sh
 ```
 
-It downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks its SHA-256,
-puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for the model: an extraction already on the
-computer (Neural Forge's, for example), or your own `nvngx_dlssnr.dll` to extract. If there is none, it says in one
-sentence where to put the DLL. A downloaded release works the same: unpack it and run `sh install.sh` inside.
+The installer downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks
+its SHA-256, puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for a model. Then, in SpatialHub,
+go to **Effects › Neural rendering › Where it runs** and choose **In the game · SpatialHub** (or *In the viewer*). To
+install from a downloaded release instead, unpack it and run `sh install.sh` inside.
 
-**Remove:** `sh ~/.local/share/spatialhub/plugins/neural/install.sh --remove` (your settings and your model stay). To only
-switch it off, set `enabled = 0` in the settings below.
+**Uninstall:** `sh ~/.local/share/spatialhub/plugins/neural/install.sh --remove`. Your settings and models are kept.
+To switch it off without uninstalling, set `enabled = 0` in its settings.
 
-## Build (developers)
+## Models
 
-Needs a C++20 compiler, CMake, the Vulkan headers and loader, `glslc`, `glslangValidator` 16 or newer (the network's
-kernels use FP8 cooperative matrices) and Python 3 (its PTX kernels are generated).
+The network needs weights. **This project doesn't ship or download NVIDIA's weights.** You can get a model in two ways.
 
-```sh
-cmake -S . -B build -G Ninja
-ninja -C build
-tools/install-user.sh            # copies build/plugin to ~/.local/share/spatialhub/plugins/neural/
-tools/install-user.sh --remove
-```
+**1. The official model, from your own files.** It is extracted from your own copy of `nvngx_dlssnr.dll`. The
+installer uses an extraction already on the computer (Neural Forge's, for example). Otherwise it looks for your DLL in
+the plugin's `import/` folder and your downloads folder, and extracts it with Neural Forge's `extract-model`. If it
+finds nothing, it tells you where to put the DLL. This project has no extractor of its own yet; it uses Neural Forge's.
 
-`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest), `layer.so` (the module
-SpatialHub's Vulkan layer opens), `viewer.so` (the module its viewer opens), `nr/` (the network's kernels), `profiles/`
-(the looks that come with it) and `neural-models` with `models/index.conf` (the user's own models, docs/MODELS.md).
-`tools/install-user.sh` also looks for the model once (`tools/find-model.sh`). System-wide: `cmake --install build --prefix /usr`
-(to `/usr/lib/spatialhub/plugins/neural/`). `tools/make-release.sh` makes the release package
-(`dist/spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256`); `.github/workflows/release.yml` builds it on
-each `v*` tag. No NVIDIA file is involved in any of it.
+**2. Third-party models**, from SpatialHub's **Models** section or `neural-models` in the plugin folder:
 
-The plugin talks to SpatialHub's layer through a versioned C interface (`include/spatialhub/neural_plugin.h`, version
-1): a SpatialHub without the hook, or with another version, does not load it and says so in its log.
-`tools/dev-layer.sh install /path/to/VkLayer_odysseyvk_capa.so` makes this user's games load a development build of
-SpatialHub's layer instead of the installed one (`tools/dev-layer.sh status` and `remove`).
+- **[Neural Re-Detailer](https://huggingface.co/bambushu/neural-re-detailer)** by bambushu, a fine-tune for soft
+  sources (AI video, phone footage, upscaled frames). Clicking **I accept: download** fetches it from its author's own
+  page (pinned to a commit and checked against its SHA-256), converts it and installs it. SpatialHub never hosts or
+  mirrors it. It is derived from NVIDIA's weights, so its author's terms and the warning below apply.
+- **LoRA adapters** (musubi-tuner's `dlssnr_lora_v1`/`v2`) are merged onto your own official extraction.
+  **Fine-tunes** can be imported in musubi's canonical layout or MLX-DLSS's logical layout. A weight outside the
+  supported range is refused, never clipped.
 
-## Try it
+You can choose a model for each game or page (`model = <name>`), switch it while running, or put two models on either
+side of the split line (`compare_model`). Formats, checks and what was verified: [docs/MODELS.md](docs/MODELS.md).
 
-With the plugin installed, Effects › Neural rendering › «Where it runs» offers «In the game · SpatialHub». Chosen for
-a game, the next launch of that game through SpatialHub carries it, and Neural Forge stays out of that game. The
-settings are a small text file, `~/.config/spatialhub/plugins/neural.conf`, read again within a second while the game
-runs: `[default]` for every game, `[<Steam app id>]` for a game's own.
+> [!WARNING]
+> NVIDIA's licences don't give you the right to run its DLSS weights outside NVIDIA's own runtime. Running them here,
+> whether extracted from your own files or in a third party's derivative, is your decision and **at your own risk**.
+> This is not legal advice.
 
-```
-[default]
+## Settings
+
+Everything is in SpatialHub's panel, under Effects › Neural rendering, over the game or on the desktop. The panel
+writes one small text file, `~/.config/spatialhub/plugins/neural.conf`. Changes are picked up within a second while
+the game runs:
+
+```ini
+[default]                 # every game
 enabled = 0
 
-[730390]
+[730390]                  # one game, by its Steam app id
 enabled = 1
-placement = both        # before | after | both
-preset = reference      # light | moderate | reference | overdrive | remix: Neural Forge's names and numbers
-intensity = 1.0         # 0..2, over the preset's own
-style = default         # default | natural | cinematic
-compare = split         # the edit only on one side of the line
-compare_split = 0.5
-compare_side = left     # left | right: the side the edit is on
-debug = tint            # tint | insets (adds the held depth and motion vectors) | identity
-```
+placement = before        # before | after | both | auto
+preset = remix            # light | moderate | reference | overdrive | remix
+style = natural           # default | natural | cinematic
+model_resolution = 1      # the network on a fraction of the picture
+model_interval = 2        # the edit cache: the network on 1 frame of 2
+passes = 1                # up to 3
+foveated = 1              # detail where you look (0.4.0)
+foveated_follow = head    # head | motion | middle
+foveated_size = medium    # large (Light) | medium (Moderate) | small (Intense)
+compare = split           # the edit on one side of the line
 
-The layer's log, `/tmp/odysseyvk-capa-<uid>/capa-<pid>.log`, says what happens in `[neural-plugin]` lines: what each
-evaluate named, when it was identified, the first hold of each stage, and every ten seconds how many were held, how
-many the card ran and how long they took. `touch /tmp/odysseyvk-capa-<uid>/neural-dump` writes the next hold of each
-stage to disk, before and after the pass; `tools/rgba16f_to_png.py DUMP.json` turns it into two PNGs.
-
-## Test
-
-```sh
-tests/run_hold_test.sh /path/to/SpatialHub/build/capa/VkLayer_odysseyvk_capa.so -- --gpu 4090
-```
-
-A small Vulkan program does what a game does around a DLSS evaluate, through SpatialHub's real layer with this plugin
-in it, and checks the pixels and the game's own compute state afterwards. No window; about a second; a temporary home.
-`-- --format r11g11b10`, `-- --descriptor-buffer`, `HOLD_TEST_PLACEMENT=before|after|none` cover the other paths.
-`tools/check_interface.sh SPATIALHUB_TREE` checks that both sides carry the same interface files.
-
-```sh
-tests/run_viewer_test.sh 4090        # or 5080, or any part of a card's name
-```
-
-The viewer's module on a device made the way SpatialHub's viewer makes its own, with no window: an SDR and an HDR
-capture, the compare line, the three kinds of history, standing aside, a model that is not installed, and (with
-`VIEWER_TEST_REFUSAL=<a card that cannot>`) the refusal. `build/viewer_test MODULE.so --image FILE.ppm --out OUT.ppm`
-runs one picture through it and times each frame on the card.
-
-## In the viewer
-
-With 0.3.0 or newer installed (several passes from 0.3.1) and a SpatialHub that has the viewer's side (2.7.5 on, branch `claude/neural-viewer` for now),
-Efectos › Renderizado neuronal has «En el visor» as a place to run for a game, and pages of their own for the videos
-and the desktop. The same settings file, sections of their own:
-
-```
-[desktop]
-enabled = 1
-preset = light
-model_resolution = 0.5  # the network on half the picture; its edit is enlarged over the whole of it
-history = still         # 0 | 1 (along the viewer's optical flow) | still (that, or in place where there is no flow)
-
-[video]
+[desktop]                 # viewer pages: [desktop], [video], [viewer], [viewer:<app id>]
 enabled = 1
 model_resolution = 0.5
-passes = 2              # (0.3.1) the network again on its own answer, up to 3
-pass2_scale = 0.333     # the second pass's own size (0: the first's)
-pass2_intensity = 0.5   # and its strength, times the intensity
-
-[viewer]                # any game through the viewer; [viewer:730390] is a game's own
-enabled = 0
 ```
 
-The viewer's log says what happens in `[neural-viewer]` lines, and the module writes what it does once a second to
-`/tmp/odysseyvk-capa-<uid>/neural-viewer-status-<pid>`, which the menu's «Ahora» row shows.
+Every key and what it does: [docs/DESIGN.md](docs/DESIGN.md), sections 9 and 13 to 17.
+
+## Build and test (developers)
+
+You need a C++20 compiler, CMake, the Vulkan headers and loader, `glslc`, `glslangValidator` 16 or newer (for FP8
+cooperative matrices) and Python 3 (the PTX kernels are generated).
+
+```sh
+cmake -S . -B build -G Ninja && ninja -C build
+tools/install-user.sh                                    # build/plugin → ~/.local/share/spatialhub/plugins/neural/
+tests/run_hold_test.sh /path/to/VkLayer_odysseyvk_capa.so -- --gpu 4090   # the in-game hold, through the real layer
+tests/run_viewer_test.sh 5080                            # the viewer module, no window
+```
+
+`tools/make-release.sh` builds the release package, and `.github/workflows/release.yml` builds it for each `v*` tag.
+No NVIDIA file is involved. The plugin talks to SpatialHub through a versioned C interface
+(`include/spatialhub/neural_plugin.h` and `neural_viewer.h`). `tools/check_interface.sh` checks that both sides carry
+the same interface files. The design, with what is measured and what isn't tested yet, is in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Licences
+
+| Part | Licence |
+|---|---|
+| This project's own code | [CC BY-NC-SA 4.0](LICENSE), like SpatialHub |
+| [OpenDLSS-NR](third_party/OpenDLSS-NR), the network's code, in `third_party/` | MIT, Copyright (c) 2026 maan. Its `LICENSE` and `NOTICE` are unchanged; the one changed line is listed in `UPSTREAM.md` |
+| The foveation algorithm, ported from [FoveatedDLSS5](https://github.com/maximedgoulet/FoveatedDLSS5) | MIT, Copyright (c) 2025 Carlos Lopez Jr. No code was copied; its notice is kept in [third_party/FoveatedDLSS5/NOTICE.md](third_party/FoveatedDLSS5/NOTICE.md) and in the release package |
+| NVIDIA's weights | **Not part of this project.** See the warning under [Models](#models) |
+
+Neural Forge (AGPL-3.0) was read for understanding only. None of its code, shaders, tables or file formats are here.
+"DLSS" is a trademark of NVIDIA, used only to name what the plugin sits next to.
+
+## Credits
+
+- **[OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR)** by maan, the open implementation of the network this
+  plugin runs.
+- **Neural Forge**, whose hold before the upscaler inspired this design, and which shares games with this plugin.
+- **[FoveatedDLSS5](https://github.com/maximedgoulet/FoveatedDLSS5)**, for the foveation's warp.
+- **bambushu**, for the [Neural Re-Detailer](https://huggingface.co/bambushu/neural-re-detailer) fine-tune.
+- **[GITC Uplift](https://github.com/ghostinthecamera/GITC-Uplift)**, whose On Present stage was the reference for
+  the viewer pass.
+- **musubi-tuner** and **MLX-DLSS**, whose published layouts made LoRA and fine-tune imports possible.

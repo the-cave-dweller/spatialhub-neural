@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Where it runs">
+<title>Where it runs</title><desc>Pipeline diagram: game renders, hold before DLSS, DLSS upscaler, hold after DLSS, present, SpatialHub viewer, finished frame, screen.</desc>
+<rect width="1000" height="560" fill="#0d1016"/>
+<rect x="10" y="10" width="980" height="540" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >Where it runs</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Two places inside the game's own frame, and one on the frame SpatialHub's viewer captured</text>
+<line x1="36.0" y1="514.0" x2="964.0" y2="514.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="536.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Blue: SpatialHub Neural stages · grey: the game and the system</text>
+<rect x="30" y="100" width="940" height="150" rx="14" fill="none" stroke="#263042" stroke-width="1.5" stroke-dasharray="7 6"/>
+<text x="46.0" y="122.0" font-size="11.5" fill="#9aa3b2" font-weight="600" text-anchor="start" letter-spacing="1">INSIDE THE GAME — layer.so, in the game's own command buffer</text>
+<rect x="50.0" y="148.0" width="150.0" height="86.0" rx="10" fill="#1d2430" stroke="#263042" stroke-width="1.4"/>
+<text x="125.0" y="196.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >Game renders</text>
+<rect x="237.5" y="148.0" width="150.0" height="86.0" rx="10" fill="#16324b" stroke="#66B8FF" stroke-width="1.4"/>
+<text x="312.5" y="176.5" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >hold</text>
+<text x="312.5" y="194.5" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >before DLSS</text>
+<text x="312.5" y="218.5" font-size="11.5" fill="#66B8FF" font-weight="400" text-anchor="middle" >layer.so</text>
+<rect x="425.0" y="148.0" width="150.0" height="86.0" rx="10" fill="#1d2430" stroke="#263042" stroke-width="1.4"/>
+<text x="500.0" y="196.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >DLSS upscaler</text>
+<rect x="612.5" y="148.0" width="150.0" height="86.0" rx="10" fill="#16324b" stroke="#66B8FF" stroke-width="1.4"/>
+<text x="687.5" y="176.5" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >hold</text>
+<text x="687.5" y="194.5" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >after DLSS</text>
+<text x="687.5" y="218.5" font-size="11.5" fill="#66B8FF" font-weight="400" text-anchor="middle" >layer.so</text>
+<rect x="800.0" y="148.0" width="150.0" height="86.0" rx="10" fill="#1d2430" stroke="#263042" stroke-width="1.4"/>
+<text x="875.0" y="196.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >Present</text>
+<line x1="204.0" y1="191.0" x2="233.5" y2="191.0" stroke="#9aa3b2" stroke-width="2"/>
+<polygon points="233.5,191.0 225.2,194.5 225.2,187.5" fill="#9aa3b2"/>
+<line x1="391.5" y1="191.0" x2="421.0" y2="191.0" stroke="#9aa3b2" stroke-width="2"/>
+<polygon points="421.0,191.0 412.7,194.5 412.7,187.5" fill="#9aa3b2"/>
+<line x1="579.0" y1="191.0" x2="608.5" y2="191.0" stroke="#9aa3b2" stroke-width="2"/>
+<polygon points="608.5,191.0 600.2,194.5 600.2,187.5" fill="#9aa3b2"/>
+<line x1="766.5" y1="191.0" x2="796.0" y2="191.0" stroke="#9aa3b2" stroke-width="2"/>
+<polygon points="796.0,191.0 787.7,194.5 787.7,187.5" fill="#9aa3b2"/>
+<rect x="30" y="300" width="940" height="180" rx="14" fill="none" stroke="#66B8FF" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="7 6"/>
+<text x="46.0" y="322.0" font-size="11.5" fill="#66B8FF" font-weight="600" text-anchor="start" letter-spacing="1">SPATIALHUB VIEWER — viewer.so, on the frame the viewer captured</text>
+<rect x="50.0" y="346.0" width="200.0" height="100.0" rx="10" fill="#16324b" stroke="#66B8FF" stroke-width="1.4"/>
+<text x="150.0" y="392.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >SpatialHub viewer</text>
+<text x="150.0" y="410.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >captures the frame</text>
+<rect x="297.5" y="346.0" width="160.0" height="100.0" rx="10" fill="#16324b" stroke="#66B8FF" stroke-width="1.4"/>
+<text x="377.5" y="390.5" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >hold</text>
+<text x="377.5" y="414.5" font-size="11.5" fill="#66B8FF" font-weight="400" text-anchor="middle" >viewer.so</text>
+<rect x="515.0" y="346.0" width="260.0" height="100.0" rx="10" fill="#16324b" stroke="#66B8FF" stroke-width="1.4"/>
+<text x="645.0" y="383.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >Finished frame</text>
+<text x="645.0" y="407.0" font-size="11.5" fill="#c3cad6" font-weight="400" text-anchor="middle" >desktop (Full 3D), videos, any game,</text>
+<text x="645.0" y="422.0" font-size="11.5" fill="#c3cad6" font-weight="400" text-anchor="middle" >with or without DLSS</text>
+<rect x="810.0" y="346.0" width="130.0" height="100.0" rx="10" fill="#1d2430" stroke="#263042" stroke-width="1.4"/>
+<text x="875.0" y="401.0" font-size="14" fill="#e8ebf0" font-weight="700" text-anchor="middle" >Screen</text>
+<line x1="254.0" y1="396.0" x2="293.5" y2="396.0" stroke="#66B8FF" stroke-width="2"/>
+<polygon points="293.5,396.0 285.2,399.5 285.2,392.5" fill="#66B8FF"/>
+<line x1="461.5" y1="396.0" x2="511.0" y2="396.0" stroke="#66B8FF" stroke-width="2"/>
+<polygon points="511.0,396.0 502.7,399.5 502.7,392.5" fill="#66B8FF"/>
+<line x1="779.0" y1="396.0" x2="806.0" y2="396.0" stroke="#66B8FF" stroke-width="2"/>
+<polygon points="806.0,396.0 797.7,399.5 797.7,392.5" fill="#66B8FF"/>
+<line x1="875.0" y1="238.0" x2="875.0" y2="272.0" stroke="#66B8FF" stroke-width="2" stroke-dasharray="6 5"/>
+<line x1="875.0" y1="272.0" x2="150.0" y2="272.0" stroke="#66B8FF" stroke-width="2" stroke-dasharray="6 5"/>
+<line x1="150.0" y1="272.0" x2="150.0" y2="342.0" stroke="#66B8FF" stroke-width="2"/>
+<polygon points="150.0,342.0 146.5,333.7 153.5,333.7" fill="#66B8FF"/>
+<text x="540.0" y="266.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >the presented image</text>
+</svg>

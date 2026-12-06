@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="560" viewBox="0 0 1040 560" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="What foveation saves">
+<title>What foveation saves</title><desc>Bars of network time and frames per second for foveation off and three area sizes, in a game and in the viewer.</desc>
+<rect width="1040" height="560" fill="#0d1016"/>
+<rect x="10" y="10" width="1020" height="540" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >What foveation saves</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >The network runs at full size where you look and on fewer pixels towards the sides · three area sizes against off</text>
+<line x1="36.0" y1="514.0" x2="1004.0" y2="514.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="536.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Measured 6 Dec 2026 · area in the middle · 32" 16:9 screen at 60 cm · plugin 0.4.0</text>
+<rect x="26.0" y="96.0" width="640.0" height="402.0" rx="12" fill="#10151d" stroke="#263042"/>
+<text x="44.0" y="122.0" font-size="14.5" fill="#e8ebf0" font-weight="700" text-anchor="start" >In a game, after DLSS</text>
+<text x="44.0" y="141.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="start" >RTX 4090 · Raji · 4K · model at full size</text>
+<text x="46.0" y="184.0" font-size="12.5" fill="#9aa3b2" font-weight="600" text-anchor="start" >Network time per frame (ms, lower is better)</text>
+<line x1="76.0" y1="440.0" x2="338.0" y2="440.0" stroke="#263042" stroke-width="1"/>
+<text x="68.0" y="444.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >0</text>
+<line x1="76.0" y1="383.5" x2="338.0" y2="383.5" stroke="#263042" stroke-width="1"/>
+<text x="68.0" y="387.5" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >10</text>
+<line x1="76.0" y1="327.0" x2="338.0" y2="327.0" stroke="#263042" stroke-width="1"/>
+<text x="68.0" y="331.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >20</text>
+<line x1="76.0" y1="270.5" x2="338.0" y2="270.5" stroke="#263042" stroke-width="1"/>
+<text x="68.0" y="274.5" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >30</text>
+<line x1="76.0" y1="214.0" x2="338.0" y2="214.0" stroke="#263042" stroke-width="1"/>
+<text x="68.0" y="218.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >40</text>
+<rect x="88.8" y="267.1" width="40.0" height="172.9" rx="3" fill="#6b7385" />
+<text x="108.8" y="245.1" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >30.6</text>
+<text x="108.8" y="260.1" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >ms</text>
+<text x="108.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Off</text>
+<rect x="154.2" y="298.8" width="40.0" height="141.2" rx="3" fill="#7ED6A5" />
+<text x="174.2" y="276.8" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >25.0</text>
+<text x="174.2" y="291.8" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−18 %</text>
+<text x="174.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Light</text>
+<rect x="219.8" y="329.8" width="40.0" height="110.2" rx="3" fill="#7ED6A5" />
+<text x="239.8" y="307.8" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >19.5</text>
+<text x="239.8" y="322.8" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−36 %</text>
+<text x="239.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Moderate</text>
+<rect x="285.2" y="352.4" width="40.0" height="87.6" rx="3" fill="#7ED6A5" />
+<text x="305.2" y="330.4" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >15.5</text>
+<text x="305.2" y="345.4" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−49 %</text>
+<text x="305.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Intense</text>
+<line x1="76.0" y1="440.0" x2="338.0" y2="440.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="346.0" y="184.0" font-size="12.5" fill="#9aa3b2" font-weight="600" text-anchor="start" >Frames per second (higher is better)</text>
+<line x1="376.0" y1="440.0" x2="638.0" y2="440.0" stroke="#263042" stroke-width="1"/>
+<text x="368.0" y="444.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >0</text>
+<line x1="376.0" y1="389.8" x2="638.0" y2="389.8" stroke="#263042" stroke-width="1"/>
+<text x="368.0" y="393.8" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >10</text>
+<line x1="376.0" y1="339.6" x2="638.0" y2="339.6" stroke="#263042" stroke-width="1"/>
+<text x="368.0" y="343.6" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >20</text>
+<line x1="376.0" y1="289.3" x2="638.0" y2="289.3" stroke="#263042" stroke-width="1"/>
+<text x="368.0" y="293.3" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >30</text>
+<line x1="376.0" y1="239.1" x2="638.0" y2="239.1" stroke="#263042" stroke-width="1"/>
+<text x="368.0" y="243.1" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >40</text>
+<rect x="388.8" y="320.5" width="40.0" height="119.5" rx="3" fill="#6b7385" />
+<text x="408.8" y="298.5" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >23.8</text>
+<text x="408.8" y="313.5" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >fps</text>
+<text x="408.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Off</text>
+<rect x="454.2" y="303.4" width="40.0" height="136.6" rx="3" fill="#7ED6A5" />
+<text x="474.2" y="281.4" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >27.2</text>
+<text x="474.2" y="296.4" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >+14 %</text>
+<text x="474.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Light</text>
+<rect x="519.8" y="276.8" width="40.0" height="163.2" rx="3" fill="#7ED6A5" />
+<text x="539.8" y="254.8" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >32.5</text>
+<text x="539.8" y="269.8" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >+37 %</text>
+<text x="539.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Moderate</text>
+<rect x="585.2" y="256.2" width="40.0" height="183.8" rx="3" fill="#7ED6A5" />
+<text x="605.2" y="234.2" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >36.6</text>
+<text x="605.2" y="249.2" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >+54 %</text>
+<text x="605.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Intense</text>
+<line x1="376.0" y1="440.0" x2="638.0" y2="440.0" stroke="#9aa3b2" stroke-width="1"/>
+<rect x="680.0" y="96.0" width="334.0" height="402.0" rx="12" fill="#10151d" stroke="#263042"/>
+<text x="698.0" y="122.0" font-size="14.5" fill="#e8ebf0" font-weight="700" text-anchor="start" >In the viewer</text>
+<text x="698.0" y="141.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="start" >RTX 5080 · 3840×2160 · model at half size</text>
+<text x="700.0" y="184.0" font-size="12.5" fill="#9aa3b2" font-weight="600" text-anchor="start" >Network time per frame (ms, lower is better)</text>
+<line x1="730.0" y1="440.0" x2="984.0" y2="440.0" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="444.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >0</text>
+<line x1="730.0" y1="394.8" x2="984.0" y2="394.8" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="398.8" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >2</text>
+<line x1="730.0" y1="349.6" x2="984.0" y2="349.6" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="353.6" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >4</text>
+<line x1="730.0" y1="304.4" x2="984.0" y2="304.4" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="308.4" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >6</text>
+<line x1="730.0" y1="259.2" x2="984.0" y2="259.2" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="263.2" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >8</text>
+<line x1="730.0" y1="214.0" x2="984.0" y2="214.0" stroke="#263042" stroke-width="1"/>
+<text x="722.0" y="218.0" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="end" >10</text>
+<rect x="741.8" y="256.7" width="40.0" height="183.3" rx="3" fill="#6b7385" />
+<text x="761.8" y="234.7" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >8.11</text>
+<text x="761.8" y="249.7" font-size="11.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >ms</text>
+<text x="761.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Off</text>
+<rect x="805.2" y="301.9" width="40.0" height="138.1" rx="3" fill="#7ED6A5" />
+<text x="825.2" y="279.9" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >6.11</text>
+<text x="825.2" y="294.9" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−25 %</text>
+<text x="825.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Light</text>
+<rect x="868.8" y="327.2" width="40.0" height="112.8" rx="3" fill="#7ED6A5" />
+<text x="888.8" y="305.2" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >4.99</text>
+<text x="888.8" y="320.2" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−38 %</text>
+<text x="888.8" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Moderate</text>
+<rect x="932.2" y="348.2" width="40.0" height="91.8" rx="3" fill="#7ED6A5" />
+<text x="952.2" y="326.2" font-size="13.5" fill="#e8ebf0" font-weight="700" text-anchor="middle" >4.06</text>
+<text x="952.2" y="341.2" font-size="12" fill="#7ED6A5" font-weight="700" text-anchor="middle" >−50 %</text>
+<text x="952.2" y="460.0" font-size="12.5" fill="#e8ebf0" font-weight="600" text-anchor="middle" >Intense</text>
+<line x1="730.0" y1="440.0" x2="984.0" y2="440.0" stroke="#9aa3b2" stroke-width="1"/>
+</svg>

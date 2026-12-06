@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="590" viewBox="0 0 900 590" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="What the viewer's network costs at 3840×2160">
+<title>What the viewer's network costs at 3840×2160</title><desc>Grouped bars of network milliseconds per frame at four model resolutions on an RTX 5080 and an RTX 4090 busy with a 3D session.</desc>
+<rect width="900" height="590" fill="#0d1016"/>
+<rect x="10" y="10" width="880" height="570" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >What the viewer's network costs at 3840×2160</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Network time per frame, per model resolution · the module alone, 40 frames · lower is better</text>
+<line x1="36.0" y1="544.0" x2="864.0" y2="544.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="566.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Measured 6 Dec 2026 · desktop picture; video and game content cost the same within 0.4 ms</text>
+<rect x="40.0" y="98.0" width="14.0" height="14.0" rx="3" fill="#66B8FF" />
+<text x="61.0" y="110.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >RTX 5080</text>
+<rect x="150.0" y="98.0" width="14.0" height="14.0" rx="3" fill="#A85CF6" />
+<text x="171.0" y="110.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >RTX 4090 (busy with a 3D session)</text>
+<line x1="80.0" y1="440.0" x2="850.0" y2="440.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="444.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >0</text>
+<line x1="80.0" y1="367.5" x2="850.0" y2="367.5" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="371.5" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >8</text>
+<line x1="80.0" y1="295.0" x2="850.0" y2="295.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="299.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >16</text>
+<line x1="80.0" y1="222.5" x2="850.0" y2="222.5" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="226.5" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >24</text>
+<line x1="80.0" y1="150.0" x2="850.0" y2="150.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="154.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >32</text>
+<rect x="113.2" y="243.3" width="58.0" height="196.7" rx="3" fill="#66B8FF" />
+<text x="142.2" y="236.3" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">21.7</text>
+<rect x="181.2" y="177.2" width="58.0" height="262.8" rx="3" fill="#A85CF6" />
+<text x="210.2" y="170.2" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">29.0</text>
+<text x="176.2" y="466.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >1</text>
+<text x="176.2" y="483.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >3840×2160</text>
+<rect x="305.8" y="338.5" width="58.0" height="101.5" rx="3" fill="#66B8FF" />
+<text x="334.8" y="331.5" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">11.2</text>
+<rect x="373.8" y="303.2" width="58.0" height="136.8" rx="3" fill="#A85CF6" />
+<text x="402.8" y="318.5" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">15.1</text>
+<text x="368.8" y="466.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.667</text>
+<text x="368.8" y="483.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >2560×1440</text>
+<rect x="498.2" y="373.8" width="58.0" height="66.2" rx="3" fill="#66B8FF" />
+<text x="527.2" y="366.8" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">7.3</text>
+<rect x="566.2" y="356.6" width="58.0" height="83.4" rx="3" fill="#A85CF6" />
+<text x="595.2" y="349.6" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">9.2</text>
+<text x="561.2" y="466.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.5</text>
+<text x="561.2" y="483.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >1920×1080</text>
+<rect x="690.8" y="402.8" width="58.0" height="37.2" rx="3" fill="#66B8FF" />
+<text x="719.8" y="395.8" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4.1</text>
+<rect x="758.8" y="389.2" width="58.0" height="50.8" rx="3" fill="#A85CF6" />
+<text x="787.8" y="382.2" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">5.6</text>
+<text x="753.8" y="466.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.333</text>
+<text x="753.8" y="483.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >1280×720</text>
+<line x1="80.0" y1="440.0" x2="850.0" y2="440.0" stroke="#9aa3b2" stroke-width="1"/>
+<line x1="80.0" y1="288.7" x2="850.0" y2="288.7" stroke="#c8cdd8" stroke-width="1.4" stroke-dasharray="6 5"/>
+<text x="850.0" y="281.7" font-size="12" fill="#c8cdd8" font-weight="600" text-anchor="end" >16.7 ms · one frame at 60 Hz</text>
+<text x="465.0" y="508.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >model resolution — fraction of the screen's pixels the network sees</text>
+<text x="38.0" y="136.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="start" >ms</text>
+</svg>

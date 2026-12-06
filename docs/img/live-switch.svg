@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="520" viewBox="0 0 980 520" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Switching live between SpatialHub Neural and Neural Forge">
+<title>Switching live between SpatialHub Neural and Neural Forge</title><desc>Timeline of 20 switches between SpatialHub Neural in blue and Neural Forge in amber, with grey gaps for each hand-over, and counters of evaluations.</desc>
+<rect width="980" height="520" fill="#0d1016"/>
+<rect x="10" y="10" width="960" height="500" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >Switching live between SpatialHub Neural and Neural Forge</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >80 seconds in Raji · 20 switches, 3.5 s apart · the two never run on the same frame</text>
+<line x1="36.0" y1="474.0" x2="944.0" y2="474.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="496.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Measured in Raji, 6 Dec 2026, with a spy layer below both · counts and hand-over times measured, segment edges drawn</text>
+<rect x="50.0" y="170.0" width="880.0" height="54.0" rx="8" fill="#10151d" stroke="#263042"/>
+<clipPath id="tl"><rect x="50" y="170" width="880" height="54" rx="8"/></clipPath><g clip-path="url(#tl)">
+<rect x="50.0" y="170.0" width="38.5" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="88.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="90.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="127.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="134.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="165.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="167.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="204.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="211.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="242.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="244.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="281.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="288.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="319.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="321.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="358.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="365.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="396.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="398.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="435.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="442.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="473.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="475.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="512.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="519.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="550.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="552.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="589.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="596.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="627.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="629.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="666.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="673.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="704.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="706.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="743.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="750.7" y="170.0" width="30.8" height="54.0" rx="0" fill="#66B8FF" />
+<rect x="781.5" y="170.0" width="2.2" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="783.7" y="170.0" width="36.3" height="54.0" rx="0" fill="#DEAA7C" />
+<rect x="820.0" y="170.0" width="7.7" height="54.0" rx="0" fill="#8a93a3" />
+<rect x="827.7" y="170.0" width="102.3" height="54.0" rx="0" fill="#66B8FF" />
+</g>
+<line x1="50.0" y1="224.0" x2="50.0" y2="231.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="50.0" y="248.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >0 s</text>
+<line x1="270.0" y1="224.0" x2="270.0" y2="231.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="270.0" y="248.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >20 s</text>
+<line x1="490.0" y1="224.0" x2="490.0" y2="231.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="490.0" y="248.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >40 s</text>
+<line x1="710.0" y1="224.0" x2="710.0" y2="231.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="710.0" y="248.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >60 s</text>
+<line x1="930.0" y1="224.0" x2="930.0" y2="231.0" stroke="#9aa3b2" stroke-width="1"/>
+<text x="930.0" y="248.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >80 s</text>
+<text x="50.0" y="130.0" font-size="13.5" fill="#66B8FF" font-weight="700" text-anchor="start" >SpatialHub Neural</text>
+<rect x="50.0" y="140.0" width="0.0" height="0.0" rx="3" fill="#66B8FF" />
+<text x="210.0" y="130.0" font-size="13.5" fill="#DEAA7C" font-weight="700" text-anchor="start" >Neural Forge</text>
+<text x="320.0" y="130.0" font-size="13.5" fill="#b4bcc9" font-weight="700" text-anchor="start" >hand-over (neither runs)</text>
+<rect x="50.0" y="144.0" width="150.0" height="6.0" rx="3" fill="#66B8FF" />
+<rect x="210.0" y="144.0" width="100.0" height="6.0" rx="3" fill="#DEAA7C" />
+<rect x="320.0" y="144.0" width="150.0" height="6.0" rx="3" fill="#8a93a3" />
+<text x="50.0" y="108.0" font-size="11.5" fill="#9aa3b2" font-weight="600" text-anchor="start" letter-spacing="1">TIMELINE · WHO RUNS THE NETWORK (SCHEMATIC)</text>
+<rect x="50.0" y="290.0" width="209.5" height="82.0" rx="10" fill="#10151d" stroke="#263042"/>
+<rect x="50.0" y="290.0" width="5.0" height="82.0" rx="2" fill="#66B8FF" />
+<text x="70.0" y="330.0" font-size="30" fill="#66B8FF" font-weight="700" text-anchor="start" >1,677</text>
+<text x="70.0" y="354.0" font-size="12.5" fill="#e8ebf0" font-weight="400" text-anchor="start" >evaluates with ours</text>
+<rect x="273.5" y="290.0" width="209.5" height="82.0" rx="10" fill="#10151d" stroke="#263042"/>
+<rect x="273.5" y="290.0" width="5.0" height="82.0" rx="2" fill="#DEAA7C" />
+<text x="293.5" y="330.0" font-size="30" fill="#DEAA7C" font-weight="700" text-anchor="start" >1,368</text>
+<text x="293.5" y="354.0" font-size="12.5" fill="#e8ebf0" font-weight="400" text-anchor="start" >evaluates with Neural Forge</text>
+<rect x="497.0" y="290.0" width="209.5" height="82.0" rx="10" fill="#10151d" stroke="#263042"/>
+<rect x="497.0" y="290.0" width="5.0" height="82.0" rx="2" fill="#b4bcc9" />
+<text x="517.0" y="330.0" font-size="30" fill="#b4bcc9" font-weight="700" text-anchor="start" >665</text>
+<text x="517.0" y="354.0" font-size="12.5" fill="#e8ebf0" font-weight="400" text-anchor="start" >with neither (hand-overs)</text>
+<rect x="720.5" y="290.0" width="209.5" height="82.0" rx="10" fill="#10151d" stroke="#263042"/>
+<rect x="720.5" y="290.0" width="5.0" height="82.0" rx="2" fill="#7ED6A5" />
+<text x="740.5" y="330.0" font-size="30" fill="#7ED6A5" font-weight="700" text-anchor="start" >0</text>
+<text x="740.5" y="354.0" font-size="12.5" fill="#e8ebf0" font-weight="400" text-anchor="start" >with both</text>
+<text x="50.0" y="402.0" font-size="11.5" fill="#9aa3b2" font-weight="600" text-anchor="start" letter-spacing="1">HAND-OVER TIME</text>
+<text x="50.0" y="424.0" font-size="15" fill="#e8ebf0" font-weight="600" text-anchor="start" >to Neural Forge 0.17–0.26 s</text>
+<text x="320.0" y="424.0" font-size="15" fill="#9aa3b2" font-weight="400" text-anchor="start" >·</text>
+<text x="345.0" y="424.0" font-size="15" fill="#e8ebf0" font-weight="600" text-anchor="start" >to ours 0.68–0.72 s</text>
+</svg>

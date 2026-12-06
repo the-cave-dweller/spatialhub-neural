@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="640" viewBox="0 0 980 640" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Frames per second in Raji, before DLSS">
+<title>Frames per second in Raji, before DLSS</title><desc>Grouped bars of frames per second at four model resolutions for SpatialHub Neural, SpatialHub Neural with the edit cache, and Neural Forge.</desc>
+<rect width="980" height="640" fill="#0d1016"/>
+<rect x="10" y="10" width="960" height="620" rx="14" fill="#151a23" stroke="#263042"/>
+<text x="36.0" y="52.0" font-size="22" fill="#e8ebf0" font-weight="700" text-anchor="start" >Frames per second in Raji, before DLSS</text>
+<text x="36.0" y="76.0" font-size="13.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >RTX 5080 · DLSS 1920×1080 → 3840×2160 · model at four resolutions · SpatialHub Neural vs Neural Forge</text>
+<line x1="36.0" y1="594.0" x2="944.0" y2="594.0" stroke="#263042" stroke-width="1"/>
+<text x="36.0" y="616.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="start" >Measured 6 Dec 2026 · RTX 5080 · Raji title screen · DLSS 1920x1080 → 3840x2160 · mean of 8 readings · higher is better</text>
+<rect x="40.0" y="98.0" width="14.0" height="14.0" rx="3" fill="#66B8FF" />
+<text x="61.0" y="110.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >SpatialHub Neural, every frame</text>
+<rect x="300.0" y="98.0" width="14.0" height="14.0" rx="3" fill="#7ED6A5" />
+<text x="321.0" y="110.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >SpatialHub Neural, network on 1 frame of 2 (edit cache)</text>
+<rect x="40.0" y="122.0" width="14.0" height="14.0" rx="3" fill="#DEAA7C" />
+<text x="61.0" y="134.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >Neural Forge, its own settings (model_interval 2)</text>
+<line x1="520.0" y1="129.0" x2="550.0" y2="129.0" stroke="#c8cdd8" stroke-width="1.4" stroke-dasharray="6 5"/>
+<text x="557.0" y="134.0" font-size="13" fill="#e8ebf0" font-weight="400" text-anchor="start" >game without a model: 71.7 fps</text>
+<line x1="80.0" y1="500.0" x2="930.0" y2="500.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="504.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >0</text>
+<line x1="80.0" y1="417.5" x2="930.0" y2="417.5" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="421.5" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >20</text>
+<line x1="80.0" y1="335.0" x2="930.0" y2="335.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="339.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >40</text>
+<line x1="80.0" y1="252.5" x2="930.0" y2="252.5" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="256.5" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >60</text>
+<line x1="80.0" y1="170.0" x2="930.0" y2="170.0" stroke="#263042" stroke-width="1"/>
+<text x="70.0" y="174.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="end" >80</text>
+<rect x="98.2" y="305.3" width="52.0" height="194.7" rx="3" fill="#66B8FF" />
+<text x="124.2" y="298.3" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">47.2</text>
+<rect x="160.2" y="265.7" width="52.0" height="234.3" rx="3" fill="#7ED6A5" />
+<text x="186.2" y="258.7" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">56.8</text>
+<rect x="222.2" y="320.1" width="52.0" height="179.8" rx="3" fill="#DEAA7C" />
+<text x="248.2" y="313.1" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">43.6</text>
+<text x="186.2" y="526.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >1</text>
+<text x="186.2" y="543.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >1920×1080</text>
+<rect x="310.8" y="276.4" width="52.0" height="223.6" rx="3" fill="#66B8FF" />
+<text x="336.8" y="269.4" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">54.2</text>
+<rect x="372.8" y="248.4" width="52.0" height="251.6" rx="3" fill="#7ED6A5" />
+<text x="398.8" y="241.4" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">61.0</text>
+<rect x="434.8" y="296.2" width="52.0" height="203.8" rx="3" fill="#DEAA7C" />
+<text x="460.8" y="289.2" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">49.4</text>
+<text x="398.8" y="526.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.667</text>
+<text x="398.8" y="543.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >1280×720</text>
+<rect x="523.2" y="259.9" width="52.0" height="240.1" rx="3" fill="#66B8FF" />
+<text x="549.2" y="252.9" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">58.2</text>
+<rect x="585.2" y="237.6" width="52.0" height="262.4" rx="3" fill="#7ED6A5" />
+<text x="611.2" y="230.6" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">63.6</text>
+<rect x="647.2" y="284.7" width="52.0" height="215.3" rx="3" fill="#DEAA7C" />
+<text x="673.2" y="277.7" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">52.2</text>
+<text x="611.2" y="526.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.5</text>
+<text x="611.2" y="543.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >960×540</text>
+<rect x="735.8" y="259.1" width="52.0" height="240.9" rx="3" fill="#66B8FF" />
+<text x="761.8" y="252.1" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">58.4</text>
+<rect x="797.8" y="236.0" width="52.0" height="264.0" rx="3" fill="#7ED6A5" />
+<text x="823.8" y="229.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">64.0</text>
+<rect x="859.8" y="285.5" width="52.0" height="214.5" rx="3" fill="#DEAA7C" />
+<text x="885.8" y="278.5" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" stroke="#151a23" stroke-width="4" stroke-linejoin="round" paint-order="stroke">52.0</text>
+<text x="823.8" y="526.0" font-size="13" fill="#e8ebf0" font-weight="600" text-anchor="middle" >0.333</text>
+<text x="823.8" y="543.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="middle" >640×360</text>
+<line x1="80.0" y1="500.0" x2="930.0" y2="500.0" stroke="#9aa3b2" stroke-width="1"/>
+<line x1="80.0" y1="204.2" x2="930.0" y2="204.2" stroke="#c8cdd8" stroke-width="1.4" stroke-dasharray="6 5"/>
+<text x="930.0" y="198.2" font-size="12" fill="#c8cdd8" font-weight="600" text-anchor="end" >71.7 fps</text>
+<text x="505.0" y="566.0" font-size="12.5" fill="#9aa3b2" font-weight="400" text-anchor="middle" >model resolution — fraction of the 1920×1080 picture the network sees</text>
+<text x="38.0" y="158.0" font-size="12" fill="#9aa3b2" font-weight="400" text-anchor="start" >fps</text>
+</svg>
