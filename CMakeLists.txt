@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.4.0 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.4.3 LANGUAGES CXX)
 
 # SpatialHub Neural: the plugin's two modules. `layer.so`, which SpatialHub's Vulkan layer loads inside a game
 # (include/spatialhub/neural_plugin.h), and `viewer.so`, which SpatialHub's viewer loads for the desktop, videos and any
@@ -100,11 +100,21 @@ add_custom_command(TARGET spatialhub_neural_viewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural_viewer> ${SHN_PLUGIN_FOLDER}/viewer.so
   VERBATIM)
 # (0.3.0) `neural-models`: the user's own models (src/models/models.cpp, docs/MODELS.md), next to the modules, with the curated list
-add_executable(neural_models src/models/models.cpp)
-target_include_directories(neural_models PRIVATE ${NR}/src)
+# (0.4.3) with the extractor of the official model from the user's own nvngx_dlssnr.dll (src/models/extract.cpp), which is also
+# `extract.so` for SpatialHub to call (include/spatialhub/neural_extract.h; only its shn_* functions are exported)
+add_executable(neural_models src/models/models.cpp src/models/extract.cpp)
+target_include_directories(neural_models PRIVATE ${NR}/src include)
 target_compile_options(neural_models PRIVATE -Wall -Wextra -O2)
 target_link_options(neural_models PRIVATE -static-libstdc++ -static-libgcc)
 set_target_properties(neural_models PROPERTIES OUTPUT_NAME neural-models RUNTIME_OUTPUT_DIRECTORY ${SHN_PLUGIN_FOLDER})
+add_library(spatialhub_neural_extract SHARED src/models/extract.cpp)
+target_include_directories(spatialhub_neural_extract PRIVATE ${NR}/src include)
+target_compile_options(spatialhub_neural_extract PRIVATE -Wall -Wextra -O2)
+set_target_properties(spatialhub_neural_extract PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+                      PREFIX "" OUTPUT_NAME extract LIBRARY_OUTPUT_DIRECTORY ${SHN_PLUGIN_FOLDER})
+target_link_options(spatialhub_neural_extract PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--exclude-libs,ALL
+                    -Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/exports_extract.map)
+set_property(TARGET spatialhub_neural_extract APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/cmake/exports_extract.map)
 add_custom_command(
   OUTPUT ${SHN_PLUGIN_FOLDER}/models/index.conf
   COMMAND ${CMAKE_COMMAND} -E make_directory ${SHN_PLUGIN_FOLDER}/models
@@ -150,6 +160,11 @@ if(SHN_BUILD_TESTS)
   target_include_directories(viewer_test PRIVATE include ${Vulkan_INCLUDE_DIRS})
   target_compile_definitions(viewer_test PRIVATE VK_ENABLE_BETA_EXTENSIONS)
   target_link_libraries(viewer_test PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+  # (0.4.3) extract.so as SpatialHub calls it, by dlopen (tests/run_extract_test.sh runs it; no GPU)
+  add_executable(extract_test tests/extract_test.cpp)
+  target_include_directories(extract_test PRIVATE include)
+  target_link_libraries(extract_test PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(extract_test spatialhub_neural_extract neural_models)
   # a layer that only looks at what reaches the driver around the upscaler's evaluate (tests/spy_layer.cpp says how to
   # use it): build/spy/ is its folder, with its manifest
   add_library(shn_spy SHARED tests/spy_layer.cpp)

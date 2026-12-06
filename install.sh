@@ -17,7 +17,7 @@ to=$data/spatialhub/plugins/neural
 die() { printf 'SpatialHub Neural: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = --remove ]; then
-  rm -rf -- "$to/layer.so" "$to/viewer.so" "$to/neural-models" "$to/plugin.conf" "$to/nr" "$to/profiles" "$to/tools" "$to/install.sh" "$to/licenses"
+  rm -rf -- "$to/layer.so" "$to/viewer.so" "$to/neural-models" "$to/extract.so" "$to/plugin.conf" "$to/nr" "$to/profiles" "$to/tools" "$to/install.sh" "$to/licenses"
   rm -f -- "$to/models/index.conf"
   rmdir -- "$to/models" "$to/import" "$to" 2>/dev/null || true
   echo "SpatialHub Neural removed (your own models in $to/models, if any, stay)."
@@ -54,7 +54,7 @@ grep -q '^abi = 1$' "$pkg/plugin/plugin.conf" || die "this package is not for pl
 # each file under another name first, then renamed: a running game never maps half a file
 mkdir -p "$to"
 cp -f "$pkg/plugin/layer.so" "$to/layer.so.new" && mv -f "$to/layer.so.new" "$to/layer.so"
-for f in viewer.so neural-models; do
+for f in viewer.so neural-models extract.so; do
   [ -f "$pkg/plugin/$f" ] && cp -f "$pkg/plugin/$f" "$to/$f.new" && mv -f "$to/$f.new" "$to/$f"
 done
 cp -f "$pkg/plugin/plugin.conf" "$to/plugin.conf"

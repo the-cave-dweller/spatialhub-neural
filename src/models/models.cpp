@@ -29,8 +29,11 @@
        form leaves out (padding). Native storage is copied byte for byte; FP32 storage is rounded to the record's own type.
      - MLX-DLSS's LOGICAL weights (a .safetensors whose metadata says format = dlssnr-logical-v*, as Bambushu's «Neural
        Re-Detailer» fine-tune is published): its 649 tensors put back into their records (importLogical), matrices rounded to
-       E4M3, f16 and f32 fields copied.
-   A repacked nvngx_dlssnr.dll is not read: the inside of its weights resource is not documented.
+       E4M3, f16 and f32 fields copied. With no official extraction installed, the network's layout generated in code
+       (src/models/layout.h, all zero) is packed into instead: the same model byte for byte, since every byte the
+       official extraction would have given is padding, and zero (docs/MODELS.md).
+   The official extraction itself comes from the user's own nvngx_dlssnr.dll (`extract`, src/models/extract.cpp). A
+   repacked DLL is not imported as a model: it is extracted like the original, if it is one, and replaces it.
 
    Commands (one line of output per fact, `key = value`; exit status 0 when it went well):
      list                        the official extraction and every model, a blank line between them
@@ -41,7 +44,11 @@
      download <id> [--accept]    an entry of that list: fetched with curl from its author's own address, its SHA-256 checked,
                                  then imported. An entry that holds a derivative of NVIDIA's weights (`download = notice`) is
                                  fetched only with --accept: the panel passes it once the user has read its notice
-     layout                      the network's weight matrices as this program places them (for checking against a reference) */
+     layout                      the network's weight matrices as this program places them (for checking against a reference)
+     records                     the network's records as layout.h generates them: stage, offset, length, name
+     extract <dll> [--out DIR] [--replace] [--check]
+                                 the official extraction, from the user's own nvngx_dlssnr.dll, into the plugin's model/full
+                                 (or DIR); --check only says whether it can be. Then the DLL can be deleted */
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -64,7 +71,9 @@
 #include <string>
 #include <vector>
 
+#include "extract.h"
 #include "json.h"
+#include "layout.h"
 #include "sha256.h"
 
 namespace {
@@ -281,9 +290,9 @@ void sameShape(const Extraction &official, const Extraction &other) {
   }
 }
 /* the extraction `x` with its stage bytes as they are now, written as a new folder: a manifest of our own with the new SHA-256s */
-void writeExtraction(Extraction &x, const std::string &dir, const std::string &note) {
+void writeExtraction(Extraction &x, const std::string &dir, const std::string &note, const std::string &from = "the user's own official extraction") {
   makeDirs(dir + "/model");
-  std::string m = "{\n  \"source\": {\n    \"derived\": \"" + note + "\",\n    \"from\": \"the user's own official extraction\"\n  },\n";
+  std::string m = "{\n  \"source\": {\n    \"derived\": \"" + note + "\",\n    \"from\": \"" + from + "\"\n  },\n";
   m += "  \"network\": \"full\",\n  \"totals\": {\n    \"blockCount\": 71,\n    \"tensorCount\": " + std::to_string(x.records.size()) + "\n  },\n  \"stages\": [\n";
   for (size_t i = 0; i < x.stageFiles.size(); i++) {
     const auto &[id, file] = x.stageFiles[i];
@@ -547,7 +556,7 @@ std::string nameFrom(const std::string &path) {
 Extraction officialOrFail(bool withBytes) {
   const std::string dir = officialDir();
   if (dir.empty())
-    fail("the official extraction is not installed: a delta or a canonical model is made from it (extract it first, `tools/find-model.sh`)");
+    fail("the official extraction is not installed: a delta or a canonical model is made from it (extract it first: `neural-models extract nvngx_dlssnr.dll`)");
   return readExtraction(dir, withBytes);
 }
 
@@ -909,9 +918,29 @@ std::vector<Field> fieldsOf(const Record &r) {
 }  // namespace logical
 
 /* MLX-DLSS's logical weights (a fine-tune of the network for macOS, Bambushu's «Neural Re-Detailer»): every tensor put back */
+/* the network's layout with nothing in it (src/models/layout.h): what a model is packed into when there is no official
+   extraction. Every byte of it that a logical model does not fill is padding, zero in the official extraction too */
+Extraction templateExtraction() {
+  Extraction x;
+  x.dir = "(the network's layout)";
+  const std::vector<shn::layout::Record> rs = shn::layout::records();
+  for (const shn::layout::Stage &st : shn::layout::stages(rs)) {
+    x.stageFiles.push_back({st.id, st.id + ".e4m3"});
+    x.stages[st.id].assign(st.length, 0);
+  }
+  for (const shn::layout::Record &t : rs) {
+    Record r;
+    r.name = t.name, r.stage = t.stage, r.block = t.block, r.layer = t.layer, r.parameter = t.parameter, r.offset = t.offset, r.length = t.length;
+    x.byName[r.name] = x.records.size();
+    x.records.push_back(r);
+  }
+  return x;
+}
+
 Conf importLogical(const std::string &file, const std::string &into) {
   const SafeTensors s = readSafeTensors(file);
-  Extraction x = officialOrFail(true);
+  const bool official = !officialDir().empty();
+  Extraction x = official ? officialOrFail(true) : templateExtraction();
   std::vector<std::pair<const Record *, logical::Field>> all;
   for (const Record &r : x.records)
     for (logical::Field &f : logical::fieldsOf(r)) all.push_back({&r, std::move(f)});
@@ -951,10 +980,12 @@ Conf importLogical(const std::string &file, const std::string &into) {
       }
     }
   }
-  writeExtraction(x, into, "MLX-DLSS logical weights " + baseName(file) + " packed");
+  writeExtraction(x, into, "MLX-DLSS logical weights " + baseName(file) + " packed",
+                  official ? "the user's own official extraction" : "the network's layout, generated (no official extraction)");
   Conf c;
   c["format"] = "logical", c["nvidia_weights"] = "yes";
-  c["merged"] = std::to_string(all.size()) + " tensors, " + std::to_string(weights) + " E4M3 weights, " + std::to_string(changed) + " not the official ones";
+  c["merged"] = std::to_string(all.size()) + " tensors, " + std::to_string(weights) + " E4M3 weights" +
+                (official ? ", " + std::to_string(changed) + " not the official ones" : ", packed into the network's layout (no official extraction)");
   return c;
 }
 
@@ -1004,7 +1035,7 @@ int cmdImport(const std::vector<std::string> &args) {
       else if (isFile(dirName(path) + "/model_config.json")) c = importCanonical(path, dirName(path) + "/model_config.json", part);
       else fail("a .safetensors that is neither a DLSS-NR LoRA adapter, MLX-DLSS's logical weights nor a canonical model with its model_config.json beside it: its layout is not known here");
     } else if (isFile(path) && lower(baseName(path)).find(".dll") != std::string::npos) {
-      fail("a repacked nvngx_dlssnr.dll is not read here (the inside of its weights are not documented): ask its author for the canonical model or the adapter");
+      fail("a nvngx_dlssnr.dll is not a model to import: `neural-models extract " + path + "` makes the official extraction from it");
     } else {
       fail("nothing to import there: a folder with manifest.json, a canonical model folder, or a .safetensors adapter");
     }
@@ -1274,6 +1305,32 @@ int cmdDownload(const std::vector<std::string> &args) {
   return r;
 }
 
+int cmdRecords() {
+  for (const shn::layout::Record &r : shn::layout::records()) std::printf("%s %u %u %s\n", r.stage.c_str(), r.offset, r.length, r.name.c_str());
+  return 0;
+}
+
+int cmdExtract(const std::vector<std::string> &args) {
+  if (args.empty() || args[0].rfind("--", 0) == 0) fail("extract what? neural-models extract <nvngx_dlssnr.dll> [--out DIR] [--replace] [--check]");
+  std::string out;
+  bool replace = false, checkOnly = false;
+  for (size_t i = 1; i < args.size(); i++) {
+    if (args[i] == "--out" && i + 1 < args.size()) out = args[++i];
+    else if (args[i] == "--replace") replace = true;
+    else if (args[i] == "--check") checkOnly = true;
+    else fail("unknown option " + args[i]);
+  }
+  if (checkOnly) {
+    const shn::extract::Result r = shn::extract::check(args[0]);
+    std::printf("build = %s\nverified = %d\nsha256 = %s\n", r.build.c_str(), r.verified ? 1 : 0, r.sha256.c_str());
+    return 0;
+  }
+  const shn::extract::Result r = shn::extract::extract(args[0], out, replace);
+  std::printf("state = %s\nfolder = %s\nbuild = %s\nverified = %d\nbytes = %llu\n", r.state.c_str(), r.folder.c_str(), r.build.c_str(), r.verified ? 1 : 0,
+              (unsigned long long)r.bytes);
+  return 0;
+}
+
 int cmdLayout() {
   for (const Matrix &m : matrices())
     std::printf("%s %s %u %u %u %u %u %u\n", m.name.c_str(), m.record.c_str(), m.offset, m.k0, m.k1, m.n0, m.n1, m.N);
@@ -1285,7 +1342,8 @@ int cmdLayout() {
 int main(int argc, char **argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.empty()) {
-    std::fprintf(stderr, "usage: neural-models list | check NAME | import PATH [options] | remove NAME [--yes] | index | download ID [--accept] | layout\n");
+    std::fprintf(stderr, "usage: neural-models list | check NAME | import PATH [options] | remove NAME [--yes] | index | download ID [--accept] | layout | records\n"
+                         "                    | extract DLL [--out DIR] [--replace] [--check]\n");
     return 2;
   }
   const std::string cmd = args[0];
@@ -1307,6 +1365,8 @@ int main(int argc, char **argv) {
     if (cmd == "index") return cmdIndex();
     if (cmd == "download") return cmdDownload(args);
     if (cmd == "layout") return cmdLayout();
+    if (cmd == "records") return cmdRecords();
+    if (cmd == "extract") return cmdExtract(args);
     fail("unknown command «" + cmd + "»");
   } catch (const std::exception &e) {
     std::printf("error = %s\n", e.what());

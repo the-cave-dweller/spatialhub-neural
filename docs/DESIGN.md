@@ -854,8 +854,10 @@ plugin's own folder, SpatialHub's, Neural Forge's); else the user's `nvngx_dlssn
 Forge keeps the one it was given, the plugin's `import/` folder, the downloads folder) and, with Neural Forge's
 command line installed, extracted with its `extract-model`; else it says which file is needed and where to put it.
 Tested in a temporary home: nothing there (the instructions); the DLL in `Descargas` (extracted, 11 stage files,
-found on the next run). NOT BUILT: an extractor of our own for a computer without Neural Forge, and extracting by
-itself when the file appears. Nothing ships or downloads the DLL or the weights.
+found on the next run). Since 0.4.3 the extraction is the plugin's own (`neural-models extract`, and `extract.so` for
+SpatialHub; docs/MODELS.md, «The extractor»), byte for byte Neural Forge's, so Neural Forge is not needed; its command
+line is only the fallback of an install without `neural-models`. NOT BUILT: extracting by itself when the file appears
+(SpatialHub's side). Nothing ships or downloads the DLL or the weights.
 
 ### 13.8 Not done in this milestone
 
