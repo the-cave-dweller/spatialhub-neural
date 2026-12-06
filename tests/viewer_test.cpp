@@ -16,7 +16,7 @@
 
    Usage: viewer_test MODULE.so [--gpu INDEX|NAME] [--size WxH] [--image FILE.ppm] [--frames N] [--content desktop|video|game]
                       [--set "key = value"]... [--split 0..1] [--flow none|zero|shift] [--hdr] [--aside REASON]
-                      [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]... [--every]
+                      [--out FILE.ppm] [--expect edit|both|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]... [--every]
    --image is a binary PPM (P6, 8 bits); without it a picture is drawn here (blocks, ramps and a grid of fine lines).
    --flow shift moves the picture four pixels a frame and hands over the flow that says so, as Weft's last two channels.
    (0.4.0) --flow object hands over a flow where only a box right of the middle moves (the picture itself stays).
@@ -678,7 +678,9 @@ int main(int argc, char **argv) {
                 n[0], right, flowMode == "shift" ? " · the picture moved 4 pixels a frame" : "");
     if (bad) std::printf("viewer_test: FAILED: %ld values out of range\n", bad), status = 1;
     if (every) std::printf("viewer_test: specks (the edit past the capture's own range at an edge): on %ld frames, the most %ld on frame %d\n", holesFrames, holesWorst, holesAt);
-    if (n[0] && untouched != n[0] && flowMode != "shift") std::printf("viewer_test: FAILED: left of the compare line the picture is not as it came\n"), status = 1;
+    /* (0.4.2) --expect both: another model on the line's left (compare_model), so both sides are edited */
+    if (expect == "both" && n[0] && left <= 0.0) std::printf("viewer_test: FAILED: left of the compare line the other model changed nothing\n"), status = 1;
+    if (expect != "both" && n[0] && untouched != n[0] && flowMode != "shift") std::printf("viewer_test: FAILED: left of the compare line the picture is not as it came\n"), status = 1;
     if (n[1] && right <= 0.0) std::printf("viewer_test: FAILED: right of the compare line nothing changed\n"), status = 1;
     if (!status) std::printf("viewer_test: OK\n");
   }

@@ -50,6 +50,7 @@
 #include <string>
 #include <vector>
 
+#include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"                  /* (0.4.0) foveation steered by the head */
 #include "nr/network.h"
 #include "nr_blend_viewer_spv.h"   /* generated from shaders/nr_blend.comp with SHN_VIEWER */
@@ -115,9 +116,10 @@ struct Params {
   float gradeShadows, gradeContrast, gradeSaturation, gradeWarmth;   /* the grade after the style's (nr_post.comp); all zero: none */
   float motionLanes, displayReferred;
   float farMask, farSoft, hasDepth, stillHistory;
-  uint32_t keepOther;                     /* (0.3.0) always 0 here: one model at a time in the viewer */
+  uint32_t keepOther;                     /* (0.3.0) nr_post.comp leaves the other side of the line as it is: (0.4.2) the other side's model is there */
   float cacheLow, cacheHigh;              /* (0.3.0) the edit cache's test (nr_cache.comp) */
   uint32_t cacheSlot;
+  float cropLo, cropSpan;                 /* (0.4.2) the compare's crop of the grid (src/compare.h); 0 and 1: all of it */
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
 };
 
@@ -149,6 +151,11 @@ struct Settings {
         passStructure[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passSkin[kPasses] = {kAsFirst, kAsFirst, kAsFirst};
   int passStyle[kPasses] = {-1, -1, -1};
   std::string model = "official";
+  /* (0.4.2) two models or two looks on the preview's line (compare.h): the other side's model, its look's `vs.` lines, the name
+     SpatialHub gives it, the sides swapped; how that model was trained, and why it cannot run (empty: it can) */
+  std::string compareModel, compareLook, compareTraining, compareOff;
+  cmp::Lines vsLines;
+  bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
   fovea::Options fov;   /* (0.4.0) foveation, steered by the head (src/fovea.h) */
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
 };
@@ -177,6 +184,7 @@ struct NetSets {
   int carried = 0;
   uint64_t lastFrame = 0;
   double lastAt = 0.0;
+  uint32_t lastCrop = 0;  /* (0.4.2) where the compare's crop started when the history was written */
   fovea::Zone lastZone;  /* (0.4.0) the warp the history was written with (off: none) */
 };
 struct Work {
@@ -248,6 +256,8 @@ struct Module {
   /* (0.4.0) foveation: the centre steered by the head, and what the last frame ran */
   fovea::Steer steer;
   fovea::Zone fovZone;
+  cmp::Sides sides;                    /* (0.4.2) the compare's crops as the line goes, and the last frame's widths */
+  uint32_t compareWidths[2] = {0, 0};
   VkPipeline saliencyPipeline = VK_NULL_HANDLE;
   Buffer saliency;   /* where the picture moves, 32x18 cells (shaders/fov_saliency.comp), read on the host */
   bool fovActive = false, fovStoodDown = false;
@@ -736,6 +746,11 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
     else if (k == "model" && !v.empty()) s.model = v;
+    else if (k == "compare_model" || k == "vs.model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
+    else if (k == "compare_look") s.compareLook = v;
+    else if (k == "compare_swap") s.compareSwap = yes(v);
+    else if (k == "compare_crop") s.compareCrop = yes(v);
+    else if (k.size() > 3 && k.compare(0, 3, "vs.") == 0) s.vsLines.push_back({k.substr(3), v});
     else if (fovea::parse(k, v, s.fov)) {}
     else if (k == "aside") s.aside = v;
     /* (0.3.1) the passes, with the layer module's keys, ranges and meaning (plugin.cpp) */
@@ -758,6 +773,14 @@ void configure(void *self, uint32_t content, const char *text) {
     }
   }
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
+  /* (0.4.2) a look and no other model: the page's model with that look. A model that is not there leaves the line as it was */
+  if (!s.vsLines.empty() && s.compareModel.empty()) s.compareModel = s.model;
+  if (!s.compareModel.empty()) {
+    std::string why;
+    const nrnet::Where where = nrnet::find(&why, s.compareModel);
+    s.compareTraining = where.training;
+    if (where.model.empty()) s.compareOff = why, m->log("%s: the compare model «%s» cannot run: %s", kContentNames[content], s.compareModel.c_str(), why.c_str());
+  }
   m->settings[content] = s;
   m->forceRun = true;
   if (m->net) m->net->retry();   /* a build that failed is tried again with the new settings, not 30 s later */
@@ -827,6 +850,22 @@ nrnet::Network *networkOf(Module *m, const std::string &name) {
   return m->net.get();
 }
 
+/* (0.4.2) a page's look as compare.h has it, and put over a copy of its settings (the other side's run) */
+cmp::Look lookOf(const Settings &s) {
+  cmp::Look l;
+  l.preset = s.strengthPreset, l.style = s.style;
+  l.intensity = s.intensity, l.localTone = s.localTone, l.localStructure = s.localStructure, l.skinStructure = s.skinStructure;
+  l.gradeShadows = s.gradeShadows, l.gradeContrast = s.gradeContrast, l.gradeSaturation = s.gradeSaturation, l.gradeWarmth = s.gradeWarmth;
+  l.colorStrength = s.colorStrength, l.exposure = s.exposure, l.autoMask = s.autoMask;
+  return l;
+}
+void wearLook(Settings &s, const cmp::Look &l) {
+  s.strengthPreset = l.preset, s.style = l.style;
+  s.intensity = l.intensity, s.localTone = l.localTone, s.localStructure = l.localStructure, s.skinStructure = l.skinStructure;
+  s.gradeShadows = l.gradeShadows, s.gradeContrast = l.gradeContrast, s.gradeSaturation = l.gradeSaturation, s.gradeWarmth = l.gradeWarmth;
+  s.colorStrength = l.colorStrength, s.exposure = l.exposure, s.autoMask = l.autoMask;
+}
+
 uint32_t record(void *self, const ShvFrame *f) {
   Module *m = (Module *)self;
   if (!f || f->struct_size < sizeof(ShvFrame) || f->content >= SHV_CONTENT_COUNT || f->color.image == VK_NULL_HANDLE || f->out.image == VK_NULL_HANDLE)
@@ -866,6 +905,13 @@ uint32_t record(void *self, const ShvFrame *f) {
      frame is shown as it came */
   const int passes = s.passes;
   nrnet::Entry *entries[kPasses] = {};
+  /* (0.4.2) the other side of the line: another model, or the same one with another look, each on its side only (compare.h).
+     The page's edit is right of the line, unless the sides are swapped */
+  const bool comparing = f->compare_split >= 0.0f && !s.compareModel.empty() && s.compareOff.empty() && (s.compareModel != s.model || !s.vsLines.empty());
+  const int mineSide = s.compareSwap ? 0 : 1;
+  nrnet::Entry *against[kPasses] = {};
+  cmp::Crop crops[2][kPasses] = {};
+  uint32_t grids[kPasses] = {};
   /* (0.4.0) foveation: this frame's zones, and whether they save enough to be worth it (5 % of the pixels at least) */
   bool fovNow = false;
   if (s.fov.on) {
@@ -885,7 +931,20 @@ uint32_t record(void *self, const ShvFrame *f) {
       vw = fovea::gridSize(vw, m->steer.centred.x, s.fov.contour), vh = fovea::gridSize(vh, m->steer.centred.y, s.fov.contour);
       if (k == 0) m->fovShare = (float)((double)vw * vh / ((double)m->fovUniform[0] * m->fovUniform[1]));
     }
-    entries[k] = net->want(vw, vh, s.chain ? 1 : 0, m->queueFamily);
+    grids[k] = vw;
+    crops[0][k] = crops[1][k] = cmp::Crop{vw, 0};
+    if (comparing && !fovNow && s.compareCrop) {
+      if (k == 0) m->sides.update(std::min(1.0f, f->compare_split), now());
+      crops[0][k] = cmp::cropOf(vw, m->sides.span[mineSide], mineSide), crops[1][k] = cmp::cropOf(vw, m->sides.span[1 - mineSide], 1 - mineSide);
+    }
+    entries[k] = net->want(crops[0][k].width, vh, s.chain ? 1 : 0, m->queueFamily);
+    if (entries[k] && comparing) {
+      against[k] = net->want(crops[1][k].width, vh, s.chain ? 1 : 0, m->queueFamily, s.compareModel);
+      /* the other model cannot be had: the line goes on against the picture as it came. Else both sides ready, or neither */
+      if (!against[k] && (net->busy() || !net->failedFor(s.compareModel))) entries[k] = nullptr;
+    }
+    if (entries[k] && crops[0][k].width != vw) entries[k]->linger = cmp::kLinger;
+    if (against[k] && crops[1][k].width != vw) against[k]->linger = cmp::kLinger;
     if (!entries[k]) {
       if (net->failed()) sayNetwork(m, net->failure());
       else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
@@ -914,21 +973,34 @@ uint32_t record(void *self, const ShvFrame *f) {
   if (!w) return SHV_RECORD_NOTHING;
   /* every pass's sets made first, then found: making one may move the others (a vector) */
   NetSets *sets[kPasses] = {};
+  bool againstAll = comparing;
+  for (int k = 0; k < passes; k++) againstAll = againstAll && against[k];
+  NetSets *setsVs[kPasses] = {};
   for (int k = 0; k < passes; k++)
-    if (!netSetsFor(m, w, entries[k], k, caching)) return SHV_RECORD_NOTHING;
-  for (int k = 0; k < passes; k++) sets[k] = netSetsFor(m, w, entries[k], k, caching);
+    if (!netSetsFor(m, w, entries[k], k, caching) || (againstAll && !netSetsFor(m, w, against[k], kPasses + k, false))) return SHV_RECORD_NOTHING;
+  for (int k = 0; k < passes; k++) sets[k] = netSetsFor(m, w, entries[k], k, caching), setsVs[k] = againstAll ? netSetsFor(m, w, against[k], kPasses + k, false) : nullptr;
+  m->compareWidths[0] = againstAll ? crops[0][0].width : 0, m->compareWidths[1] = againstAll ? crops[1][0].width : 0;
 
   /* the history: what kind each pass can have. A single-frame model was trained without one */
   const bool temporal = m->netTraining != "single-frame";
   int history[kPasses] = {kNoHistory, kNoHistory, kNoHistory};
   for (int k = 0; k < passes; k++) {
-    const bool follows = !sets[k]->fresh && f->frame > sets[k]->lastFrame && !(f->flags & SHV_FRAME_RESET);
+    const bool follows = !sets[k]->fresh && f->frame > sets[k]->lastFrame && !(f->flags & SHV_FRAME_RESET) && sets[k]->lastCrop == crops[0][k].offset;
     /* (0.4.0) measuring only: as FoveatedDLSS5, a moved centre starts the history again */
     const bool moved = s.fov.resetOnMove && fovNow && sets[k]->lastZone.on &&
                        (std::fabs(sets[k]->lastZone.x.c - m->fovZone.x.c) > 1e-5f || std::fabs(sets[k]->lastZone.y.c - m->fovZone.y.c) > 1e-5f);
     if (temporal && follows && !moved && s.history != kNoHistory) {
       if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history[k] = kFlowHistory;
       else if (s.history == kStillHistory) history[k] = kStillHistory;
+    }
+  }
+  /* (0.4.2) the other side's history, by the same rules with its own sets, crop and model */
+  int historyVs[kPasses] = {kNoHistory, kNoHistory, kNoHistory};
+  for (int k = 0; againstAll && k < passes; k++) {
+    const bool follows = !setsVs[k]->fresh && f->frame > setsVs[k]->lastFrame && !(f->flags & SHV_FRAME_RESET) && setsVs[k]->lastCrop == crops[1][k].offset;
+    if (s.compareTraining != "single-frame" && follows && s.history != kNoHistory) {
+      if (flowGiven && (f->flags & SHV_FRAME_FLOW)) historyVs[k] = kFlowHistory;
+      else if (s.history == kStillHistory) historyVs[k] = kStillHistory;
     }
   }
   const bool hdr = (f->flags & SHV_FRAME_HDR) != 0;
@@ -938,7 +1010,10 @@ uint32_t record(void *self, const ShvFrame *f) {
                                 shape.extent.height, (int)shape.format, hdr ? "HDR through the game's proxy" : "display-referred (its own proxy)", e->width, e->height,
                                 passes > 1 ? ", then again on its own answer" : "", flowGiven ? "given" : "none", depthGiven ? "given" : "none");
   w->usedTick = m->ticks + 1, w->usedAt = t;
-  for (int k = 0; k < passes; k++) entries[k]->usedFrame = m->ticks + 1, entries[k]->usedAt = t;
+  for (int k = 0; k < passes; k++) {
+    entries[k]->usedFrame = m->ticks + 1, entries[k]->usedAt = t;
+    if (againstAll) against[k]->usedFrame = m->ticks + 1, against[k]->usedAt = t;
+  }
   m->sourceSize[0] = shape.extent.width, m->sourceSize[1] = shape.extent.height, m->netSize[0] = e->width, m->netSize[1] = e->height;
   m->historyNow = history[0];
 
@@ -974,7 +1049,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   params.depthSize[0] = (int32_t)shape.depthExtent.width, params.depthSize[1] = (int32_t)shape.depthExtent.height;
   params.strength = std::min(1.0f, s.intensity);
   /* no line: it is at the left edge with the edit on its right, which is the whole picture */
-  params.split = f->compare_split >= 0.0f ? std::min(1.0f, f->compare_split) : 0.0f, params.side = 1.0f;
+  params.split = f->compare_split >= 0.0f ? std::min(1.0f, f->compare_split) : 0.0f, params.side = f->compare_split >= 0.0f ? (float)mineSide : 1.0f;
   params.white = 1.0f;
   params.autoMask = s.autoMask ? 1.0f : 0.0f;
   params.paperWhite = hdr ? (f->paper_white > 0.0f ? f->paper_white : 1.0f) / s.exposure : 1.0f;
@@ -987,9 +1062,35 @@ uint32_t record(void *self, const ShvFrame *f) {
   params.cacheLow = s.cacheLow, params.cacheHigh = s.cacheHigh, params.cacheSlot = slot;
   (history[0] != kNoHistory ? m->withHistory : m->withoutHistory)++;
   if (carry) m->vk.CmdFillBuffer(cb, m->counters.buffer, slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t), 0);
-  for (int k = 0; k < passes; k++) {
+  /* (0.4.2) with the other side's model: the page's passes, then the other's over the other side of the line. In the second
+     run the names below are that side's own (its settings with its look, its entries, sets and history), so the passes' code is
+     the same for both; it never carries an edit, and its time is in the whole record's */
+  Settings vsSettings;
+  if (againstAll) vsSettings = s, wearLook(vsSettings, cmp::over(lookOf(s), s.vsLines));
+  const Settings &pageSettings = s;
+  nrnet::Entry *const *pageEntries = entries;
+  NetSets *const *pageSets = sets;
+  const int *pageHistory = history;
+  const bool pageCarry = carry, pageCaching = caching;
+  for (int step = 0; step < passes * (againstAll ? 2 : 1); step++) {
+    const int run = step / passes, k = step % passes;
+    const Settings &s = run ? vsSettings : pageSettings;
+    nrnet::Entry *const *entries = run ? against : pageEntries;
+    NetSets *const *sets = run ? setsVs : pageSets;
+    const int *history = run ? historyVs : pageHistory;
+    const bool carry = pageCarry && !run, caching = pageCaching && !run;
+    const cmp::Crop &crop = crops[run][k];
     nrnet::Entry *pe = entries[k];
     NetSets *n = sets[k];
+    if (run && k == 0) {
+      /* the other side starts again from the picture as it came, and leaves this side as the page's passes wrote it */
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+      transfer(m, cb, f->color.image, layoutOf(f->color), f->color.format, shape.extent, w->in.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent);
+      params.side = 1.0f - params.side, params.keepOther = 1;
+      params.autoMask = s.autoMask ? 1.0f : 0.0f, params.colorStrength = s.colorStrength, params.blendScale = pe->blendScale;
+      params.paperWhite = hdr ? (f->paper_white > 0.0f ? f->paper_white : 1.0f) / s.exposure : 1.0f;
+    }
+    params.cropLo = (float)((double)crop.offset / grids[k]), params.cropSpan = (float)((double)crop.width / grids[k]);
     if (k > 0) {
       /* (0.3.1) the next pass reads what this one wrote; the parameters' buffer is written again once the last pass has read it */
       sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -1011,7 +1112,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     const bool last = k == passes - 1;
     params.gradeShadows = last ? s.gradeShadows : 0.0f, params.gradeContrast = last ? s.gradeContrast : 0.0f;
     params.gradeSaturation = last ? s.gradeSaturation : 0.0f, params.gradeWarmth = last ? s.gradeWarmth : 0.0f;
-    params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height || m->fovActive ? 1u : 0u;
+    params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height || m->fovActive || crop.width != grids[k] ? 1u : 0u;
     params.historyValid = history[k] != kNoHistory ? 1u : 0u;
     params.stillHistory = history[k] == kStillHistory ? 1.0f : 0.0f;
     /* (0.4.0) the warp, and the one the history was written with: a moved centre keeps the history (nr_frame.glsl) */
@@ -1031,7 +1132,7 @@ uint32_t record(void *self, const ShvFrame *f) {
       n->fresh = false;
     }
     sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
-    if (k == 0) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
+    if (k == 0 && !run) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
     if (carry) {
       /* the last answer's edit, carried along the flow to this frame: the next frame's history too */
       m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->cachePipeline);
@@ -1062,8 +1163,8 @@ uint32_t record(void *self, const ShvFrame *f) {
       m->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
       sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     }
-    n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t;
-    m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
+    n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t, n->lastCrop = crop.offset;
+    if (!run) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
   }
   /* the passes that did not run have their stamps too, all of them right after the last that did */
   for (int k = passes; k < kPasses; k++) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
@@ -1102,6 +1203,10 @@ void writeStatus(Module *m, bool closing) {
     const size_t used = std::strlen(each);
     snprintf(each + used, sizeof each - used, "%s%.3f", k ? "," : "", m->passLast[k]);
   }
+  /* (0.4.2) what the preview's line divides: the page's side, the other side's model and name, and both crops' widths (0: none) */
+  char compared[400];
+  snprintf(compared, sizeof compared, "compare_model = %s\ncompare_look = %s\ncompare_side = %s\ncompare_widths = %u %u\n", s.compareModel.c_str(),
+           s.compareLook.c_str(), s.compareSwap ? "left" : "right", m->compareWidths[0], m->compareWidths[1]);
   char text[2400];
   /* everything but the two ages, which change by themselves: the file is written at once when any of this changes */
   const int n = snprintf(text, sizeof text,
@@ -1123,6 +1228,7 @@ void writeStatus(Module *m, bool closing) {
   FILE *out = fopen(tmp, "w");
   if (!out) return;
   fputs(text, out);
+  fputs(compared, out);
   fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
   fprintf(out, "model_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n", s.modelInterval, m->cachedFrames, m->cacheLast, m->droppedLast);
   /* (0.4.0) foveation: here, with the ages, because its centre moves by itself */

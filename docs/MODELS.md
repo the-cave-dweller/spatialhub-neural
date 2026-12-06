@@ -37,6 +37,12 @@ model's edit is on the other side of the line instead of the picture as it came,
 same frame; both run while the line is there. A name that is not installed, or is refused, leaves the frames untouched
 and the status file says why (`model_reason`); no name falls back to another model.
 
+(0.4.2) The compare is in the viewer's sections too, and each model now runs only on its side of the line (`src/compare.h`):
+a crop of the grid by eighths of its width, plus a margin past the line, so the two cost about 1.25 of one model at the
+middle instead of 2. `compare_swap = 1` puts each model on the other side; `compare_look = <name>` and `vs.<key>` lines
+(`vs.preset`, `vs.style`, `vs.intensity`, `vs.grade_*`…) give the other side a look of its own, over the page's, so two
+looks of one model can be compared too. Each side keeps its own history. `compare_crop = 0` runs both whole (to measure).
+
 Several models live on one network (`nrnet::Network`): they share the kernels, each has its weights on the card
 (286 MiB), and a model no graph has used for 600 frames and 5 seconds is freed.
 

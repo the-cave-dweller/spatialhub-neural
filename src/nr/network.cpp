@@ -254,6 +254,11 @@ void Network::retry() {
   if (!failedForGood_) failedAt_ = 0.0;
 }
 
+bool Network::failedFor(const std::string &model) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return failedAt_ > 0.0 && failedModel_ == model;
+}
+
 std::string Network::failure() {
   std::lock_guard<std::mutex> lock(mutex_);
   return failure_;
@@ -317,7 +322,7 @@ void Network::present(uint64_t frame, bool uploadsRan) {
   const double t = now();
   for (size_t i = 0; i < entries_.size();) {
     Entry *e = entries_[i].get();
-    if (e->usedFrame && frame > e->usedFrame + 600 && t - e->usedAt > 5.0 && (entries_.size() > 1 || e->model != model_)) {
+    if (e->usedFrame && frame > e->usedFrame + (e->linger < 5.0 ? 30 : 600) && t - e->usedAt > e->linger && (entries_.size() > 1 || e->model != model_)) {
       log("the network's %ux%u graph was not used for a while: freed", e->width, e->height);
       delete (nr::Graph *)e->graph;
       nrhost::freeTape(e->tape);
