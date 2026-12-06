@@ -1077,6 +1077,16 @@ checked as a function of what its status says.
 - **Videos: one run per source frame.** MEASURED in the real viewer: a 24 frame source with Weft filling a 60 Hz screen:
   281 runs in 11.7 seconds, 24 a second, and the generated frames carry the edit.
 - **`model_resolution`**: the network on a part of the picture, its edit enlarged over the whole of it, as in a game.
+  (0.3.2) In the viewer the edit is enlarged JOINT-BILATERALLY: each of the four network pixels counts as much as what it
+  saw is like the pixel being written (a Gaussian of 0.08 in display code values), and where none of them is alike the
+  pixel keeps less of the edit. A desktop has detail below the network's grid at 0.333 (a button's edge, a 1-px line, a
+  glyph): the network saw a blend of both sides there, and its edit put on a pixel that is all one side overshot it, a
+  dark rim outside a bright button or a bright dash on a line, which flickered on the frames the network ran (every
+  third with the edit cache). MEASURED with `viewer_test --every` on a capture of a real 4K desktop at 0.333: specks
+  (a pixel at an edge taken more than 16 past the capture's own 7x7 range) 11619 → 6506, fewer than the network makes
+  at full size (7229); on a moving picture 6000-14700 a frame, peaking on the network's frames → 4100-5100, steady; mean
+  change 5.77 → 5.67 of 255. A network answer that is not a finite number is the proxy, and does not enter the history.
+  The layer's module (games) keeps the plain bilinear edit.
 - The edit cache with the viewer's flow (`model_interval`): BUILT since, section 16. NOT BUILT: a run on the changed region alone (per window, or the damage rounded up to the network's field); the
   VRAM guard.
 

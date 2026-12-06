@@ -56,7 +56,7 @@
 #include "presets.h"
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 
-#define SHN_VERSION_TEXT "0.3.1"
+#define SHN_VERSION_TEXT "0.3.2"
 
 namespace {
 

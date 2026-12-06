@@ -27,6 +27,9 @@ adapter merged onto your own extraction, a fine-tune, compared with the official
 in a game), each at its own size and with its own history; its status file says each pass's time (`pass_each_ms`).
 Section 14.14 of the design.
 
+**In 0.3.2:** no more specks on a desktop at a small network size: the viewer enlarges the edit joint-bilaterally, so a
+button's edge, a thin line or a small glyph no longer gets a dark rim or a bright dash that flickers (section 14.9).
+
 - The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
   changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is

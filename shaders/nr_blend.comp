@@ -23,7 +23,14 @@ void main() {
   vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
   vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
   vec2 was = previousUv(q);
+#ifdef SHN_VIEWER
+  /* an answer that is not a finite number (FP8 out of range) is no answer: the proxy, and no history that would carry it on */
+  bool finite = !any(isnan(h)) && !any(isinf(h)) && !isnan(head[at + 3u]) && !isinf(head[at + 3u]);
+  if (!finite) neural = proxyCode;
+  if (finite && hasHistory(was)) {
+#else
   if (hasHistory(was)) {
+#endif
     float scale = clamp(p.blendScale, 0.0, 1.0);
     float weight = clamp((1.0 / (1.0 + exp2(head[at + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
     neural = fma(vec3(weight), historySample(was) - neural, neural);

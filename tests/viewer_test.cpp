@@ -16,13 +16,16 @@
 
    Usage: viewer_test MODULE.so [--gpu INDEX|NAME] [--size WxH] [--image FILE.ppm] [--frames N] [--content desktop|video|game]
                       [--set "key = value"]... [--split 0..1] [--flow none|zero|shift] [--hdr] [--aside REASON]
-                      [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]...
+                      [--out FILE.ppm] [--expect edit|nothing|refusal] [--state DIR] [--quiet] [--then N "key = value"]... [--every]
    --image is a binary PPM (P6, 8 bits); without it a picture is drawn here (blocks, ramps and a grid of fine lines).
    --flow shift moves the picture four pixels a frame and hands over the flow that says so, as Weft's last two channels.
    --set lines are the content's settings, as the viewer would hand them; `enabled = 1` comes first by itself.
    --then N "key = value": after the N-th frame offered the line is added to the settings and they are handed over again, as
    the panel does when the user changes one (a size, off and on). Every frame must come back from the card within 5 s, or
-   the run fails as a freeze. */
+   the run fails as a freeze.
+   --every reads back every edited frame (an 8-bit capture) and counts specks, a measure and not a check (the network's own
+   sharpening makes a few at full size): a pixel at an edge of the capture that the edit takes more than 16 past
+   the darkest or brightest of the capture around it (7x7), as a dark rim outside a bright button or a bright dash on a line. */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -199,7 +202,7 @@ int main(int argc, char **argv) {
   uint32_t width = 1920, height = 1080;
   int frames = 30;
   float split = 0.5f;
-  bool hdr = false;
+  bool hdr = false, every = false;
   std::vector<std::pair<int, std::string>> later;   /* --then */
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -218,6 +221,7 @@ int main(int argc, char **argv) {
     else if (a == "--expect") expect = next();
     else if (a == "--state") stateDir = next();
     else if (a == "--quiet") g_quiet = true;
+    else if (a == "--every") every = true;
     else if (a == "--then") {
       const int at = std::atoi(next());
       later.emplace_back(at, std::string(next()) + "\n");
@@ -432,6 +436,8 @@ int main(int argc, char **argv) {
   int edited = 0, offered = 0;
   double sum = 0.0, lowest = 1e9, highest = 0.0;
   std::vector<double> times;
+  long holesWorst = 0, holesFrames = 0;   /* --every */
+  int holesAt = 0;
   const double started = now();
   const double patience = expect == "edit" ? 180.0 : 6.0;
   while (edited < frames && now() - started < patience) {
@@ -466,6 +472,67 @@ int main(int argc, char **argv) {
       const double ms = (double)(v[1] - v[0]) * pp.limits.timestampPeriod * 1e-6;
       /* the first one carries the weights' upload: not a frame's cost */
       if (++edited > 1) sum += ms, lowest = std::min(lowest, ms), highest = std::max(highest, ms), times.push_back(ms);
+      if (every && !hdr) {
+        /* every edited frame read back, its specks counted */
+        begin();
+        layout(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {width, height, 1};
+        vkCmdCopyImageToBuffer(cb, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, down.buffer, 1, &r);
+        layout(cb, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        submit();
+        long holes = 0;
+        uint32_t x0 = width, y0 = height, x1 = 0, y1 = 0;
+        /* the mapped memory is read once, in order: it may be uncached */
+        static std::vector<uint8_t> gotAll, wasAll;
+        gotAll.resize((size_t)width * height * 4), wasAll.resize((size_t)width * height * 4);
+        std::memcpy(gotAll.data(), down.mapped, gotAll.size()), std::memcpy(wasAll.data(), up.mapped, wasAll.size());
+        /* the capture's range around each pixel (7x7, per channel; min and max separably): a speck is an edit that
+           overshoots that range by more than 16 where the capture has an edge (a range of 64 or more). A flat area the
+           look darkens or brightens as a whole is not one; a dark rim outside a bright button, or a bright dash on a
+           thin line, is */
+        const int reach = 3;
+        static std::vector<uint8_t> lowRow, highRow;
+        lowRow.resize(wasAll.size()), highRow.resize(wasAll.size());
+        for (uint32_t y = 0; y < height; y++)
+          for (uint32_t x = 0; x < width; x++)
+            for (int c = 0; c < 3; c++) {
+              uint8_t lo = 255, hi = 0;
+              for (int dx = -reach; dx <= reach; dx++) {
+                const int xx = std::min((int)width - 1, std::max(0, (int)x + dx));
+                const uint8_t v = wasAll[((size_t)y * width + (size_t)xx) * 4 + (size_t)c];
+                lo = std::min(lo, v), hi = std::max(hi, v);
+              }
+              lowRow[((size_t)y * width + x) * 4 + (size_t)c] = lo, highRow[((size_t)y * width + x) * 4 + (size_t)c] = hi;
+            }
+        for (uint32_t y = 0; y < height; y++)
+          for (uint32_t x = 0; x < width; x++) {
+            const size_t i = ((size_t)y * width + x) * 4;
+            bool speck = false;
+            for (int c = 0; c < 3 && !speck; c++) {
+              int lo = 255, hi = 0;
+              for (int dy = -reach; dy <= reach; dy++) {
+                const int yy = std::min((int)height - 1, std::max(0, (int)y + dy));
+                const size_t j = ((size_t)yy * width + x) * 4 + (size_t)c;
+                lo = std::min(lo, (int)lowRow[j]), hi = std::max(hi, (int)highRow[j]);
+              }
+              const int v = gotAll[i + (size_t)c];
+              speck = hi - lo >= 64 && (v < lo - 16 || v > hi + 16);
+            }
+            if (speck) holes++, x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+          }
+        if (holes) {
+          holesFrames++;
+          std::printf("viewer_test: frame %d: %ld specks (the edit past the capture's own range at an edge), in (%u,%u)-(%u,%u)\n", offered, holes, x0, y0, x1, y1);
+          if (holes > holesWorst && !outPath.empty()) {
+            std::vector<uint8_t> rgb((size_t)width * height * 3);
+            for (size_t k = 0; k < (size_t)width * height; k++)
+              for (int c = 0; c < 3; c++) rgb[k * 3 + (size_t)c] = ((const uint8_t *)down.mapped)[k * 4 + (size_t)(2 - c)];
+            writePpm(outPath + ".worst.ppm", rgb, width, height);
+          }
+          if (holes > holesWorst) holesWorst = holes, holesAt = offered;
+        }
+      }
     } else {
       usleep(20000);
     }
@@ -526,6 +593,7 @@ int main(int argc, char **argv) {
     std::printf("viewer_test: mean change %s: left of the line %.4f (%ld of %ld pixels untouched), right of it %.4f%s\n", hdr ? "(scene values)" : "(of 255)", left, untouched,
                 n[0], right, flowMode == "shift" ? " · the picture moved 4 pixels a frame" : "");
     if (bad) std::printf("viewer_test: FAILED: %ld values out of range\n", bad), status = 1;
+    if (every) std::printf("viewer_test: specks (the edit past the capture's own range at an edge): on %ld frames, the most %ld on frame %d\n", holesFrames, holesWorst, holesAt);
     if (n[0] && untouched != n[0] && flowMode != "shift") std::printf("viewer_test: FAILED: left of the compare line the picture is not as it came\n"), status = 1;
     if (n[1] && right <= 0.0) std::printf("viewer_test: FAILED: right of the compare line nothing changed\n"), status = 1;
     if (!status) std::printf("viewer_test: OK\n");

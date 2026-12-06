@@ -146,9 +146,17 @@ vec3 nrGrade(vec3 code) {
   return clamp(color, vec3(0.0), vec3(1.0));
 }
 
-/* the network's answer at one of its pixels, as a display code value, with the style, the grade and the intensity on it */
+/* enlarging the edit (model_resolution below one): how far, in display code values, what the network saw at one of its
+   pixels may be from this pixel before that pixel's edit stops counting (a Gaussian of this width), and how much of the
+   four pixels' weight must be left for the whole edit to be kept */
+const float kEditLikeness = 0.08;
+const float kEditTrust = 0.25;
+
+/* the network's answer at one of its pixels, as a display code value, with the style, the grade and the intensity on it.
+   An answer that is not a finite number (the network's FP8 out of range, carried in the history) is the proxy: no edit */
 vec3 publishedAt(ivec2 q, vec3 proxyCode) {
   vec3 kept = texelFetch(uHistory, q, 0).rgb;
+  if (any(isnan(kept)) || any(isinf(kept))) return proxyCode;
   bool graded = hasGrade();
   bool stylized = p.style != 0.0;
   if (!stylized && !graded && p.intensity == 1.0) return kept;
@@ -180,19 +188,34 @@ void main() {
   if (p.scaled == 0u) {
     published = publishedAt(xy, proxyCode);
   } else {
-    /* the edit at the network's four pixels around this one, enlarged; each on the proxy the network saw there */
+    /* the edit at the network's four pixels around this one, enlarged; each on the proxy the network saw there.
+       Joint bilateral: a network pixel counts as much as what it saw is like this pixel. On a button's edge, a 1-px line
+       or a small glyph the network saw a blend of both sides (the detail is below its grid), and its edit there, put on
+       a pixel that is all one side, overshot it: a dark rim outside a bright button, a bright dash on a dark line. Such a
+       pixel takes the edit of the neighbours that saw something like it, and where none did it keeps less of the edit.
+       In the viewer's module only (a desktop's text and buttons); the layer's keeps the plain bilinear edit */
     vec2 valid = vec2(p.validWidth, p.validHeight);
     vec2 at = (vec2(xy) + 0.5) / vec2(p.size) * valid - 0.5;
     ivec2 q0 = ivec2(floor(at));
     vec2 f = at - vec2(q0);
     vec3 edit = vec3(0.0);
+    float weights = 0.0;
     for (int j = 0; j < 2; j++)
       for (int i = 0; i < 2; i++) {
         ivec2 q = clamp(q0 + ivec2(i, j), ivec2(0), ivec2(valid) - 1);
         vec3 there = proxyOf(sceneAt(q));
+        vec3 gap = abs(there - proxyCode);
+        float like = max(gap.r, max(gap.g, gap.b)) * (1.0 / kEditLikeness);
         float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+#ifdef SHN_VIEWER
+        w *= exp(-like * like);
+#endif
         edit += w * (publishedAt(q, there) - there);
+        weights += w;
       }
+#ifdef SHN_VIEWER
+    edit = weights > 1e-4 ? edit / weights * smoothstep(0.0, kEditTrust, weights) : vec3(0.0);
+#endif
     published = clamp(proxyCode + edit, vec3(0.0), vec3(1.0));
   }
 #ifdef SHN_VIEWER
