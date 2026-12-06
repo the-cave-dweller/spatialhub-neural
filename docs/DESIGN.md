@@ -7,10 +7,12 @@ own command buffer right before DLSS's kernels. This project puts a neural rende
 colour DLSS is about to read ("before DLSS"), and on what it has just written ("after DLSS"). It is an optional plugin;
 SpatialHub runs the same without it.
 
-Status: milestone 2. The network runs in the hold, before the upscaler (and after it), on the user's own extracted model,
-with its history, up to three passes, each at its own size, and a placement that moves by itself. It runs in a game next
-to Neural Forge, with one of the two acting and a switch between them while the game runs. Section 13 is what was built
-and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as written except where marked.
+Status: milestone 2, and the viewer's module. The network runs in the hold, before the upscaler (and after it), on the
+user's own extracted model, with its history, up to three passes, each at its own size, and a placement that moves by
+itself. It runs in a game next to Neural Forge, with one of the two acting and a switch between them while the game runs.
+Section 13 is what was built and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from, kept as
+written except where marked. Since 0.3.0 the plugin has a second module, `viewer.so`, which runs the same network in
+SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that.
 
 ## 1. The two halves
 
@@ -20,8 +22,10 @@ and measured for it on 6 Dec 2026; sections 1 to 12 are the design it grew from,
 | | `capa/neural_hook.h` (inside `capa/spatialhub_layer.cpp`) | Finds DLSS's evaluate, calls the plugin, puts the game's compute state back. |
 | | `src/neural_plugin_ctl.h`, `src/launch_decision.h` (`ownNeural`) | Is the plugin installed, each game's settings file, and the launch rule. |
 | | `src/preferencias.cpp` (Efectos › Renderizado neuronal) | «Dónde corre» → «En el juego · SpatialHub», with its rows. |
+| | `src/neural_viewer.h`, `src/neural_stage.*`, `src/neural_viewer_host.h` (0.3.0, section 14) | The viewer's interface, the stage that calls the module on each captured frame, and its settings and status. |
 | This repository | `include/spatialhub/neural_plugin.h` | The same interface file, copied (`tools/check_interface.sh` compares them). |
 | | `src/plugin.cpp`, `shaders/test_pass.comp` | The plugin: the hold's commands and the pass. |
+| | `include/spatialhub/neural_viewer.h`, `src/viewer.cpp` (0.3.0, section 14) | The viewer's module, `viewer.so`: the network on the finished frame. |
 | | `tests/` | The hold without a game: a Vulkan program that does what a game does around a DLSS evaluate. |
 | | `third_party/OpenDLSS-NR/` | The network's implementation (MIT), unchanged so far. |
 
@@ -40,6 +44,7 @@ with a manifest and the modules it brings:
 
     plugin.conf       id = neural · abi = 1 · version = 0.1.0 · layer = layer.so · requires = layer
     layer.so          the module SpatialHub's Vulkan layer opens
+    viewer.so         (0.3.0) the module SpatialHub's viewer opens, named by `viewer = viewer.so` (section 14)
 
 The layer reads `plugin.conf` first and opens nothing unless `id` is `neural` and `abi` is the interface's version.
 **The module's name is `layer.so`**, the family's name for "what the Vulkan layer loads" (next to `panel.so`,
@@ -407,6 +412,10 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `exposure`, `color_strength`, `auto_mask`, `noise`, `chain` | the scene value that is display white (1), how much of the model's colour (1), the network's own skin mask (1), `moving` noise without a history, launches chained by counters (0) | plugin |
 | `neural_forge` | 1: Neural Forge is the one chosen where both go in the game (section 13) | SpatialHub's launcher |
 
+The viewer's module (section 14) reads sections of its own in the same file, `[desktop]`, `[video]`, `[viewer]` and
+`[viewer:<Steam app id>]`, with the look's keys above (not `placement`, `compare…`, `debug`, `network`, `passes…` or
+`motion_…`) and three of its own: `far_mask`, `far_soft` and `model`; its `history` also takes `still`.
+
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
 
@@ -629,7 +638,7 @@ comes after the core renderer works (milestones 2 to 4). What is fixed already, 
 |---|---|---|---|
 | «En la tarjeta del juego» | everything on the game's card | nothing | the model's time comes out of the game's frame |
 | **«Ida y vuelta»** | only the model on the second card; the game's card still shows the frame | out: the held input, depth and vectors at render size (about 8 MB each at 1080p). Back: the model's **edit**, not a picture | the game's command buffer cannot wait for another device, so the edit is one frame late: it is put on the next frame along the motion vectors. That is the edit cache, so milestone 4 comes first |
-| **«La muestra ella»** | the second card shows the frame and runs the model; nothing returns to the game's card and the model never moves back | the finished frame, once | the monitor has to hang from the second card and KWin composite there. In SpatialHub that is the Offload section's «Tarjeta de render» case: the game draws on one card and the viewer, on the display card, already receives its frames. So this mode is the model **in the viewer**, the grey «En el visor» of «Dónde corre», on the finished frame, with the layer's depth and HUD mask (which already reach the viewer) and the viewer's own flow for motion |
+| **«La muestra ella»** (its network half is built: `viewer.so`, section 14) | the second card shows the frame and runs the model; nothing returns to the game's card and the model never moves back | the finished frame, once | the monitor has to hang from the second card and KWin composite there. In SpatialHub that is the Offload section's «Tarjeta de render» case: the game draws on one card and the viewer, on the display card, already receives its frames. So this mode is the model **in the viewer**, the grey «En el visor» of «Dónde corre», on the finished frame, with the layer's depth and HUD mask (which already reach the viewer) and the viewer's own flow for motion |
 | «Automática» | a trial, as Neural Forge's: the game's card and «Ida y vuelta» measured for about a second each, the faster kept, tried again when the render size changes | | only between those two, which a running game can switch. «La muestra ella» is decided at launch (which card draws), so it is chosen, never tried. The default, as Rodolfo asked for Neural Forge's («que la automática sea la default») |
 
 What it takes:
@@ -849,57 +858,282 @@ itself when the file appears. Nothing ships or downloads the DLL or the weights.
 - The VRAM guard, a scene-cut detector, the edit cache, the camera's jitter (section 7).
 - A second render size was only run through the hold test (Raji stayed at 1920x1080 in these runs).
 
-## 14. The desktop and videos: the network in the viewer (assessed, not built)
+## 14. The desktop, videos and any game: the network in the viewer (built 6 Dec 2026, plugin 0.3.0)
 
-Rodolfo: «revisa si hay forma de aplicarlo en el escritorio y los vídeos, puesto que ya tenemos depth».
+Rodolfo: «revisa si hay forma de aplicarlo en el escritorio y los vídeos, puesto que ya tenemos depth»; and then: «correrlo
+donde sea con el visor, aprovechando inyectarlo, en juegos o escritorio».
 
-**Can it run there?** Yes. The network needs one picture and, for steadiness, where each pixel was a frame ago. It
-does not need depth at all (its lanes carry colour, noise, the history and five numbers), and it does not need jitter:
-a captured desktop or video frame has none, which removes the one thing section 13.2 cannot know inside a game. What
-the viewer has: the captured colour (display-referred already, so the proxy is the sRGB picture itself, with no
-exposure guess and no tone upgrade on the way back for SDR), Weft's optical flow as motion vectors (in the viewer's own
-pixels, with its own occlusion sense), and the depth map, which is useful around the network and not inside it: to keep
-the sky or the far plane out (Neural Forge's `mask_sky`), and to tell a scene cut.
+The plugin has a second module, `viewer.so`, next to `layer.so`. SpatialHub's viewer opens it and runs the same network on
+the FINISHED frame it has captured: the desktop (Full 3D), a video, and any game, with or without an upscaler of its
+own, including the ones where the hold cannot run. It is GITC Uplift's «On Present» stage (docs/REFERENCES.md) in
+SpatialHub's own place for it, and the «La muestra ella» mode of milestone 5. No code of GITC Uplift was taken: nothing
+of it is under `third_party/`.
 
-**What it costs.** The same kernels at the same sizes: MEASURED on the RTX 4090, 4.5 ms at 1282x722, 6.6 ms at 1710x963,
-8.4 ms at 1920x1080, 13.5 ms at 2564x1444 (section 13.4); a 3840x2160 frame at full size is about 30 ms (not measured
-here on the 4090; OpenDLSS-NR's own figure on a smaller card is 29.3 ms). So a 4K desktop or video wants
-`model_resolution` 0.5 (1920x1080, about 8.4 ms) or 0.333, enlarged as an edit over the full picture, as in the game.
-A 24 or 30 frame video leaves 33 to 41 ms a frame: one network run per SOURCE frame fits, and Weft's generated frames
-in between carry the edit along the flow instead of running the network again (that is the edit cache of milestone 4,
-with the viewer's own flow). The desktop is mostly still: run on change only (the capture's damage), per window or per
-changed region rounded up to the network's field, and keep the last answer otherwise. On the RTX 5080 (the display
-card here) the same kernels run (the hold test passes on it: 2.7 to 3.0 ms at 640x360); its time at the sizes above is
-NOT MEASURED.
+What this section was before («assessed, not built») is kept where it still holds: the rules, and what was to be
+measured first, which is now measured (14.10 to 14.12). Everything marked MEASURED was run on the development machine on
+6 Dec 2026 (RTX 4090 and RTX 5080, driver 620.85.02); evidence in `/var/tmp/spatialhub-neural-viewer/` there.
 
-**Quality against the game's.** Lower: the finished frame carries the HUD, text and compression, and the network edits
-whatever it is shown. In a game the viewer has the layer's HUD mask; on the desktop there is none, and text is the
-risk: a window class list (browsers and editors off by default, video players and full-screen windows on) and the
-depth map's flat regions are the tools. Videos are the good case: no text, a known frame rate, and the picture is what
-the network was made for.
+### 14.1 Where it sits
 
-**How it composes.** The network goes first, on the captured frame, in 2D, before the shader effects and before the
-weave: both eyes are then made from the same edited picture, so they cannot disagree. Weft generates from the edited
-frames and carries the edit with them. The preview's compare line divides it like everything else.
+The pass goes FIRST, on the captured 2D frame: before the shader effects, before frame generation and before the weave.
+In SpatialHub (`src/neural_stage.*`, `VkWeave::neuralSource`): when a source frame arrives, the viewer records the
+module's commands in a command buffer of its own and submits it on its own queue at once, and the edited picture takes
+the source's place. Whatever the viewer records afterwards comes after it on that queue: the copy frame generation takes
+of the real frame, the effects, the depth refinement, the weave. So:
 
-**Rules (Rodolfo, 6 Dec 2026).**
-1. The desktop and videos have their OWN neural settings and profiles, never a game's: sections `[desktop]` and
-   `[video]` in `~/.config/spatialhub/plugins/neural.conf` (and per window class or per player later), their own pages
-   in Efectos › Renderizado neuronal, and their own profile owners in the profile store. Nothing is inherited from a
-   game's section; `[default]` stays the games' default.
-2. NEVER TWICE ON ONE PICTURE. When a game starts with a renderer in it (Neural Forge or ours, before or after DLSS,
-   or Neural Forge on the finished frame), the viewer's pass switches itself off for that game's frames, and comes back
-   when the game ends. The viewer already knows both facts: the layer's status file (`neural-status-<pid>`, `holding`)
-   for ours and Neural Forge's status for its own. And in the game only one of the two acts at any moment (the guard of
-   section 13.5). Each hand-off is logged once and shown in the tab's «Ahora» row.
+- both eyes are made from the same edited picture, and cannot disagree;
+- Weft (and MAKO FG) generate from the EDITED real frames and carry the edit along their own flow: one run of the network
+  per SOURCE frame, none per generated frame;
+- the frame as it came is kept until the card has run its pass, and the last one stays, for the re-runs of 14.9.
 
-**What it takes to build** (this is the layout's `viewer.so`, and the «La muestra ella» mode of milestone 5):
-1. `src/nr/` as a library with a second host: the viewer owns its device and queue, so uploads and the graph can go
-   the ordinary way there; the tape and the game-side host stay for the layer's module.
-2. A viewer interface in SpatialHub (like `neural_plugin.h`: a C ABI, the frame's colour, flow and depth as images, one
-   call per source frame), and the pass in front of the effects' chain.
-3. The proxy for display-referred input (no shoulder, no tone upgrade), HDR captures through the same proxy as games.
-4. Run-on-change for the desktop; one run per source frame and flow-carried edits for videos.
-5. The settings, pages and profiles of rule 1, and the hand-off of rule 2.
-6. To measure first: the 5080's times at 0.5 and 0.333 of 4K; the flow's quality as the history's motion on real
-   videos (film grain, cuts); what text looks like through the network at each strength.
+It is not asynchronous: the run is on the viewer's one queue, in front of the frame that shows it, so that frame is later
+by the run's time. A second queue or a device of its own for the network is NOT BUILT (14.13).
+
+### 14.2 The interface (version 1): `include/spatialhub/neural_viewer.h`
+
+In the family of `neural_plugin.h`: C only, one version constant (`SHV_ABI_VERSION`), `struct_size` first in every
+struct that may grow, a table of host functions (`log`, `device_proc`, `instance_proc`) instead of symbols to link, one
+export (`shv_plugin_entry`). The same file is `src/neural_viewer.h` in SpatialHub; `tools/check_interface.sh` compares
+both interfaces now.
+
+- `query_device(host, physical_device, request)`, before the viewer makes its device: the extensions and the feature
+  structs the network needs, or `refusal`, a sentence that says why this card cannot.
+- `create(host, info)`: the device, its queue family, whether everything asked for went in, the settings file, the folder
+  for the status file. A card that cannot still gets a module: one that only says why, in its status file.
+- `configure(content, text)`: the settings lines of one kind of content (`SHV_CONTENT_DESKTOP`, `_VIDEO`, `_GAME`), at
+  first and whenever they change; the viewer's own `aside = <who>` line comes after them (14.8).
+- `record(frame)`: ONE CALL PER SOURCE FRAME. A command buffer of the viewer's, the captured `color` (read only: it may be
+  the compositor's own buffer), `out` (the viewer's image the edited picture goes to), and optionally `flow` (with its
+  scale and which two channels hold it) and `depth`; `SHV_FRAME_HDR` with `paper_white`, `SHV_FRAME_RESET` for a cut,
+  `SHV_FRAME_FLOW` when the flow is this frame's; `compare_split`, the preview's line. `SHV_RECORD_NOTHING` back and
+  the viewer shows the frame as it came.
+- `tick(presented)` once per frame the viewer presents (timings, the status file, releasing), `status()`, `destroy()`.
+
+The manifest gains `viewer = viewer.so`; a plugin without the line has no viewer module, and SpatialHub then shows «En el
+visor» in grey («sin el módulo»). `SPATIALHUB_NEURAL_VIEWER=/path/module.so` names one outright, for tests;
+`SPATIALHUB_NEURAL_VIEWER_OFF=1` keeps an installed one out of a viewer.
+
+### 14.3 `src/nr/` under two owners
+
+`nrhost::bind` took the layer's host struct; it takes a neutral `nrhost::Owner` now (a log line, the device's functions,
+and how to name the device in what it says), which `plugin.cpp` and `viewer.cpp` each fill. `nrnet::Network` and
+`nrnet::find` follow. Each module links its own copy of the network's sources and of this host: the two never share a
+process, and each keeps its own state.
+
+The viewer owns its device and its queue, so uploads and the graph COULD go the ordinary way there (upstream's
+`vk_context.cpp`: a submit and a wait per upload, push constants, the graph recorded every frame). They do not, on
+purpose, and the game's host is used as it is:
+- the viewer hands over a command buffer and submits it itself, exactly as the layer hands over the game's: a tape played
+  into it is the same work for both, and cheaper each frame than recording the graph again;
+- the kernels are the SAME prebuilt ones (`nr/shaders`, `nr/ptx`), whose parameter blocks are uniform blocks because a
+  game's command buffer may take no push constants: one set of kernels serves both modules;
+- the weights' upload (286 MiB) goes into the first frame's command buffer, as in a game. A submit of the loader thread's
+  own would need the viewer's queue under a lock with its render thread.
+What IS different is in `viewer.cpp`, not in the host: the device's features (14.4), the proxy (14.5), the history's
+motion (14.6), per-content settings (14.7) and the status file.
+
+The layer's module is unchanged in what it does: MEASURED after the change, `tests/run_hold_test.sh` passes on the RTX
+5080 with the test pass (6 of 8 held before and after, the card ran every one) and with the network (395 of 600 frames
+held, 0 failures, left half edited, right half untouched, the game's markers right). The three passes around the network
+are compiled a second time with `SHN_VIEWER` defined; without it the shaders' text is what it was.
+
+### 14.4 The device, and the card it runs on
+
+The module asks for `VK_NV_cuda_kernel_launch`, `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and
+`VK_EXT_shader_float8` with their feature structs, and for the core features the kernels use, which a game's device has
+from the game and the viewer's did not: buffer device addresses, 8 and 16 bit storage, half floats, 8, 16 and 64 bit
+integers, the Vulkan memory model, subgroup size control and maintenance4 (upstream's `DeviceRequirements` without what
+only its tool uses). SpatialHub's `VkDev::createDevice` asks the module once the card is chosen, merges the core structs
+into its own (every feature the module sets is turned on) and links the module's own structs behind its chain; if the
+device cannot be made that way it is made as always and the module is told. The viewer's device only changes where the
+module is installed.
+
+**Which card.** MEASURED on 6 Dec 2026, from the viewer's own log of Rodolfo's Full 3D session on DP-4 (the Odyssey):
+«gpu 0: NVIDIA GeForce RTX 4090 … la del monitor 3D», and the viewer on it. The RTX 5080 held the depth network and
+Weft's offloaded analysis. Both cards have all four extensions (vulkaninfo), and the module ran on both.
+A card that cannot (no kernel launches before the RTX 40; any card that is not NVIDIA's) is refused cleanly: `refusal`
+says why («… is not an NVIDIA card …», «… has no VK_NV_cuda_kernel_launch: the network needs an RTX 40 or newer»), the
+device is made as always, the module's status file says `capable = 0` with the reason, and SpatialHub's menu shows «En
+el visor» in grey with «la tarjeta no puede» and the reason in the «Ahora» row's help. MEASURED with `tests/viewer_test`
+on this machine's AMD integrated card (the refusal, nothing recorded, the status file). NOT TESTED: the real viewer on
+a card that cannot (no monitor hangs from one here), and an RTX 30.
+
+### 14.5 The picture
+
+- **An SDR capture is display-referred**: 8-bit code values. It is its own proxy: no exposure, no shoulder, no curve on
+  the way in, and no tone upgrade on the way back (the network's answer, with the style and the intensity, IS the
+  picture). The blit into the module's RGBA16F image and back converts the 8 bits.
+- **An HDR capture** (`SHV_FRAME_HDR`) goes through the proxy a game's frame goes through, with `paper_white` over
+  `exposure`. SpatialHub's captures are 8-bit today, so the viewer never sets the flag: MEASURED only in
+  `tests/viewer_test --hdr` (halves holding scene values: edited, every value finite).
+- **The compare line** comes with each frame (`compare_split`): the picture as it came left of it, the edit right of it,
+  as the layer's module does with the panel's line in a game. In the viewer the line is the effects preview's own
+  (`VkWeave::neuralLine`, the arithmetic of `pintarVista`), so the pass is divided like every other effect, and frame
+  generation inherits it because it generates from the edited frames. MEASURED in `viewer_test`: left of the line every
+  pixel is the captured one, bit for bit. NOT TESTED on a real panel with its preview open.
+- **Depth is for masks, not for the network** (its lanes carry no depth). `far_mask` (0 off, up to 1): what the viewer's
+  depth map says is farther than that is left as it came, with a soft edge (`far_soft`): the sky of a video, the
+  wallpaper behind the windows. The map is the weave's own (how near in its first channel), the left eye's and possibly
+  a frame or two old, so an edge is off by that eye's parallax. BUILT and run with a drawn map in `viewer_test`; how it
+  looks on a real desktop was NOT LOOKED AT.
+
+### 14.6 The history, and which model: the two options for the desktop and videos
+
+The network is temporal: it expects its previous answer, carried to where each pixel was. A captured frame has no motion
+vectors and no jitter. Two ways to live with that, both in place:
+
+**(a) The official model, with Weft's optical flow as the motion vectors.** `NeuralStage` keeps a Weft of its own
+(SpatialHub's `weft.h`, analysis only) on a copy of the last two frames about 540 rows high, in the same submit and
+ahead of the module's commands; the flow's last two channels say where each texel of the new frame came from, in the
+flow's own texels, which is the «previous = current + vector» the history wants. `history = 1` (the default) uses it;
+`history = still` also keeps the history in place where there is no flow (right for what does not move: a desktop);
+`history = 0` runs without one, with the same noise every frame so that what the network invents stays put.
+MEASURED (`weft_test carry` in SpatialHub: the previous frame read where the flow says, against the new frame, mean
+difference of 255, 24 pairs of consecutive frames at 960x540):
+
+| Clip | Carried along the flow | Not carried | Texels the carry leaves worse (by more than 3) |
+|---|---|---|---|
+| A real 4K camera clip, waves from above, 30 frames a second | 3.75 | 6.58 | 11.4 % |
+| A cartoon clip, 25 frames a second | 0.62 | 1.02 | 4.9 % |
+| The first clip with heavy grain added (ffmpeg `noise=18`, new each frame) | 20.30 | 24.47 | 29.3 % |
+| ONE pair across a cut (two different clips) | 46.19 | 63.68 | 21.8 %, with a mean «motion» of 129 texels |
+
+So the flow carries a clean picture well (the difference falls by about 40 %), grain defeats much of it (the measure is
+mostly the grain itself), and at a cut the flow is noise: nothing tells the module a cut today (`SHV_FRAME_RESET` is in
+the interface, and the stage never sets it between two frames of the same size). The network's own blend weight is the
+only thing between a cut and a ghost of the frame before. NOT MEASURED: what that looks like on screen; a cut detector
+is not built. No jitter is missing here, which is the one thing section 13.2 cannot know in a game.
+
+**(b) A single-frame model, supplied by the user.** musubi-tuner-scripts (docs/REFERENCES.md) can train DLSS-NR on single
+frames, and such a model needs no motion vectors and no jitter: exactly what the viewer lacks. It is the better fit for
+the desktop and videos, and the preference when one is installed. The viewer's model is a setting: `model = <name>`
+(default `official`) in the content's section. Any other name is a folder the user made,
+`~/.local/share/spatialhub/plugins/neural/models/<name>/`, with the extraction's own layout (`manifest.json`, `model/`)
+and a `model.conf` whose `training = temporal | single-frame | unknown` says how it was trained. With `single-frame`
+the module never gives it a history or a flow, whatever `history` says. A name that is not installed leaves the frames
+untouched and says so («the model «x» is not installed (looked in …)»): no name falls back to another model. Changing
+the name while the viewer runs retires the loaded model once nothing recorded can still use it.
+BUILT: the setting, the folder, `model.conf`, the no-history rule. MEASURED: a name that is not installed (`viewer_test`).
+NOT BUILT: the registry (listing, importing, downloading or deleting models; a page to choose one: the menu shows the
+name and says how to set it). NOT TESTED: a real single-frame model; there is none on this machine, and nothing here
+downloads weights.
+
+### 14.7 Rule 1: the desktop and videos have their OWN settings and profiles
+
+`~/.config/spatialhub/plugins/neural.conf`, sections of their own, read by the viewer once a second:
+
+    [desktop]             the desktop (Full 3D)
+    [video]               a video
+    [viewer]              a game through the viewer, every game
+    [viewer:<Steam id>]   a game's own, over [viewer]
+
+Nothing is inherited from `[default]` or from a game's in-game section (SpatialHub's `tools/test_neural_viewer.cpp`
+checks it both ways). Keys: `enabled`, `preset`, `intensity`, `local_tone`, `local_structure`, `skin_structure`,
+`style`, `model_resolution`, `history` (0, 1, `still`), `far_mask`, `far_soft`, `model`, and `exposure`,
+`color_strength`, `auto_mask`, `noise`, `chain` as in section 9. One pass: `passes` is not read here.
+In the menu (Efectos › Renderizado neuronal): the videos' page and the desktop's page have the tab now, with their own
+rows and «Perfiles de vídeos» / «Perfiles del escritorio»; on a game's page «Dónde corre» has «En el visor» as its
+third place, which writes `[viewer]` or `[viewer:<id>]` and takes our in-game renderer off for that page. Profiles:
+`profiles/viewer/<owner>/<name>.conf`, owner `desktop`, `video`, `default` or a game's id. A page switched on for the
+first time starts on half the picture (`model_resolution = 0.5`), and the desktop on the Light preset with
+`history = still`.
+
+### 14.8 Rule 2: never twice on one picture
+
+The decision is the viewer's, because it is the one that sees the game: before each source frame (at most ten times a
+second) it reads the layer module's status files (`neural-status-<pid>`: `holding = 1`), and a thread that already
+existed for the depth labels asks Neural Forge's own status once a second, only for a game that has its layer in it
+(before DLSS, after it, both, or its finished frame). While either acts, the viewer hands the module `aside = ours:<game>`
+or `aside = neural-forge` after the settings, runs nothing, and shows the frames as they came; when it stops (the game
+ended, or its renderer was switched off), the line goes and the pass is back. On the desktop the game is one more window
+of the picture, so the desktop's pass stands aside too. Each hand-off is logged once («standing aside: a renderer inside
+the game acts on this picture (ours:730390)», «nobody acts inside a game any more: the viewer's pass is back») and the
+module's status file carries `aside`, which the menu's «Ahora» row shows («En pausa: ya actúa el renderizado de
+SpatialHub dentro del juego»).
+
+MEASURED in SpatialHub's real viewer (the headless bench, a 4K video source at 24 frames a second, the pass running at
+24 runs a second): a status file of a «game» holding appeared; two more frames ran (107 against 105), then none for the
+seven seconds it held; two seconds after it said it held nothing the pass was running again (154, then 274). Both lines
+were logged once. The stage looks ten times a second, so the overlap is under a tenth of a second plus the frames in
+flight for our own renderer, and up to about a second for Neural Forge, whose status is a run of its command line.
+NOT TESTED: with a real game (Raji with our layer module holding, or with Neural Forge); the Neural Forge side was only
+checked as a function of what its status says.
+
+### 14.9 Cost control
+
+- **Run on change.** The capture of a whole screen already drops the buffers whose damage is empty (SpatialHub 2.0), so
+  a frame arrives only when the desktop changed: one run per frame that arrives is run-on-change, and the last answer
+  stays on screen otherwise. MEASURED in the real viewer on a still 3840x2160 picture: 1 run in 12 seconds. A frame that
+  arrived while the network was loading, or before the pass was switched on, is taken as soon as the pass can (asked
+  ten times a second), so a desktop that stands still is edited too.
+- **A picture that stands still is made again** when the preview's line moves or its settings change, from the frame
+  as it came (kept for that), and goes back to the frame as it came when the pass is switched off or stands aside.
+- **Videos: one run per source frame.** MEASURED in the real viewer: a 24 frame source with Weft filling a 60 Hz screen:
+  281 runs in 11.7 seconds, 24 a second, and the generated frames carry the edit.
+- **`model_resolution`**: the network on a part of the picture, its edit enlarged over the whole of it, as in a game.
+- NOT BUILT: a cap on runs per second with the edit carried in between (the edit cache of milestone 4, here with the
+  viewer's flow); a run on the changed region alone (per window, or the damage rounded up to the network's field); the
+  VRAM guard.
+
+### 14.10 What it costs: the module alone, per size (`viewer_test`, 40 frames each)
+
+A 3840x2160 SDR picture (a drawn desktop, a frame of a real 4K video, a capture of Raji), no compare line, the flow at
+zero. «Network» is the network's own time on the card; the whole pass (proxy, network, composite) is within 0.3 ms of it.
+The RTX 4090 was the card of Rodolfo's Full 3D session at the time (about 40 % busy), the RTX 5080 was nearly idle.
+
+| `model_resolution` | network size | RTX 5080, desktop / video / game | RTX 4090 (busy), desktop / video / game |
+|---|---|---|---|
+| 1 | 3840x2160 | 21.7 / 21.7 / 21.6 ms | 29.0 / 28.7 / 28.8 ms |
+| 0.667 | 2561x1441 | 11.2 / 10.9 / 11.1 ms | 15.1 / 15.0 / 14.7 ms |
+| 0.5 | 1920x1080 | 7.3 / 7.3 / 7.1 ms | 9.2 / 9.1 / 9.2 ms |
+| 0.333 | 1279x719 | 4.1 / 4.3 / 4.1 ms | 5.6 / 5.2 / 5.2 ms |
+
+The content does not change the cost: only the size does. Weft's analysis for the history (a 960x540 pair) adds 0.47 ms
+a source frame (median; 0.70 at p95) on the RTX 4090.
+
+### 14.11 In SpatialHub's real viewer (headless bench, `tools/prueba-aparte.sh`, RTX 4090)
+
+The status file sampled for the last five seconds of each step, the settings changed while it ran (Reference, history
+along the flow). The desktop and the Raji capture were offered on every frame (`SPATIALHUB_NEURAL_VIEWER_EVERY_FRAME=1`,
+the worst case: a desktop that never stands still); the video is a 24 frames a second source with Weft filling 60 Hz.
+
+| `model_resolution` | desktop: network / runs a second | video (24 fps) | Raji capture |
+|---|---|---|---|
+| 1 | 27.9 ms / 29 | 28.2 ms / 24 | 28.5 ms / 29 |
+| 0.667 | 14.2 ms / 42 | 14.8 ms / 24 | 14.2 ms / 44 |
+| 0.5 | 7.9 ms / 60 | 8.9 ms / 24 | 8.0 ms / 60 |
+| 0.333 | 5.9 ms / 60 | 4.3 ms / 24 | 5.4 ms / 60 |
+
+So on the RTX 4090 that drives the Odyssey: a 4K video takes the network at full size and still keeps its 24 frames;
+a desktop or a game that changes on every frame keeps 60 Hz from 0.5 down, which is why a page switched on for the
+first time starts at 0.5. A still desktop costs nothing between changes (14.9). Evidence:
+`/var/tmp/spatialhub-neural-viewer/measure/` (`results.txt`, `results-b.txt` and each run's log).
+
+### 14.12 Raji through the viewer, and the look
+
+Raji's own frame (a 3840x2160 capture of the game from gamescope, no model) run through the module as a game's
+content, on the RTX 5080: mean difference from the frame as it came, of 255, Light 0.5 / 1.0 (at 1 and 0.5 of the
+picture), Reference 3.1 / 5.1, the SpatialHub look (Remix, Natural) 3.0 / 3.8; mean brightness unchanged within 0.8.
+At half size the edit is larger and softer (the network sees a smaller picture, and its edit is enlarged). Captures and
+a contact sheet: `/var/tmp/spatialhub-neural-viewer/measure/raji/`. NOT DONE: Raji running live through the viewer (the
+bench measured its frame, not the game), and the look compared by eye against the in-game pass.
+
+### 14.13 Not built, not tested
+
+- A second queue or a device of its own for the network, so that a run does not delay the frame behind it; a cap on runs
+  per second with the edit carried; a run on the changed region alone; a cut detector; the VRAM guard; a window class
+  list (browsers and editors off by default); the models' registry.
+- The real capture path with the pass: every run in SpatialHub's viewer here was through its test sources (a picture or
+  a folder of frames uploaded by the viewer), not through KWin's DMA-BUF or memory frames. The code path is the same
+  from the source image on; the import is not.
+- A real panel: the menu's new rows were painted on the CPU only (`tools/test_neural_section.sh` in SpatialHub), and the
+  preview's line with the pass was not looked at.
+- A real game through the viewer, and the hand-off with a real game; a real single-frame model; an HDR capture; a card
+  that cannot, in the real viewer; `far_mask` on a real desktop.
+
+**Files.** This repository: `include/spatialhub/neural_viewer.h`, `src/viewer.cpp`, `src/nr/nr_host.*` and
+`src/nr/network.*` (the neutral owner, named models), `shaders/nr_frame.glsl` and `nr_post.comp` (`SHN_VIEWER`),
+`tests/viewer_test.cpp`, `tests/run_viewer_test.sh`. SpatialHub (branch `claude/neural-viewer`): `src/neural_viewer.h`,
+`src/neural_viewer_host.h`, `src/neural_stage.*`, `src/vkdev.*` (the device's wish), `src/vkweave.*` (`neuralSource`),
+`src/vkview.cpp`, `src/neural_where.h`, `src/preferencias.cpp`, `tools/test_neural_viewer.cpp`,
+`tools/test_neural_section.cpp`, `tools/weft_test.cpp` (`carry`).

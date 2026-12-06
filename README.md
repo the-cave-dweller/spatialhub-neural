@@ -13,6 +13,11 @@ DLSS through DXVK, RTX 4090): 9.6 ms a frame on a 1920x1080 input. It can share 
 two acting, switched while the game runs. The design, what is measured and what is not are in
 [docs/DESIGN.md](docs/DESIGN.md) (section 13 for this milestone).
 
+**Since 0.3.0, also in the viewer.** A second module, `viewer.so`, runs the same network in SpatialHub's viewer on the
+finished frame it has captured: the desktop (Full 3D), videos, and any game, with DLSS or without. It has settings and
+profiles of its own (`[desktop]`, `[video]`, `[viewer]`), and stands aside while a renderer inside the game acts on the
+same picture. Section 14 of the design says how it works, what it costs and what was not tested.
+
 - The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
   changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
@@ -31,7 +36,7 @@ ninja -C build
 ```
 
 `build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest), `layer.so` (the module
-SpatialHub's Vulkan layer opens) and `nr/` (the network's kernels). `tools/install-user.sh` also looks for the model
+SpatialHub's Vulkan layer opens), `viewer.so` (the module its viewer opens) and `nr/` (the network's kernels). `tools/install-user.sh` also looks for the model
 once (`tools/find-model.sh`: an extraction already on the computer, or your own `nvngx_dlssnr.dll` to extract; it says
 what is missing otherwise). Install it for your user, without root:
 
@@ -85,4 +90,37 @@ tests/run_hold_test.sh /path/to/SpatialHub/build/capa/VkLayer_odysseyvk_capa.so 
 A small Vulkan program does what a game does around a DLSS evaluate, through SpatialHub's real layer with this plugin
 in it, and checks the pixels and the game's own compute state afterwards. No window; about a second; a temporary home.
 `-- --format r11g11b10`, `-- --descriptor-buffer`, `HOLD_TEST_PLACEMENT=before|after|none` cover the other paths.
-`tools/check_interface.sh SPATIALHUB_TREE` checks that both sides carry the same interface file.
+`tools/check_interface.sh SPATIALHUB_TREE` checks that both sides carry the same interface files.
+
+```sh
+tests/run_viewer_test.sh 4090        # or 5080, or any part of a card's name
+```
+
+The viewer's module on a device made the way SpatialHub's viewer makes its own, with no window: an SDR and an HDR
+capture, the compare line, the three kinds of history, standing aside, a model that is not installed, and (with
+`VIEWER_TEST_REFUSAL=<a card that cannot>`) the refusal. `build/viewer_test MODULE.so --image FILE.ppm --out OUT.ppm`
+runs one picture through it and times each frame on the card.
+
+## In the viewer
+
+With 0.3.0 installed and a SpatialHub that has the viewer's side (2.7.5 on, branch `claude/neural-viewer` for now),
+Efectos › Renderizado neuronal has «En el visor» as a place to run for a game, and pages of their own for the videos
+and the desktop. The same settings file, sections of their own:
+
+```
+[desktop]
+enabled = 1
+preset = light
+model_resolution = 0.5  # the network on half the picture; its edit is enlarged over the whole of it
+history = still         # 0 | 1 (along the viewer's optical flow) | still (that, or in place where there is no flow)
+
+[video]
+enabled = 1
+model_resolution = 0.5
+
+[viewer]                # any game through the viewer; [viewer:730390] is a game's own
+enabled = 0
+```
+
+The viewer's log says what happens in `[neural-viewer]` lines, and the module writes what it does once a second to
+`/tmp/odysseyvk-capa-<uid>/neural-viewer-status-<pid>`, which the menu's «Ahora» row shows.
