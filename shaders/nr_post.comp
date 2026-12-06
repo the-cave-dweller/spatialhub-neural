@@ -168,6 +168,7 @@ void main() {
 #endif
   float u = (float(xy.x) + 0.5) / float(p.size.x);
   if (p.side > 0.5 ? u < p.split : u >= p.split) {   /* the other side of the compare line: as it was */
+    if (p.keepOther != 0u) return;                    /* or what another model left there */
     imageStore(uOut, xy, raw);
     return;
   }

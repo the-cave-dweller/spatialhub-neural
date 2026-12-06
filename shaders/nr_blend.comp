@@ -10,6 +10,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "nr_frame.glsl"
 layout(std430, set = 0, binding = 5) readonly buffer Head { float head[]; };   /* f32 [fullHeight][fullWidth][4] */
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uHistoryNext;
+#ifdef SHN_CACHE
+/* with the edit cache on (nr_cache.comp): the proxy this answer was made on, for the next frame to carry the edit from */
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
+#endif
 
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -26,4 +30,7 @@ void main() {
   }
   /* kept on the half grid by truncation, as the network's own runtime keeps it: the next frame's lanes depend on it */
   imageStore(uHistoryNext, q, vec4(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b), 1.0));
+#ifdef SHN_CACHE
+  imageStore(uProxyNext, q, vec4(proxyCode, 1.0));
+#endif
 }

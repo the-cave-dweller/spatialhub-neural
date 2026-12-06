@@ -1,0 +1,84 @@
+#version 460
+/* nr_cache.comp — the edit cache: a frame the network does not run on gets the last answer's EDIT carried to it.
+
+   Neural Forge runs its model every second frame (`model_interval = 2`) and carries its edit in between; this is ours. The
+   network's answer is a picture in display code values (its proxy plus what it changed). On a frame it skips, the change it
+   made last time (the answer minus the proxy it was made on) is read where this pixel was then, by the same motion the
+   history follows, and put on this frame's own proxy: what the game drew now stays, and only the network's change comes
+   from before. Where the previous proxy, carried, is far from the new one (something appeared, a shadow moved, the motion
+   is wrong) the carried change is wrong too, and it is faded out: that pixel is the picture as it came until the network
+   runs again. The pass counts those pixels, and the module runs the network on the next frame when there are many.
+
+   What it writes is what nr_blend.comp writes when the network runs: the answer (the next frame's history, which
+   nr_post.comp carries back to the picture) and the proxy it stands on. Compiled for both modules, as the other passes. */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "nr_frame.glsl"
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uHistoryNext;
+layout(set = 0, binding = 10) uniform sampler2D uProxyPrev;                  /* the proxy the last answer stood on (linear) */
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
+layout(std430, set = 0, binding = 12) buffer Counters { uint counters[]; };   /* per slot: dropped, seen */
+
+shared uint droppedHere, seenHere;
+
+/* the same five-tap Catmull-Rom as historySample (nr_frame.glsl), on the previous proxy: the answer and the proxy it stood
+   on are read through the same filter, so that their difference is the edit and not the filter's */
+vec3 proxySample(vec2 uv) {
+  vec2 valid = vec2(p.validWidth, p.validHeight);
+  vec2 position = uv * valid;
+  vec2 base = floor(position - 0.5) + 0.5;
+  vec2 f = clamp(position - base, vec2(0.0), vec2(1.0));
+  vec2 square = f * f;
+  vec2 cube = f * square;
+  vec2 w0 = fma(f + cube, vec2(-0.5), square);
+  vec2 w1 = (cube * 1.5 - square * 2.5) + 1.0;
+  vec2 w3 = (cube - square) * 0.5;
+  vec2 w2 = ((1.0 - w0) - w1) - w3;
+  vec2 middle = w1 + w2;
+  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
+  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec3 left = textureLod(uProxyPrev, vec2(low.x, center.y), 0.0).rgb;
+  vec3 top = textureLod(uProxyPrev, vec2(center.x, low.y), 0.0).rgb;
+  vec3 mid = textureLod(uProxyPrev, center, 0.0).rgb;
+  vec3 bottom = textureLod(uProxyPrev, vec2(center.x, high.y), 0.0).rgb;
+  vec3 right = textureLod(uProxyPrev, vec2(high.x, center.y), 0.0).rgb;
+  float a = w0.x * middle.y;
+  float b = w0.y * middle.x;
+  float c = middle.x * middle.y;
+  float d = w3.y * middle.x;
+  float e = w3.x * middle.y;
+  vec3 value = fma(left, vec3(a), top * b);
+  value = fma(mid, vec3(c), value);
+  value = fma(bottom, vec3(d), value);
+  value = fma(right, vec3(e), value);
+  return clamp(value * (1.0 / (e + (d + (c + (a + b))))), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) droppedHere = 0u, seenHere = 0u;
+  barrier();
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  bool inside = q.x < int(p.validWidth) && q.y < int(p.validHeight);
+  if (inside) {
+    vec3 proxyCode = proxyOf(sceneAt(q));
+    vec3 answer = proxyCode;
+    vec2 was = previousUv(q);
+    float keep = 0.0;
+    if (hasHistory(was)) {
+      vec3 before = proxySample(was);
+      vec3 gap = abs(before - proxyCode);
+      keep = 1.0 - smoothstep(p.cacheLow, p.cacheHigh, max(gap.r, max(gap.g, gap.b)));
+      answer = clamp(proxyCode + keep * (historySample(was) - before), vec3(0.0), vec3(1.0));
+    }
+    imageStore(uHistoryNext, q, vec4(truncateHalf(answer.r), truncateHalf(answer.g), truncateHalf(answer.b), 1.0));
+    imageStore(uProxyNext, q, vec4(proxyCode, 1.0));
+    atomicAdd(seenHere, 1u);
+    if (keep < 0.5) atomicAdd(droppedHere, 1u);
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u && seenHere > 0u) {
+    atomicAdd(counters[p.cacheSlot * 2u], droppedHere);
+    atomicAdd(counters[p.cacheSlot * 2u + 1u], seenHere);
+  }
+}

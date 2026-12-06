@@ -22,7 +22,7 @@ file(MAKE_DIRECTORY ${GEN})
 function(shn_shader name source symbol)
   add_custom_command(
     OUTPUT ${GEN}/${name}_spv.h
-    COMMAND ${GLSLC} -fshader-stage=compute -O -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
+    COMMAND ${GLSLC} -fshader-stage=compute -O ${ARGN} -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
     COMMAND ${CMAKE_COMMAND} -DIN=${GEN}/${name}.spv -DOUT=${GEN}/${name}_spv.h -DNAME=${symbol} -P ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     VERBATIM)
@@ -31,11 +31,15 @@ shn_shader(test_pass shaders/test_pass.comp kTestPassSpv)
 shn_shader(nr_pre shaders/nr_pre.comp kNrPreSpv)
 shn_shader(nr_blend shaders/nr_blend.comp kNrBlendSpv)
 shn_shader(nr_post shaders/nr_post.comp kNrPostSpv)
+# (0.3.0) the edit cache (shaders/nr_cache.comp): its pass, and the blend that also keeps the proxy its answer stood on. Only
+# with the cache on; without it the blend above runs and nothing of the cache is made
+shn_shader(nr_cache shaders/nr_cache.comp kNrCacheSpv)
+shn_shader(nr_blend_cache shaders/nr_blend.comp kNrBlendCacheSpv -DSHN_CACHE=1)
 # the same three passes for the viewer's module: a captured frame instead of a game's (SHN_VIEWER in shaders/nr_frame.glsl)
 function(shn_viewer_shader name source symbol)
   add_custom_command(
     OUTPUT ${GEN}/${name}_spv.h
-    COMMAND ${GLSLC} -fshader-stage=compute -O -DSHN_VIEWER=1 -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
+    COMMAND ${GLSLC} -fshader-stage=compute -O -DSHN_VIEWER=1 ${ARGN} -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
     COMMAND ${CMAKE_COMMAND} -DIN=${GEN}/${name}.spv -DOUT=${GEN}/${name}_spv.h -DNAME=${symbol} -P ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     VERBATIM)
@@ -43,6 +47,8 @@ endfunction()
 shn_viewer_shader(nr_pre_viewer shaders/nr_pre.comp kNrPreViewerSpv)
 shn_viewer_shader(nr_blend_viewer shaders/nr_blend.comp kNrBlendViewerSpv)
 shn_viewer_shader(nr_post_viewer shaders/nr_post.comp kNrPostViewerSpv)
+shn_viewer_shader(nr_cache_viewer shaders/nr_cache.comp kNrCacheViewerSpv)
+shn_viewer_shader(nr_blend_cache_viewer shaders/nr_blend.comp kNrBlendCacheViewerSpv -DSHN_CACHE=1)
 
 # The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
 # table of its CPU reference), compiled against src/nr/volk.h, with src/nr/nr_host.cpp as their Vulkan host in place of
@@ -51,7 +57,8 @@ set(NR ${CMAKE_SOURCE_DIR}/third_party/OpenDLSS-NR)
 set(NR_SOURCES ${NR}/src/kernels.cpp ${NR}/src/nr_graph.cpp ${NR}/src/nr_model.cpp ${NR}/src/reference.cpp)
 set_source_files_properties(${NR_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 add_library(spatialhub_neural SHARED src/plugin.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
-            ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_blend_spv.h ${GEN}/nr_post_spv.h)
+            ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_blend_spv.h ${GEN}/nr_post_spv.h
+            ${GEN}/nr_cache_spv.h ${GEN}/nr_blend_cache_spv.h)
 # src/nr first: <volk.h> must be ours
 target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
@@ -66,7 +73,8 @@ set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURC
 # The viewer's module: the same network sources and the same host under them (src/nr/nr_host.h says why one host serves
 # both), with src/viewer.cpp in place of src/plugin.cpp. Its own copy of everything: the two modules never share a process.
 add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
-            ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h)
+            ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h
+            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h)
 target_include_directories(spatialhub_neural_viewer PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural_viewer PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
 target_compile_options(spatialhub_neural_viewer PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)

@@ -51,6 +51,11 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float hasDepth;          /* 1: the depth map is this picture's */
   float stillHistory;      /* 1: no motion is known and the history is read where the pixel is */
 #endif
+  /* (0.3.0) both modules */
+  uint keepOther;    /* 1: nr_post.comp leaves the other side of the compare line as the out image has it (a second model is there) */
+  float cacheLow;    /* the edit cache (nr_cache.comp): a carried edit is kept whole where the previous proxy, carried, is this */
+  float cacheHigh;   /* close to the new one, and dropped where it is this far (display code values) */
+  uint cacheSlot;    /* where the cache pass counts the pixels it dropped and the ones it saw */
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */

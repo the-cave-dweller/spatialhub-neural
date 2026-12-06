@@ -46,6 +46,8 @@
 
 #include "nr/network.h"
 #include "nr_blend_viewer_spv.h"   /* generated from shaders/nr_blend.comp with SHN_VIEWER */
+#include "nr_blend_cache_viewer_spv.h"   /* the same with SHN_CACHE */
+#include "nr_cache_viewer_spv.h"   /* generated from shaders/nr_cache.comp with SHN_VIEWER */
 #include "nr_post_viewer_spv.h"    /* generated from shaders/nr_post.comp with SHN_VIEWER */
 #include "nr_pre_viewer_spv.h"     /* generated from shaders/nr_pre.comp with SHN_VIEWER */
 #include "presets.h"
@@ -69,7 +71,8 @@ double now() {
   F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateComputePipelines) F(DestroyPipeline) \
   F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(UpdateDescriptorSets) F(CreateQueryPool) \
   F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdPipelineBarrier) F(CmdCopyImage) F(CmdBlitImage) F(CmdUpdateBuffer) \
-  F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp)
+  F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer) \
+  F(MapMemory)
 
 struct Vk {
 #define F(name) PFN_vk##name name = nullptr;
@@ -85,6 +88,7 @@ struct Image {
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  void *mapped = nullptr;
 };
 
 /* the passes' parameters, as shaders/nr_frame.glsl reads them with SHN_VIEWER (std140) */
@@ -103,6 +107,9 @@ struct Params {
   float gradeShadows, gradeContrast, gradeSaturation, gradeWarmth;   /* the grade after the style's (nr_post.comp); all zero: none */
   float motionLanes, displayReferred;
   float farMask, farSoft, hasDepth, stillHistory;
+  uint32_t keepOther;                     /* (0.3.0) always 0 here: one model at a time in the viewer */
+  float cacheLow, cacheHigh;              /* (0.3.0) the edit cache's test (nr_cache.comp) */
+  uint32_t cacheSlot;
 };
 
 enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };
@@ -113,7 +120,11 @@ struct Settings {
   bool enabled = false;
   int strengthPreset = presets::kReference, style = 0;
   float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
-  float modelResolution = 1.0f, exposure = 1.0f, colorStrength = 1.0f;
+  /* (0.3.0) half the picture by default: a 4K frame at full size took 28 ms on the RTX 4090 (docs/DESIGN.md, 14.10) */
+  float modelResolution = 0.5f, exposure = 1.0f, colorStrength = 1.0f;
+  /* (0.3.0) the edit cache: the network on one frame of N, its edit carried along the viewer's flow in between (nr_cache.comp) */
+  int modelInterval = 1;
+  float cacheLow = 0.03f, cacheHigh = 0.10f, cacheDropLimit = 0.20f;
   float gradeShadows = 0.0f, gradeContrast = 0.0f, gradeSaturation = 0.0f, gradeWarmth = 0.0f;   /* as the layer's module: -1..1, 0 none */
   int history = kFlowHistory;
   bool autoMask = true, movingNoise = false, chain = false;
@@ -140,6 +151,9 @@ struct NetSets {
   VkDescriptorSet sets[2][3] = {};   /* [which history is read][before the network · the blend · back to the picture] */
   uint32_t turn = 0;
   bool fresh = true;
+  bool cache = false;    /* (0.3.0) made for the edit cache: the proxies, and the blend's set has them */
+  Image proxy[2];
+  int carried = 0;
   uint64_t lastFrame = 0;
   double lastAt = 0.0;
 };
@@ -171,6 +185,11 @@ struct Module {
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline prePipeline = VK_NULL_HANDLE, blendPipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
+  VkPipeline cachePipeline = VK_NULL_HANDLE, blendCachePipeline = VK_NULL_HANDLE;   /* (0.3.0) made when the cache is first on */
+  Buffer counters;   /* (0.3.0) per slot: the pixels the cache pass dropped and the ones it saw (host-visible) */
+  bool forceRun = true;
+  long cachedFrames = 0, cacheN = 0;
+  double cacheSum = 0.0, cacheLast = 0.0, droppedLast = 0.0;
   VkQueryPool queries = VK_NULL_HANDLE;
   std::vector<std::unique_ptr<Work>> works;
 
@@ -193,6 +212,7 @@ struct Module {
   struct Slot {
     bool pending = false;
     uint64_t record = 0;
+    bool cached = false;
   } slots[kSlots];
   uint64_t records = 0, ticks = 0;
   long ran = 0, skipped = 0, lost = 0, asideFrames = 0;
@@ -240,7 +260,7 @@ void freeImage(Module *m, Image *im) {
   if (im->memory) m->vk.FreeMemory(m->dev, im->memory, nullptr);
   *im = Image{};
 }
-bool makeBuffer(Module *m, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage) {
+bool makeBuffer(Module *m, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, bool host = false) {
   VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   ci.size = size, ci.usage = usage, ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (m->vk.CreateBuffer(m->dev, &ci, nullptr, &b->buffer) != VK_SUCCESS) return false;
@@ -248,9 +268,11 @@ bool makeBuffer(Module *m, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usag
   m->vk.GetBufferMemoryRequirements(m->dev, b->buffer, &mr);
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   ai.allocationSize = mr.size;
-  ai.memoryTypeIndex = memoryType(m, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  ai.memoryTypeIndex = memoryType(m, mr.memoryTypeBits, host ? (VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                                            : (VkMemoryPropertyFlags)VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   if (ai.memoryTypeIndex == UINT32_MAX || m->vk.AllocateMemory(m->dev, &ai, nullptr, &b->memory) != VK_SUCCESS) return false;
-  return m->vk.BindBufferMemory(m->dev, b->buffer, b->memory, 0) == VK_SUCCESS;
+  if (m->vk.BindBufferMemory(m->dev, b->buffer, b->memory, 0) != VK_SUCCESS) return false;
+  return !host || m->vk.MapMemory(m->dev, b->memory, 0, VK_WHOLE_SIZE, 0, &b->mapped) == VK_SUCCESS;
 }
 void freeBuffer(Module *m, Buffer *b) {
   if (b->buffer) m->vk.DestroyBuffer(m->dev, b->buffer, nullptr);
@@ -261,6 +283,7 @@ void freeWork(Module *m, Work *w) {
   for (NetSets &n : w->netSets) {
     if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
     freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
+    freeImage(m, &n.proxy[0]), freeImage(m, &n.proxy[1]);
   }
   w->netSets.clear();
   freeImage(m, &w->in), freeImage(m, &w->out), freeImage(m, &w->motion), freeImage(m, &w->depth);
@@ -331,29 +354,32 @@ void transfer(Module *m, VkCommandBuffer cb, VkImage from, VkImageLayout fromLay
 VkImageLayout layoutOf(const ShvImage &im) { return im.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : im.layout; }
 
 /* what the network's passes use with one of its sizes: the two history images and the sets, made once and never written again */
-NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e) {
+NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, bool cache) {
   for (NetSets &n : w->netSets)
-    if (n.serial == e->serial) return &n;
+    if (n.serial == e->serial && n.cache == cache) return &n;
   NetSets n;
-  n.serial = e->serial;
+  n.serial = e->serial, n.cache = cache;
   const VkExtent2D size{e->width, e->height};
   const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * 6},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 6},
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * 6},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * 6},
                                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}};
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 6}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 6, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
   const VkDescriptorSetLayout layouts[6] = {m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout};
   VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
   ai.descriptorSetCount = 6, ai.pSetLayouts = layouts;
   bool ok = makeImage(m, &n.history[0], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) && makeImage(m, &n.history[1], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) &&
+            (!cache || (makeImage(m, &n.proxy[0], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) &&
+                        makeImage(m, &n.proxy[1], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) && m->counters.buffer)) &&
             m->vk.CreateDescriptorPool(m->dev, &pi, nullptr, &n.pool) == VK_SUCCESS;
   ai.descriptorPool = n.pool;
   ok = ok && m->vk.AllocateDescriptorSets(m->dev, &ai, &n.sets[0][0]) == VK_SUCCESS;
   if (!ok) {
     if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
     freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
+    freeImage(m, &n.proxy[0]), freeImage(m, &n.proxy[1]);
     return nullptr;
   }
   const VkDescriptorImageInfo in{m->sampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL}, out{VK_NULL_HANDLE, w->out.view, VK_IMAGE_LAYOUT_GENERAL},
@@ -382,6 +408,19 @@ NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e) {
       wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[7].pImageInfo = k == 2 ? &other : &write;
       wr[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[8].pImageInfo = &depth;
       m->vk.UpdateDescriptorSets(m->dev, 9, wr, 0, nullptr);
+    }
+    if (cache) {
+      /* the blend's set (the cache pass uses it too): the proxy the last answer stood on, the one this answer stands on, the counters */
+      const VkDescriptorImageInfo proxyRead{m->linearSampler, n.proxy[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+          proxyWrite{VK_NULL_HANDLE, n.proxy[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL};
+      const VkDescriptorBufferInfo counted{m->counters.buffer, 0, VK_WHOLE_SIZE};
+      VkWriteDescriptorSet wr[3]{};
+      for (int i = 0; i < 3; i++)
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, wr[i].dstSet = n.sets[turn][1], wr[i].dstBinding = (uint32_t)(10 + i), wr[i].descriptorCount = 1;
+      wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[0].pImageInfo = &proxyRead;
+      wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[1].pImageInfo = &proxyWrite;
+      wr[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[2].pBufferInfo = &counted;
+      m->vk.UpdateDescriptorSets(m->dev, 3, wr, 0, nullptr);
     }
   }
   w->netSets.push_back(n);
@@ -543,9 +582,13 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
                                             {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                                            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            /* (0.3.0) the edit cache's: written only in the sets made for it, used only by its passes */
+                                            {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 9, li.pBindings = b;
+  li.bindingCount = 12, li.pBindings = b;
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = kSlots * kStamps;
@@ -574,7 +617,8 @@ void destroyModule(Module *m) {
   m->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : m->works) freeWork(m, w.get());
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
-  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline})
+  freeBuffer(m, &m->counters);
+  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
   if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
   if (m->setLayout) m->vk.DestroyDescriptorSetLayout(m->dev, m->setLayout, nullptr);
@@ -628,6 +672,11 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "skin_structure") s.skinStructure = number(v, -1.0f, 4.0f);
     else if (k == "style" && presets::styleNamed(v) >= 0) s.style = presets::styleNamed(v);
     else if (k == "model_resolution") s.modelResolution = number(v, 0.25f, 1.0f);
+    else if (k == "model_interval") s.modelInterval = std::max(1, std::min(4, std::atoi(v.c_str())));
+    else if (k == "edit_cache") s.modelInterval = yes(v) ? std::max(2, s.modelInterval) : 1;
+    else if (k == "cache_low") s.cacheLow = number(v, 0.0f, 0.5f);
+    else if (k == "cache_high") s.cacheHigh = number(v, 0.001f, 1.0f);
+    else if (k == "cache_drop_limit") s.cacheDropLimit = number(v, 0.0f, 1.0f);
     else if (k == "history") s.history = v == "still" ? kStillHistory : yes(v) ? kFlowHistory : kNoHistory;
     else if (k == "exposure") s.exposure = number(v, 0.05f, 20.0f);
     else if (k == "color_strength") s.colorStrength = number(v, 0.0f, 1.0f);
@@ -643,7 +692,9 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "model" && !v.empty()) s.model = v;
     else if (k == "aside") s.aside = v;
   }
+  if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
   m->settings[content] = s;
+  m->forceRun = true;
   m->log("%s: %s · the network at %.0f %% of the picture · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s» · history %s · "
          "model «%s»%s%s",
          kContentNames[content], s.enabled ? "on" : "off", s.modelResolution * 100.0, presets::kStrengths[s.strengthPreset].name, s.intensity, s.localTone,
@@ -742,7 +793,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   const float scale = s.modelResolution;
   const uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
                  vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
-  nrnet::Entry *e = net->want(vw, vh, s.chain, m->queueFamily);
+  nrnet::Entry *e = net->want(vw, vh, s.chain ? 1 : 0, m->queueFamily);
   if (!e) {
     if (net->failed()) sayNetwork(m, net->failure());
     else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
@@ -750,8 +801,19 @@ uint32_t record(void *self, const ShvFrame *f) {
     return SHV_RECORD_NOTHING;
   }
   m->netSaid.clear(), m->toldWaiting = false;
+  /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
+  bool caching = s.modelInterval > 1 && m->netTraining != "single-frame";
+  if (caching && !m->cachePipeline) {
+    if (!m->counters.buffer && !makeBuffer(m, &m->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+      freeBuffer(m, &m->counters);
+    m->cachePipeline = makePipeline(m, kNrCacheViewerSpv, sizeof kNrCacheViewerSpv);
+    m->blendCachePipeline = makePipeline(m, kNrBlendCacheViewerSpv, sizeof kNrBlendCacheViewerSpv);
+    if (m->cachePipeline && m->blendCachePipeline && m->counters.buffer) m->log("the edit cache is made: the network on 1 frame of %d, its edit carried along the flow in between", s.modelInterval);
+    else m->log("the edit cache could not be made: the network runs on every frame");
+  }
+  caching = caching && m->cachePipeline && m->blendCachePipeline && m->counters.buffer;
   Work *w = workFor(m, shape);
-  NetSets *sets = w ? netSetsFor(m, w, e) : nullptr;
+  NetSets *sets = w ? netSetsFor(m, w, e, caching) : nullptr;
   if (!sets) return SHV_RECORD_NOTHING;
 
   /* the history: what kind this frame can have. A single-frame model was trained without one */
@@ -776,7 +838,9 @@ uint32_t record(void *self, const ShvFrame *f) {
   const uint64_t rec = ++m->records;
   const uint32_t slot = (uint32_t)(rec % kSlots);
   if (m->slots[slot].pending) m->lost++;
-  m->slots[slot] = {true, rec};
+  m->slots[slot] = {true, rec, false};
+  /* (0.3.0) carried, not run: only along a flow (or in place), with a history to carry from, while the interval allows it */
+  const bool carry = caching && history != kNoHistory && !m->forceRun && sets->carried + 1 < s.modelInterval;
   m->lastRecordedAt = t;
 
   const VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kCopy = VK_PIPELINE_STAGE_TRANSFER_BIT, kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -822,22 +886,38 @@ uint32_t record(void *self, const ShvFrame *f) {
   params.displayReferred = hdr ? 0.0f : 1.0f;
   params.farMask = s.farMask, params.farSoft = s.farSoft, params.hasDepth = depthGiven ? 1.0f : 0.0f;
   params.stillHistory = history == kStillHistory ? 1.0f : 0.0f;
+  params.cacheLow = s.cacheLow, params.cacheHigh = s.cacheHigh, params.cacheSlot = slot;
   (history != kNoHistory ? m->withHistory : m->withoutHistory)++;
   m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
   const uint32_t turn = sets->turn;
-  if (sets->fresh) fresh(m, cb, sets->history[0].image), fresh(m, cb, sets->history[1].image), sets->fresh = false;
+  if (carry) m->vk.CmdFillBuffer(cb, m->counters.buffer, slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t), 0);
+  if (sets->fresh) {
+    fresh(m, cb, sets->history[0].image), fresh(m, cb, sets->history[1].image);
+    if (caching) fresh(m, cb, sets->proxy[0].image), fresh(m, cb, sets->proxy[1].image);
+    sets->fresh = false;
+  }
   sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
   m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
-  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->prePipeline);
-  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][0], 0, nullptr);
-  m->vk.CmdDispatch(cb, (e->fullWidth + 7) / 8, (e->fullHeight + 7) / 8, 1);
-  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
-  net->play(e, cb);
-  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
-  /* the answer on the proxy, with the history: the next frame's history */
-  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->blendPipeline);
-  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
-  m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
+  if (carry) {
+    /* the last answer's edit, carried along the flow to this frame: the next frame's history too */
+    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->cachePipeline);
+    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
+    m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
+    sets->carried++, m->slots[slot].cached = true, m->cachedFrames++;
+  } else {
+    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->prePipeline);
+    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][0], 0, nullptr);
+    m->vk.CmdDispatch(cb, (e->fullWidth + 7) / 8, (e->fullHeight + 7) / 8, 1);
+    sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+    net->play(e, cb);
+    sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+    /* the answer on the proxy, with the history: the next frame's history (and, with the cache, the proxy it stands on) */
+    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, caching ? m->blendCachePipeline : m->blendPipeline);
+    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
+    m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
+    sets->carried = 0;
+    if (caching) m->forceRun = false;
+  }
   sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
   /* and back to the picture */
   m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
@@ -850,6 +930,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   transfer(m, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent, f->out.image, layoutOf(f->out), f->out.format, shape.extent);
   /* and whatever the viewer records next sees it */
   sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kAll, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  if (carry) sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 3);
   return SHV_RECORD_DONE;
 }
@@ -887,6 +968,7 @@ void writeStatus(Module *m, bool closing) {
   if (!out) return;
   fputs(text, out);
   fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
+  fprintf(out, "model_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n", s.modelInterval, m->cachedFrames, m->cacheLast, m->droppedLast);
   fclose(out);
   rename(tmp, path);
 }
@@ -907,6 +989,14 @@ void tick(void *self, uint64_t presented) {
       s.pending = false;
       const double whole = (double)(v[3 * 2] - v[0]) * m->nsPerTick * 1e-6, net = (double)(v[2 * 2] - v[1 * 2]) * m->nsPerTick * 1e-6;
       m->ran++, m->lastRanAt = t;
+      if (s.cached) {
+        /* (0.3.0) carried, not run: what it took, and how much it dropped. Many dropped pixels and the next frame runs the network */
+        m->cacheSum += net, m->cacheN++, m->cacheLast = net, m->allLast = whole;
+        const uint32_t *counted = (const uint32_t *)m->counters.mapped + i * 2;
+        m->droppedLast = counted[1] ? (double)counted[0] / (double)counted[1] : 0.0;
+        if (m->droppedLast > m->settings[m->content].cacheDropLimit) m->forceRun = true;
+        continue;
+      }
       m->netSum += net, m->netN++, m->netMax = std::max(m->netMax, net), m->netMin = std::min(m->netMin, net), m->netLast = net, m->allLast = whole;
       /* the frame that carried the weights is not a frame's cost */
       if (s.record != m->uploadRecord) m->netAllSum += net, m->netAllN++;
