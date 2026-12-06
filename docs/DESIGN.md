@@ -49,6 +49,24 @@ a module outright, without a manifest: for tests. The module carries its own C++
 `neural_plugin.h` is also the model for the interfaces of SpatialHub's other plugins: C only, one version constant,
 `struct_size` first in every struct that may grow, and a table of host functions instead of symbols to link.
 
+**Install, switch off, uninstall.**
+
+| | |
+|---|---|
+| Install the plugin (this user, no root) | `tools/install-user.sh` |
+| Until the installed SpatialHub's layer has the hook | `tools/dev-layer.sh install /path/to/VkLayer_odysseyvk_capa.so` (a build of the hook's branch). It keeps a copy under `~/.local/share/spatialhub/neural-dev-layer/` and makes the user's two layer manifests name it; the user's manifest comes before the system's of the same layer name, so one layer is loaded, never two. The copy does not follow SpatialHub's updates: `tools/dev-layer.sh status` says when the installed layer is newer. |
+| Switch it off for a game, while it runs | `enabled = 0` in that game's section of `~/.config/spatialhub/plugins/neural.conf`, or the menu. Within a second. |
+| Switch it off everywhere | `enabled = 0` under `[default]` and no game section with `enabled = 1`. A game without `SPATIALHUB_NEURAL=1` in its environment never loads the plugin at all. |
+| **Uninstall, one command** | `tools/install-user.sh --remove`: the plugin's folder, the layer copy, and the two manifests back as they were. The settings file stays. |
+
+As installed on the development machine on 2026-12-06: the plugin in `~/.local/share/spatialhub/plugins/neural/`, the
+layer copy (SpatialHub 2.6.32's layer plus the hook) through `dev-layer.sh`, and the settings with `[default]` off and
+Raji (`[730390]`) on, before DLSS, with the test tint left of the compare line. Checked there without a game: a
+process with `ODYSSEYVK=1` loads that one layer, once; with `SPATIALHUB_NEURAL=1` and Raji's id the plugin loads from
+its folder and holds; with another game's id, or with Neural Forge's variable, it does not. The installed 2.6.32
+launcher does not set `SPATIALHUB_NEURAL=1` yet (the hook's branch does), so until the next package a game needs that
+variable in its own launch options, and Neural Forge off for it.
+
 **On for a game** when both hold: the game's environment has `SPATIALHUB_NEURAL=1`, and the library loads and speaks
 the interface's version. `spatialhub game`, the launcher every SpatialHub launch line already goes through, sets the
 variable from the game's settings at each launch (the Steam line does not have to be rewritten). Without both, the

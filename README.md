@@ -34,7 +34,12 @@ tools/install-user.sh --remove
 ```
 
 or system-wide with `cmake --install build --prefix /usr` (to `/usr/lib/spatialhub/plugins/neural/`). It needs a
-SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for now).
+SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for now). Until the
+installed SpatialHub has it, `tools/dev-layer.sh install /path/to/VkLayer_odysseyvk_capa.so` makes this user's games
+load a build of that branch's layer instead (`tools/dev-layer.sh status` and `remove`).
+
+**Uninstall, one command:** `tools/install-user.sh --remove` takes out the plugin and that layer copy and puts the
+layer manifests back. To only switch it off, set `enabled = 0` in the settings below.
 
 ## Try it
 

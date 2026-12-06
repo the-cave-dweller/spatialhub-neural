@@ -1,7 +1,7 @@
 #!/bin/sh
 # install-user.sh — the built plugin into the user's own plugin folder, where SpatialHub's layer finds it. No root.
 #   tools/install-user.sh [BUILD]        (BUILD: the CMake build folder, `build` by default)
-#   tools/install-user.sh --remove
+#   tools/install-user.sh --remove       the plugin, and the layer copy of tools/dev-layer.sh if there is one
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 to=${XDG_DATA_HOME:-$HOME/.local/share}/spatialhub/plugins/neural
@@ -9,6 +9,8 @@ if [ "${1:-}" = "--remove" ]; then
   rm -f -- "$to/plugin.conf" "$to/layer.so"
   rmdir -- "$to" 2>/dev/null || true
   echo "removed from $to"
+  "$here/tools/dev-layer.sh" remove   # and the layer copy with the hook, if this user has one
+  echo "the settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/spatialhub/plugins/neural.conf"
   exit 0
 fi
 from=${1:-$here/build}/plugin
