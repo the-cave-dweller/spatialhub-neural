@@ -19,8 +19,14 @@
        hands one over; with `history = still` and no flow it is read where the pixel is, which is right for whatever
        does not move (a desktop); else the network runs without one. A single-frame model never gets one;
      - the settings are the content's own: [desktop], [video], [viewer] (neural_viewer.h). Nothing of a game's section;
-     - the compare line comes with each frame (the viewer's preview line), not from the settings;
-     - one pass: `passes` is not read here.
+     - the compare line comes with each frame (the viewer's preview line), not from the settings.
+
+   (0.3.1) UP TO THREE PASSES, as the layer's module has them (`passes`, `pass2_scale`, `pass2_intensity`, `pass2_preset`,
+   `pass2_style`, `pass2_local_tone`…, and the same for pass 3): the network again on its own answer. Each pass at a size of
+   its own (0: the first's), with a history of its own, reading what the pass before it wrote (`out` copied back to `in`);
+   the grade only with the last. The edit cache acts on the whole chain: on a frame every pass runs the network, or every
+   pass carries its own last edit along the flow; never some of each. The compare line holds: on its other side each pass
+   writes back what it read, which is the picture as it came.
 
    NEVER TWICE ON ONE PICTURE: when a renderer inside the game is acting (this plugin's layer module, or Neural Forge), the
    viewer says so with an `aside = <reason>` line after the settings and this module records nothing until the line goes.
@@ -53,7 +59,7 @@
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
-#define SHN_VERSION_TEXT "0.3.0"
+#define SHN_VERSION_TEXT "0.3.1"
 #endif
 
 namespace {
@@ -113,6 +119,7 @@ struct Params {
 };
 
 enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };
+constexpr int kPasses = 3;   /* (0.3.1) the network at most this many times on one frame */
 const char *const kContentNames[SHV_CONTENT_COUNT] = {"desktop", "video", "game"};
 
 /* one kind of content's settings (configure) */
@@ -129,6 +136,15 @@ struct Settings {
   int history = kFlowHistory;
   bool autoMask = true, movingNoise = false, chain = false;
   float farMask = 0.0f, farSoft = 0.05f;
+  /* (0.3.1) the network again on its own answer, up to three times, as the layer's module: a later pass at a size of its own
+     (0: the first's) and a strength multiplier; its own look where it says one (passN_preset, passN_style, passN_local_tone…),
+     else the first pass's. kAsFirst: not said */
+  int passes = 1;
+  float passScale[kPasses] = {0, 0, 0}, passIntensity[kPasses] = {1, 1, 1};
+  static constexpr float kAsFirst = -100.0f;
+  float passBase[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passTone[kPasses] = {kAsFirst, kAsFirst, kAsFirst},
+        passStructure[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passSkin[kPasses] = {kAsFirst, kAsFirst, kAsFirst};
+  int passStyle[kPasses] = {-1, -1, -1};
   std::string model = "official";
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
 };
@@ -146,6 +162,7 @@ struct Shape {
 };
 struct NetSets {
   uint64_t serial = 0;   /* nrnet::Entry::serial */
+  int pass = 0;          /* (0.3.1) which of the frame's passes: each has a history of its own, even at the same size */
   VkDescriptorPool pool = VK_NULL_HANDLE;
   Image history[2];      /* the network's answers kept from frame to frame: one is read while the other is written, by turns */
   VkDescriptorSet sets[2][3] = {};   /* [which history is read][before the network · the blend · back to the picture] */
@@ -167,7 +184,7 @@ struct Work {
 };
 
 constexpr uint32_t kSlots = 16;   /* records whose timestamps may be pending at once */
-constexpr uint32_t kStamps = 4;   /* start, before the network, after it, end */
+constexpr uint32_t kStamps = 2 + kPasses + 1;   /* start, before the network, after each pass (written for every pass, run or not), end */
 
 struct Module {
   ShvHost host{};
@@ -205,6 +222,8 @@ struct Module {
   uint64_t uploadRecord = 0;
   bool uploadRan = false, toldWaiting = false, toldShape = false, toldFormat = false;
   uint32_t netSize[2] = {0, 0}, sourceSize[2] = {0, 0};
+  int passesLast = 0;                  /* (0.3.1) how many passes the last frame that ran the network had, and what each took */
+  double passLast[kPasses] = {0, 0, 0};
 
   Settings settings[SHV_CONTENT_COUNT];
   uint32_t content = SHV_CONTENT_DESKTOP;   /* of the last frame offered */
@@ -215,6 +234,7 @@ struct Module {
     bool pending = false;
     uint64_t record = 0;
     bool cached = false;
+    int passes = 1;
   } slots[kSlots];
   uint64_t records = 0, ticks = 0;
   long ran = 0, skipped = 0, lost = 0, asideFrames = 0;
@@ -356,11 +376,11 @@ void transfer(Module *m, VkCommandBuffer cb, VkImage from, VkImageLayout fromLay
 VkImageLayout layoutOf(const ShvImage &im) { return im.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : im.layout; }
 
 /* what the network's passes use with one of its sizes: the two history images and the sets, made once and never written again */
-NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, bool cache) {
+NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, int pass, bool cache) {
   for (NetSets &n : w->netSets)
-    if (n.serial == e->serial && n.cache == cache) return &n;
+    if (n.serial == e->serial && n.pass == pass && n.cache == cache) return &n;
   NetSets n;
-  n.serial = e->serial, n.cache = cache;
+  n.serial = e->serial, n.pass = pass, n.cache = cache;
   const VkExtent2D size{e->width, e->height};
   const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * 6},
@@ -693,14 +713,38 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
     else if (k == "model" && !v.empty()) s.model = v;
     else if (k == "aside") s.aside = v;
+    /* (0.3.1) the passes, with the layer module's keys, ranges and meaning (plugin.cpp) */
+    else if (k == "passes") s.passes = std::max(1, std::min(kPasses, std::atoi(v.c_str())));
+    else if (k == "pass2_scale") s.passScale[1] = number(v, 0.0f, 1.0f);
+    else if (k == "pass3_scale") s.passScale[2] = number(v, 0.0f, 1.0f);
+    else if (k == "pass2_intensity") s.passIntensity[1] = number(v, 0.0f, 4.0f);
+    else if (k == "pass3_intensity") s.passIntensity[2] = number(v, 0.0f, 4.0f);
+    else if (k.size() > 6 && k.compare(0, 4, "pass") == 0 && (k[4] == '2' || k[4] == '3') && k[5] == '_') {
+      /* a later pass's own look: a preset sets its four values, a line after it changes one */
+      const int n = k[4] - '1';
+      const std::string what = k.substr(6);
+      if (what == "preset" && presets::strengthNamed(v) >= 0) {
+        const presets::Strength &ps = presets::kStrengths[presets::strengthNamed(v)];
+        s.passBase[n] = ps.intensity, s.passTone[n] = ps.localTone, s.passStructure[n] = ps.localStructure, s.passSkin[n] = ps.skinStructure;
+      } else if (what == "style" && presets::styleNamed(v) >= 0) s.passStyle[n] = presets::styleNamed(v);
+      else if (what == "local_tone") s.passTone[n] = number(v, 0.0f, 4.0f);
+      else if (what == "local_structure") s.passStructure[n] = number(v, 0.0f, 4.0f);
+      else if (what == "skin_structure") s.passSkin[n] = number(v, -1.0f, 4.0f);
+    }
   }
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
   m->settings[content] = s;
   m->forceRun = true;
   if (m->net) m->net->retry();   /* a build that failed is tried again with the new settings, not 30 s later */
-  m->log("%s: %s · the network at %.0f %% of the picture · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s» · history %s · "
+  char passesSaid[200] = "";
+  for (int k = 1; k < s.passes; k++) {
+    const size_t used = std::strlen(passesSaid);
+    snprintf(passesSaid + used, sizeof passesSaid - used, " · pass %d at %.0f %%, intensity ×%.2f", k + 1,
+             (s.passScale[k] > 0.0f ? s.passScale[k] : s.modelResolution) * 100.0, s.passIntensity[k]);
+  }
+  m->log("%s: %s · the network %d time(s), at %.0f %% of the picture%s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s» · history %s · "
          "model «%s»%s%s",
-         kContentNames[content], s.enabled ? "on" : "off", s.modelResolution * 100.0, presets::kStrengths[s.strengthPreset].name, s.intensity, s.localTone,
+         kContentNames[content], s.enabled ? "on" : "off", s.passes, s.modelResolution * 100.0, passesSaid, presets::kStrengths[s.strengthPreset].name, s.intensity, s.localTone,
          s.localStructure, s.skinStructure, presets::kStyles[s.style].name,
          s.history == kFlowHistory ? "along the viewer's flow" : s.history == kStillHistory ? "along the flow, or in place without one" : "off", s.model.c_str(),
          s.aside.empty() ? "" : " · STANDING ASIDE: ", s.aside.c_str());
@@ -793,16 +837,23 @@ uint32_t record(void *self, const ShvFrame *f) {
   const bool depthGiven = f->depth.image != VK_NULL_HANDLE && f->depth.extent.width > 1 && formatHas(m, f->depth.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
   if (flowGiven) shape.flowExtent = f->flow.extent, shape.flowFormat = f->flow.format;
   if (depthGiven) shape.depthExtent = f->depth.extent;
-  const float scale = s.modelResolution;
-  const uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
-                 vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
-  nrnet::Entry *e = net->want(vw, vh, s.chain ? 1 : 0, m->queueFamily);
-  if (!e) {
-    if (net->failed()) sayNetwork(m, net->failure());
-    else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
-    m->skipped++;
-    return SHV_RECORD_NOTHING;
+  /* (0.3.1) the network's size for every pass: a later pass at its own scale, or the first's. Until every one is ready the
+     frame is shown as it came */
+  const int passes = s.passes;
+  nrnet::Entry *entries[kPasses] = {};
+  for (int k = 0; k < passes; k++) {
+    const float scale = k > 0 && s.passScale[k] > 0.0f ? s.passScale[k] : s.modelResolution;
+    const uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
+                   vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
+    entries[k] = net->want(vw, vh, s.chain ? 1 : 0, m->queueFamily);
+    if (!entries[k]) {
+      if (net->failed()) sayNetwork(m, net->failure());
+      else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
+      m->skipped++;
+      return SHV_RECORD_NOTHING;
+    }
   }
+  nrnet::Entry *e = entries[0];
   m->netSaid.clear(), m->toldWaiting = false;
   /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
   bool caching = s.modelInterval > 1 && m->netTraining != "single-frame";
@@ -818,34 +869,42 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   caching = caching && m->cachePipeline && m->blendCachePipeline && m->counters.buffer;
   Work *w = workFor(m, shape);
-  NetSets *sets = w ? netSetsFor(m, w, e, caching) : nullptr;
-  if (!sets) return SHV_RECORD_NOTHING;
+  if (!w) return SHV_RECORD_NOTHING;
+  /* every pass's sets made first, then found: making one may move the others (a vector) */
+  NetSets *sets[kPasses] = {};
+  for (int k = 0; k < passes; k++)
+    if (!netSetsFor(m, w, entries[k], k, caching)) return SHV_RECORD_NOTHING;
+  for (int k = 0; k < passes; k++) sets[k] = netSetsFor(m, w, entries[k], k, caching);
 
-  /* the history: what kind this frame can have. A single-frame model was trained without one */
+  /* the history: what kind each pass can have. A single-frame model was trained without one */
   const bool temporal = m->netTraining != "single-frame";
-  const bool follows = !sets->fresh && f->frame > sets->lastFrame && !(f->flags & SHV_FRAME_RESET);
-  int history = kNoHistory;
-  if (temporal && follows && s.history != kNoHistory) {
-    if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history = kFlowHistory;
-    else if (s.history == kStillHistory) history = kStillHistory;
+  int history[kPasses] = {kNoHistory, kNoHistory, kNoHistory};
+  for (int k = 0; k < passes; k++) {
+    const bool follows = !sets[k]->fresh && f->frame > sets[k]->lastFrame && !(f->flags & SHV_FRAME_RESET);
+    if (temporal && follows && s.history != kNoHistory) {
+      if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history[k] = kFlowHistory;
+      else if (s.history == kStillHistory) history[k] = kStillHistory;
+    }
   }
   const bool hdr = (f->flags & SHV_FRAME_HDR) != 0;
   const double t = now();
   if (!m->toldShape || w->usedTick == 0)
-    m->toldShape = true, m->log("%s: %ux%u format %d, %s · the network on %ux%u of it · flow %s · depth map %s", kContentNames[f->content], shape.extent.width,
+    m->toldShape = true, m->log("%s: %ux%u format %d, %s · the network on %ux%u of it%s · flow %s · depth map %s", kContentNames[f->content], shape.extent.width,
                                 shape.extent.height, (int)shape.format, hdr ? "HDR through the game's proxy" : "display-referred (its own proxy)", e->width, e->height,
-                                flowGiven ? "given" : "none", depthGiven ? "given" : "none");
+                                passes > 1 ? ", then again on its own answer" : "", flowGiven ? "given" : "none", depthGiven ? "given" : "none");
   w->usedTick = m->ticks + 1, w->usedAt = t;
-  e->usedFrame = m->ticks + 1, e->usedAt = t;
+  for (int k = 0; k < passes; k++) entries[k]->usedFrame = m->ticks + 1, entries[k]->usedAt = t;
   m->sourceSize[0] = shape.extent.width, m->sourceSize[1] = shape.extent.height, m->netSize[0] = e->width, m->netSize[1] = e->height;
-  m->historyNow = history;
+  m->historyNow = history[0];
 
   const uint64_t rec = ++m->records;
   const uint32_t slot = (uint32_t)(rec % kSlots);
   if (m->slots[slot].pending) m->lost++;
-  m->slots[slot] = {true, rec, false};
-  /* (0.3.0) carried, not run: only along a flow (or in place), with a history to carry from, while the interval allows it */
-  const bool carry = caching && history != kNoHistory && !m->forceRun && sets->carried + 1 < s.modelInterval;
+  m->slots[slot] = {true, rec, false, passes};
+  /* (0.3.0) carried, not run: only along a flow (or in place), with a history to carry from, while the interval allows it.
+     (0.3.1) for the whole chain or not at all: every pass must have its history, and they run and carry together */
+  bool carry = caching && !m->forceRun;
+  for (int k = 0; k < passes; k++) carry = carry && history[k] != kNoHistory && sets[k]->carried + 1 < s.modelInterval;
   m->lastRecordedAt = t;
 
   const VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kCopy = VK_PIPELINE_STAGE_TRANSFER_BIT, kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -868,68 +927,88 @@ uint32_t record(void *self, const ShvFrame *f) {
   Params params{};
   params.size[0] = (int32_t)shape.extent.width, params.size[1] = (int32_t)shape.extent.height;
   params.depthSize[0] = (int32_t)shape.depthExtent.width, params.depthSize[1] = (int32_t)shape.depthExtent.height;
-  params.hasMotion = history == kFlowHistory ? 1 : 0;
   params.strength = std::min(1.0f, s.intensity);
   /* no line: it is at the left edge with the edit on its right, which is the whole picture */
   params.split = f->compare_split >= 0.0f ? std::min(1.0f, f->compare_split) : 0.0f, params.side = 1.0f;
   params.white = 1.0f;
-  params.fullWidth = e->fullWidth, params.fullHeight = e->fullHeight, params.validWidth = e->width, params.validHeight = e->height;
-  /* with a history the noise is new every frame, as the network's own runtime has it; without one the same noise each
-     time keeps what the network invents still */
-  params.seed = history != kNoHistory || s.movingNoise ? (uint32_t)rec : 0u;
   params.autoMask = s.autoMask ? 1.0f : 0.0f;
   params.paperWhite = hdr ? (f->paper_white > 0.0f ? f->paper_white : 1.0f) / s.exposure : 1.0f;
   params.colorStrength = s.colorStrength;
-  params.intensity = s.intensity, params.localTone = s.localTone, params.localStructure = s.localStructure, params.skinStructure = s.skinStructure;
-  params.style = (float)s.style;
-  params.gradeShadows = s.gradeShadows, params.gradeContrast = s.gradeContrast, params.gradeSaturation = s.gradeSaturation, params.gradeWarmth = s.gradeWarmth;
-  params.scaled = e->width != shape.extent.width || e->height != shape.extent.height ? 1u : 0u;
-  params.historyValid = history != kNoHistory ? 1u : 0u;
   params.blendScale = net->blendScale();
   params.motionScaleX = f->flow_scale[0], params.motionScaleY = f->flow_scale[1];
   params.motionLanes = f->flow_lanes ? 1.0f : 0.0f;
   params.displayReferred = hdr ? 0.0f : 1.0f;
   params.farMask = s.farMask, params.farSoft = s.farSoft, params.hasDepth = depthGiven ? 1.0f : 0.0f;
-  params.stillHistory = history == kStillHistory ? 1.0f : 0.0f;
   params.cacheLow = s.cacheLow, params.cacheHigh = s.cacheHigh, params.cacheSlot = slot;
-  (history != kNoHistory ? m->withHistory : m->withoutHistory)++;
-  m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
-  const uint32_t turn = sets->turn;
+  (history[0] != kNoHistory ? m->withHistory : m->withoutHistory)++;
   if (carry) m->vk.CmdFillBuffer(cb, m->counters.buffer, slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t), 0);
-  if (sets->fresh) {
-    fresh(m, cb, sets->history[0].image), fresh(m, cb, sets->history[1].image);
-    if (caching) fresh(m, cb, sets->proxy[0].image), fresh(m, cb, sets->proxy[1].image);
-    sets->fresh = false;
-  }
-  sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
-  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
-  if (carry) {
-    /* the last answer's edit, carried along the flow to this frame: the next frame's history too */
-    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->cachePipeline);
-    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
-    m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
-    sets->carried++, m->slots[slot].cached = true, m->cachedFrames++;
-  } else {
-    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->prePipeline);
-    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][0], 0, nullptr);
-    m->vk.CmdDispatch(cb, (e->fullWidth + 7) / 8, (e->fullHeight + 7) / 8, 1);
+  for (int k = 0; k < passes; k++) {
+    nrnet::Entry *pe = entries[k];
+    NetSets *n = sets[k];
+    if (k > 0) {
+      /* (0.3.1) the next pass reads what this one wrote; the parameters' buffer is written again once the last pass has read it */
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+      transfer(m, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent, w->in.image, VK_IMAGE_LAYOUT_GENERAL,
+               VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent);
+    }
+    params.hasMotion = history[k] == kFlowHistory ? 1 : 0;
+    params.fullWidth = pe->fullWidth, params.fullHeight = pe->fullHeight, params.validWidth = pe->width, params.validHeight = pe->height;
+    /* with a history the noise is new every frame, as the network's own runtime has it; without one the same noise each
+       time keeps what the network invents still. Each pass its own */
+    params.seed = history[k] != kNoHistory || s.movingNoise ? (uint32_t)rec + 0x9E3779B9u * (uint32_t)k : (uint32_t)k;
+    /* the first pass's look, or a later one's own where it says one; a later pass's intensity times its multiplier */
+    const auto own = [&](float mine, float first) { return k > 0 && mine != Settings::kAsFirst ? mine : first; };
+    params.intensity = own(s.passBase[k], s.intensity) * (k > 0 ? s.passIntensity[k] : 1.0f);
+    params.localTone = own(s.passTone[k], s.localTone), params.localStructure = own(s.passStructure[k], s.localStructure);
+    params.skinStructure = own(s.passSkin[k], s.skinStructure);
+    params.style = (float)(k > 0 && s.passStyle[k] >= 0 ? s.passStyle[k] : s.style);
+    /* the grade goes on the picture once: with the last pass */
+    const bool last = k == passes - 1;
+    params.gradeShadows = last ? s.gradeShadows : 0.0f, params.gradeContrast = last ? s.gradeContrast : 0.0f;
+    params.gradeSaturation = last ? s.gradeSaturation : 0.0f, params.gradeWarmth = last ? s.gradeWarmth : 0.0f;
+    params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height ? 1u : 0u;
+    params.historyValid = history[k] != kNoHistory ? 1u : 0u;
+    params.stillHistory = history[k] == kStillHistory ? 1.0f : 0.0f;
+    m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
+    const uint32_t turn = n->turn;
+    if (n->fresh) {
+      fresh(m, cb, n->history[0].image), fresh(m, cb, n->history[1].image);
+      if (caching) fresh(m, cb, n->proxy[0].image), fresh(m, cb, n->proxy[1].image);
+      n->fresh = false;
+    }
+    sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
+    if (k == 0) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
+    if (carry) {
+      /* the last answer's edit, carried along the flow to this frame: the next frame's history too */
+      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->cachePipeline);
+      m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][1], 0, nullptr);
+      m->vk.CmdDispatch(cb, (pe->width + 7) / 8, (pe->height + 7) / 8, 1);
+      n->carried++;
+    } else {
+      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->prePipeline);
+      m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][0], 0, nullptr);
+      m->vk.CmdDispatch(cb, (pe->fullWidth + 7) / 8, (pe->fullHeight + 7) / 8, 1);
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+      net->play(pe, cb);
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+      /* the answer on the proxy, with the history: the next frame's history (and, with the cache, the proxy it stands on) */
+      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, caching ? m->blendCachePipeline : m->blendPipeline);
+      m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][1], 0, nullptr);
+      m->vk.CmdDispatch(cb, (pe->width + 7) / 8, (pe->height + 7) / 8, 1);
+      n->carried = 0;
+    }
     sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
-    net->play(e, cb);
-    sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
-    /* the answer on the proxy, with the history: the next frame's history (and, with the cache, the proxy it stands on) */
-    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, caching ? m->blendCachePipeline : m->blendPipeline);
-    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
-    m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
-    sets->carried = 0;
-    if (caching) m->forceRun = false;
+    /* and back to the picture */
+    m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
+    m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][2], 0, nullptr);
+    m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
+    n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t;
+    m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
   }
-  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
-  /* and back to the picture */
-  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
-  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][2], 0, nullptr);
-  m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
-  sets->turn = 1 - turn, sets->lastFrame = f->frame, sets->lastAt = t;
-  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2);
+  /* the passes that did not run have their stamps too, all of them right after the last that did */
+  for (int k = passes; k < kPasses; k++) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
+  if (carry) m->slots[slot].cached = true, m->cachedFrames++;
+  else if (caching) m->forceRun = false;
   sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
   /* into the viewer's own image, whole */
   transfer(m, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent, f->out.image, layoutOf(f->out), f->out.format, shape.extent);
@@ -941,7 +1020,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->vk.CmdCopyBuffer(cb, m->counters.buffer, m->countersHost.buffer, 1, &r);
     sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   }
-  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 3);
+  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + kStamps - 1);
   return SHV_RECORD_DONE;
 }
 
@@ -956,16 +1035,23 @@ void writeStatus(Module *m, bool closing) {
   else if (m->net->failed()) net = "failed", why = m->net->failure();
   else net = "ready";
   const double t = now();
+  /* (0.3.1) `pass_ms` stays one number, the whole record with all its passes (an older SpatialHub reads it so); each pass's
+     own is in `pass_each_ms` */
+  char each[80] = "";
+  for (int k = 0; k < std::max(1, m->passesLast); k++) {
+    const size_t used = std::strlen(each);
+    snprintf(each + used, sizeof each - used, "%s%.3f", k ? "," : "", m->passLast[k]);
+  }
   char text[2400];
   /* everything but the two ages, which change by themselves: the file is written at once when any of this changes */
   const int n = snprintf(text, sizeof text,
                          "pid = %d\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\ncapable = %d\ncontent = %s\nenabled = %d\nenabled_desktop = %d\n"
                          "enabled_video = %d\nenabled_game = %d\naside = %s\nnetwork = %s\nreason = %s\nmodel = %s\ntraining = %s\nsource_size = %ux%u\n"
-                         "network_size = %ux%u\nnetwork_ms = %.3f\npass_ms = %.3f\nhistory = %s\nmodel_resolution = %.3f\n",
+                         "network_size = %ux%u\nnetwork_ms = %.3f\npass_ms = %.3f\npasses = %d\npass_each_ms = %s\nhistory = %s\nmodel_resolution = %.3f\n",
                          (int)getpid(), m->deviceName.c_str(), closing ? 1 : 0, m->cannot.empty() ? 1 : 0, kContentNames[m->content], s.enabled ? 1 : 0,
                          m->settings[SHV_CONTENT_DESKTOP].enabled ? 1 : 0, m->settings[SHV_CONTENT_VIDEO].enabled ? 1 : 0, m->settings[SHV_CONTENT_GAME].enabled ? 1 : 0,
                          s.aside.c_str(), net.c_str(), why.c_str(), m->net ? m->netModel.c_str() : s.model.c_str(), m->net ? m->netTraining.c_str() : "",
-                         m->sourceSize[0], m->sourceSize[1], m->netSize[0], m->netSize[1], m->netLast, m->allLast,
+                         m->sourceSize[0], m->sourceSize[1], m->netSize[0], m->netSize[1], m->netLast, m->allLast, s.passes, each,
                          m->historyNow == kFlowHistory ? "flow" : m->historyNow == kStillHistory ? "still" : "off", (double)s.modelResolution);
   if (n <= 0) return;
   const bool changed = m->statusSaid != text;
@@ -997,7 +1083,10 @@ void tick(void *self, uint64_t presented) {
       for (uint32_t q = 0; q < kStamps; q++) all = all && v[q * 2 + 1];
       if (!all) continue;
       s.pending = false;
-      const double whole = (double)(v[3 * 2] - v[0]) * m->nsPerTick * 1e-6, net = (double)(v[2 * 2] - v[1 * 2]) * m->nsPerTick * 1e-6;
+      /* (0.3.1) the whole record · every pass from the first's start to the last's end (the stamps of passes that did not
+         run are right after the last that did) */
+      const double whole = (double)(v[(kStamps - 1) * 2] - v[0]) * m->nsPerTick * 1e-6,
+                   net = (double)(v[(1 + kPasses) * 2] - v[1 * 2]) * m->nsPerTick * 1e-6;
       m->ran++, m->lastRanAt = t;
       if (s.cached) {
         /* (0.3.0) carried, not run: what it took, and how much it dropped. Many dropped pixels and the next frame runs the network */
@@ -1008,6 +1097,8 @@ void tick(void *self, uint64_t presented) {
         continue;
       }
       m->netSum += net, m->netN++, m->netMax = std::max(m->netMax, net), m->netMin = std::min(m->netMin, net), m->netLast = net, m->allLast = whole;
+      m->passesLast = s.passes;
+      for (int k = 0; k < kPasses; k++) m->passLast[k] = k < s.passes ? (double)(v[(2 + k) * 2] - v[(1 + k) * 2]) * m->nsPerTick * 1e-6 : 0.0;
       /* the frame that carried the weights is not a frame's cost */
       if (s.record != m->uploadRecord) m->netAllSum += net, m->netAllN++;
       if (m->uploadRecord && s.record == m->uploadRecord) m->uploadRan = true, m->uploadRecord = 0;

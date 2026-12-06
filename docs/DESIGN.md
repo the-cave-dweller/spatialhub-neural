@@ -415,8 +415,8 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `neural_forge` | 1: Neural Forge is the one chosen where both go in the game (section 13) | SpatialHub's launcher |
 
 The viewer's module (section 14) reads sections of its own in the same file, `[desktop]`, `[video]`, `[viewer]` and
-`[viewer:<Steam app id>]`, with the look's keys above (not `placement`, `compare…`, `debug`, `network`, `passes…` or
-`motion_…`) and three of its own: `far_mask`, `far_soft` and `model`; its `history` also takes `still`.
+`[viewer:<Steam app id>]`, with the look's keys above (not `placement`, `compare…`, `debug`, `network` or `motion_…`;
+`passes…` since 0.3.1) and three of its own: `far_mask`, `far_soft` and `model`; its `history` also takes `still`.
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
@@ -1034,7 +1034,9 @@ Nothing is inherited from `[default]` or from a game's in-game section (SpatialH
 checks it both ways). Keys: `enabled`, `preset`, `intensity`, `local_tone`, `local_structure`, `skin_structure`,
 `style`, `model_resolution`, `history` (0, 1, `still`), `far_mask`, `far_soft`, `model`, and `exposure`,
 `color_strength`, `auto_mask`, `noise`, `chain` as in section 9. Since 0.3.0 also the grade of section 15 (`grade_shadows`, `grade_contrast`,
-`grade_saturation`, `grade_warmth`), on the same parameter block: the grade's four values first, the viewer's own after them. One pass: `passes` is not read here.
+`grade_saturation`, `grade_warmth`), on the same parameter block: the grade's four values first, the viewer's own after them. Since 0.3.1 also `passes` and the later passes' keys
+(`pass2_scale`, `pass2_intensity`, `pass2_preset`, `pass2_style`, `pass2_local_tone`, `pass2_local_structure`,
+`pass2_skin_structure`, and `pass3_…`), with the layer module's ranges and meaning (14.14).
 In the menu (Efectos › Renderizado neuronal): the videos' page and the desktop's page have the tab now, with their own
 rows and «Perfiles de vídeos» / «Perfiles del escritorio»; on a game's page «Dónde corre» has «En el visor» as its
 third place, which writes `[viewer]` or `[viewer:<id>]` and takes our in-game renderer off for that page. Profiles:
@@ -1140,6 +1142,20 @@ bench measured its frame, not the game), and the look compared by eye against th
 `src/neural_viewer_host.h`, `src/neural_stage.*`, `src/vkdev.*` (the device's wish), `src/vkweave.*` (`neuralSource`),
 `src/vkview.cpp`, `src/neural_where.h`, `src/preferencias.cpp`, `tools/test_neural_viewer.cpp`,
 `tools/test_neural_section.cpp`, `tools/weft_test.cpp` (`carry`).
+
+### 14.14 Several passes in the viewer (plugin 0.3.1)
+
+`passes = 2` or `3` in a viewer section runs the network again on its own answer, as the layer's module does (13.4):
+each pass at its own size (`passN_scale`, 0 the first's), with a history of its own (its own sets, even at the same
+size), reading what the pass before it wrote (`out` copied back to `in`), its intensity times `passN_intensity` and its
+own look where it says one; the grade only with the last. On the other side of the compare line each pass writes back
+what it read, so the line still shows the picture as it came. The edit cache acts on the whole chain: a frame either
+runs the network in every pass or carries every pass's last edit along the flow, never some of each, and the chain
+runs whenever any pass has no history to carry from; the dropped part is counted over all the passes together. The
+status file keeps `pass_ms` one number (the whole record, all passes: an older SpatialHub reads it so) and adds
+`passes = N` and `pass_each_ms = a,b,c` (each pass with its small passes around it, from the last frame that ran the
+network). NOT DONE: a later pass's history is not dropped when `passes` goes down and back up; it is read again on the
+next frame that has it, as one size's history already was when `model_resolution` came back to it.
 
 ## 15. The look's controls, measured, and the looks that come with the plugin (6 Dec 2026)
 

@@ -33,6 +33,28 @@ run "an SDR capture, the compare line in the middle" --size 1280x720 --frames 8
 run "half the picture for the network, no line, as a video" --size 1280x720 --frames 6 --content video --set "model_resolution = 0.5" --split -1
 run "a picture that moves, with the flow that says so" --size 1280x720 --frames 8 --flow shift --split -1
 run "the edit cache: the network on one frame of two, its edit carried along the flow" --size 1280x720 --frames 10 --flow shift --split -1 --set "model_interval = 2"
+# (0.3.1) several passes: each at its own size, with its own history, the next reading what the one before wrote. The status
+# file keeps `pass_ms` one number and says each pass's time
+passes() {   # N: the status file says N passes and N times
+  grep -q "^passes = $1$" "$tmp"/neural-viewer-status-* &&
+    grep -Eq "^pass_each_ms = [0-9.]+(,[0-9.]+){$(($1 - 1))}$" "$tmp"/neural-viewer-status-* &&
+    grep -Eq "^pass_ms = [0-9.]+$" "$tmp"/neural-viewer-status-* ||
+    { echo "FAILED  the status file does not say $1 passes and each one's time"; failed=1; }
+  sed -n 's/^\(network_size\|network_ms\|pass_ms\|pass_each_ms\) = /        \1 = /p' "$tmp"/neural-viewer-status-*
+}
+rm -f -- "$tmp"/neural-viewer-status-*
+run "two passes: the second at a quarter of the picture, half as strong, along the flow" --size 1280x720 --frames 8 --flow shift --split -1 \
+  --set "model_resolution = 0.5" --set "passes = 2" --set "pass2_scale = 0.25" --set "pass2_intensity = 0.5"
+passes 2
+rm -f -- "$tmp"/neural-viewer-status-*
+run "three passes, the compare line in the middle: the second at its own size and strength, the third with a look of its own" \
+  --size 1280x720 --frames 8 --set "model_resolution = 0.5" --set "passes = 3" --set "pass2_scale = 0.333" --set "pass2_intensity = 1.5" \
+  --set "pass3_preset = light" --set "pass3_intensity = 0.5" --set "grade_contrast = 0.2"
+passes 3
+rm -f -- "$tmp"/neural-viewer-status-*
+run "two passes with the edit cache: the chain runs or carries as one" --size 1280x720 --frames 10 --flow shift --split -1 \
+  --set "model_resolution = 0.5" --set "passes = 2" --set "pass2_scale = 0.25" --set "model_interval = 2"
+grep -Eq "^cached = [1-9]" "$tmp"/neural-viewer-status-* || { echo "FAILED  two passes with the edit cache carried no frame"; failed=1; }
 run "no flow: the history in place" --size 1280x720 --frames 6 --flow none --set "history = still"
 run "no flow and no history" --size 1280x720 --frames 6 --flow none --set "history = 0" --content game
 run "an HDR capture, through the game's proxy" --size 1280x720 --frames 6 --hdr

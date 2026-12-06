@@ -23,6 +23,10 @@ motion in between; in Raji 47 → 57 frames a second at full size), and models o
 adapter merged onto your own extraction, a fine-tune, compared with the official one across the compare line): see
 [docs/MODELS.md](docs/MODELS.md) and section 16 of the design.
 
+**In 0.3.1:** the viewer runs up to three passes too (`passes`, `pass2_scale`, `pass2_intensity`, `pass2_preset`… as
+in a game), each at its own size and with its own history; its status file says each pass's time (`pass_each_ms`).
+Section 14.14 of the design.
+
 - The network code is OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence and one line
   changed (`UPSTREAM.md`). It needs an RTX 40 or newer (`VK_NV_cuda_kernel_launch`).
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
@@ -122,7 +126,7 @@ runs one picture through it and times each frame on the card.
 
 ## In the viewer
 
-With 0.3.0 installed and a SpatialHub that has the viewer's side (2.7.5 on, branch `claude/neural-viewer` for now),
+With 0.3.0 or newer installed (several passes from 0.3.1) and a SpatialHub that has the viewer's side (2.7.5 on, branch `claude/neural-viewer` for now),
 Efectos › Renderizado neuronal has «En el visor» as a place to run for a game, and pages of their own for the videos
 and the desktop. The same settings file, sections of their own:
 
@@ -136,6 +140,9 @@ history = still         # 0 | 1 (along the viewer's optical flow) | still (that,
 [video]
 enabled = 1
 model_resolution = 0.5
+passes = 2              # (0.3.1) the network again on its own answer, up to 3
+pass2_scale = 0.333     # the second pass's own size (0: the first's)
+pass2_intensity = 0.5   # and its strength, times the intensity
 
 [viewer]                # any game through the viewer; [viewer:730390] is a game's own
 enabled = 0
