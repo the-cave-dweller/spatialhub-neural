@@ -1,0 +1,492 @@
+/* hold_test.cpp — the hold, without a game: a small Vulkan program that does around a kernel launch what a game does
+   around a DLSS evaluate, run through SpatialHub's real layer with this plugin in it. No window, no swapchain.
+
+   Each «frame» records ONE command buffer, as DXVK does:
+       colour (render size), depth and motion vectors are filled
+       the game's own compute pass is bound and dispatched (marker 0)           ← the game's compute state
+       its push constant changes to 1
+       launch 0: reads colour, depth, motion as textures; history as a surface   ← the plugin goes BEFORE this one
+       colour is blitted, enlarged, into the output                              (what the upscaler does with what it read)
+       launch 1: reads history as a texture; the output as a surface             ← the plugin goes AFTER this one
+       the game's pass is dispatched again with NOTHING bound again (marker 1)
+       colour, output and the markers are copied out
+   and checks, once the card has run it:
+     - the first frames, while the layer identifies the evaluate, come out untouched;
+     - from then on the colour carries the test pass left of the compare line and is as it was right of it;
+     - the output carries the enlarged EDITED colour (the «upscaler» read what the plugin wrote), and the after-pass over it;
+     - both markers are right: the game's pipeline, descriptor set and push constants survived.
+
+   The layer and the plugin come from the environment (tests/run_hold_test.sh sets it):
+       VK_IMPLICIT_LAYER_PATH=<dir with the layer's manifest> ODYSSEYVK=1 SPATIALHUB_NEURAL=1
+       SPATIALHUB_NEURAL_PLUGIN=<libspatialhub_neural.so> SPATIALHUB_NEURAL_CONFIG=<file>
+   Without them it runs the same commands and expects every frame untouched (`--expect none`): the game's side alone.
+
+   The layer counts frames, reads its settings and asks the plugin for its timings at each vkQueuePresentKHR. There is no
+   window here, so each frame ends with a present of NO swapchain: not a valid call, but one the layer handles before the
+   driver sees it and the driver answers at once. `--no-present` leaves it out (the hold itself does not need it).
+
+   Frames are 6 ms apart: the layer does not edit one image twice within 4 ms (see capa/neural_hook.h in SpatialHub).
+
+   Usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none]
+                    [--descriptor-buffer] [--no-present] */
+#include <vulkan/vulkan.h>
+
+#include <unistd.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "game_pass_spv.h"
+
+#define CHECK(x) \
+  do { \
+    const VkResult r_ = (x); \
+    if (r_ != VK_SUCCESS) { \
+      std::fprintf(stderr, "hold_test: %s failed (%d) at line %d\n", #x, (int)r_, __LINE__); \
+      std::exit(2); \
+    } \
+  } while (0)
+
+static float halfToFloat(uint16_t h) {
+  const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+  float v;
+  if (e == 0) v = std::ldexp((float)m, -24);
+  else if (e == 31) v = m ? NAN : INFINITY;
+  else v = std::ldexp((float)(m | 1024), (int)e - 25);
+  return s ? -v : v;
+}
+
+struct Img {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  uint32_t w = 0, h = 0;
+};
+struct Buf {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void *mapped = nullptr;
+};
+
+static VkPhysicalDevice g_pd;
+static VkDevice g_dev;
+static VkPhysicalDeviceMemoryProperties g_mem;
+
+static uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want) {
+  for (uint32_t i = 0; i < g_mem.memoryTypeCount; i++)
+    if ((bits & (1u << i)) && (g_mem.memoryTypes[i].propertyFlags & want) == want) return i;
+  std::fprintf(stderr, "hold_test: no memory type\n");
+  std::exit(2);
+}
+static Img makeImage(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkImageAspectFlags aspect) {
+  Img im;
+  im.format = f, im.w = w, im.h = h;
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ci.imageType = VK_IMAGE_TYPE_2D, ci.format = f, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL, ci.usage = usage;
+  CHECK(vkCreateImage(g_dev, &ci, nullptr, &im.image));
+  VkMemoryRequirements mr{};
+  vkGetImageMemoryRequirements(g_dev, im.image, &mr);
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = mr.size, ai.memoryTypeIndex = memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  CHECK(vkAllocateMemory(g_dev, &ai, nullptr, &im.memory));
+  CHECK(vkBindImageMemory(g_dev, im.image, im.memory, 0));
+  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  vi.image = im.image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = f, vi.subresourceRange = {aspect, 0, 1, 0, 1};
+  CHECK(vkCreateImageView(g_dev, &vi, nullptr, &im.view));
+  return im;
+}
+static Buf makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void *chain = nullptr) {
+  Buf b;
+  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  ci.size = size, ci.usage = usage;
+  CHECK(vkCreateBuffer(g_dev, &ci, nullptr, &b.buffer));
+  VkMemoryRequirements mr{};
+  vkGetBufferMemoryRequirements(g_dev, b.buffer, &mr);
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.pNext = chain;
+  ai.allocationSize = mr.size;
+  ai.memoryTypeIndex = memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  CHECK(vkAllocateMemory(g_dev, &ai, nullptr, &b.memory));
+  CHECK(vkBindBufferMemory(g_dev, b.buffer, b.memory, 0));
+  CHECK(vkMapMemory(g_dev, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+  return b;
+}
+static void toGeneral(VkCommandBuffer cb, const Img &im, VkImageAspectFlags aspect) {
+  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = im.image, b.subresourceRange = {aspect, 0, 1, 0, 1};
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+static void wait(VkCommandBuffer cb) {
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+int main(int argc, char **argv) {
+  std::string gpu, expect = "both";
+  VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+  int frames = 8;
+  bool descriptorBuffer = false, presents = true;
+  for (int i = 1; i < argc; i++) {
+    const std::string a = argv[i];
+    if (a == "--gpu" && i + 1 < argc) gpu = argv[++i];
+    else if (a == "--format" && i + 1 < argc) colorFormat = std::string(argv[++i]) == "r11g11b10" ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+    else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
+    else if (a == "--expect" && i + 1 < argc) expect = argv[++i];
+    else if (a == "--descriptor-buffer") descriptorBuffer = true;
+    else if (a == "--no-present") presents = false;
+    else {
+      std::fprintf(stderr, "usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none] [--descriptor-buffer] [--no-present]\n");
+      return 2;
+    }
+  }
+  const bool expectBefore = expect == "both" || expect == "before", expectAfter = expect == "both" || expect == "after";
+
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.pApplicationName = "hold_test", app.apiVersion = VK_API_VERSION_1_3;
+  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ici.pApplicationInfo = &app;
+  const char *const instanceExts[] = {VK_KHR_SURFACE_EXTENSION_NAME};   /* only so that the device may have vkQueuePresentKHR */
+  if (presents) ici.enabledExtensionCount = 1, ici.ppEnabledExtensionNames = instanceExts;
+  VkInstance inst;
+  CHECK(vkCreateInstance(&ici, nullptr, &inst));
+  uint32_t n = 0;
+  vkEnumeratePhysicalDevices(inst, &n, nullptr);
+  std::vector<VkPhysicalDevice> pds(n);
+  vkEnumeratePhysicalDevices(inst, &n, pds.data());
+  g_pd = VK_NULL_HANDLE;
+  VkPhysicalDeviceProperties props{};
+  for (VkPhysicalDevice pd : pds) {
+    VkPhysicalDeviceProperties p{};
+    vkGetPhysicalDeviceProperties(pd, &p);
+    if (p.vendorID != 0x10DE || (!gpu.empty() && !std::strstr(p.deviceName, gpu.c_str()))) continue;
+    g_pd = pd, props = p;
+    break;
+  }
+  if (!g_pd) {
+    std::fprintf(stderr, "hold_test: SKIP, no NVIDIA card%s%s\n", gpu.empty() ? "" : " named ", gpu.c_str());
+    return 77;
+  }
+  vkGetPhysicalDeviceMemoryProperties(g_pd, &g_mem);
+  uint32_t qn = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(g_pd, &qn, nullptr);
+  std::vector<VkQueueFamilyProperties> qf(qn);
+  vkGetPhysicalDeviceQueueFamilyProperties(g_pd, &qn, qf.data());
+  uint32_t family = 0;
+  for (uint32_t i = 0; i < qn; i++)
+    if ((qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+      family = i;
+      break;
+    }
+  const float prio = 1.0f;
+  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  qci.queueFamilyIndex = family, qci.queueCount = 1, qci.pQueuePriorities = &prio;
+  std::vector<const char *> exts = {VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME};
+  if (presents) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  VkPhysicalDeviceDescriptorBufferFeaturesEXT dbf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+  VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  if (descriptorBuffer) {
+    exts.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+    dbf.descriptorBuffer = VK_TRUE, bda.bufferDeviceAddress = VK_TRUE;
+    dbf.pNext = &bda, dci.pNext = &dbf;
+  }
+  dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci;
+  dci.enabledExtensionCount = (uint32_t)exts.size(), dci.ppEnabledExtensionNames = exts.data();
+  CHECK(vkCreateDevice(g_pd, &dci, nullptr, &g_dev));
+  VkQueue queue;
+  vkGetDeviceQueue(g_dev, family, 0, &queue);
+  auto handleOf = (PFN_vkGetImageViewHandleNVX)vkGetDeviceProcAddr(g_dev, "vkGetImageViewHandleNVX");
+  auto createModule = (PFN_vkCreateCuModuleNVX)vkGetDeviceProcAddr(g_dev, "vkCreateCuModuleNVX");
+  auto createFunction = (PFN_vkCreateCuFunctionNVX)vkGetDeviceProcAddr(g_dev, "vkCreateCuFunctionNVX");
+  auto launch = (PFN_vkCmdCuLaunchKernelNVX)vkGetDeviceProcAddr(g_dev, "vkCmdCuLaunchKernelNVX");
+  auto destroyFunction = (PFN_vkDestroyCuFunctionNVX)vkGetDeviceProcAddr(g_dev, "vkDestroyCuFunctionNVX");
+  auto destroyModule = (PFN_vkDestroyCuModuleNVX)vkGetDeviceProcAddr(g_dev, "vkDestroyCuModuleNVX");
+  auto present = presents ? (PFN_vkQueuePresentKHR)vkGetDeviceProcAddr(g_dev, "vkQueuePresentKHR") : nullptr;
+  if (!handleOf || !createModule || !createFunction || !launch) {
+    std::fprintf(stderr, "hold_test: SKIP, %s has no kernel launches (VK_NVX_binary_import)\n", props.deviceName);
+    return 77;
+  }
+  std::printf("hold_test: %s · colour %s · %d frames · expecting %s%s\n", props.deviceName, colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? "RGBA16F" : "R11G11B10F",
+              frames, expect.c_str(), descriptorBuffer ? " · the game binds with descriptor buffers" : "");
+
+  /* the «game's» images: render 320x180, output 640x360 */
+  const uint32_t W = 320, H = 180, OW = 640, OH = 360;
+  const VkImageUsageFlags kCopy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  Img color = makeImage(colorFormat, W, H, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  Img depth = makeImage(VK_FORMAT_D32_SFLOAT, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_ASPECT_DEPTH_BIT);
+  Img motion = makeImage(VK_FORMAT_R16G16_SFLOAT, W, H, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  Img history = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  Img output = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  Img readColor = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, W, H, kCopy, VK_IMAGE_ASPECT_COLOR_BIT);
+  VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+  sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  VkSampler sampler;
+  CHECK(vkCreateSampler(g_dev, &sci, nullptr, &sampler));
+  auto handle = [&](const Img &im, VkDescriptorType type) {
+    VkImageViewHandleInfoNVX hi{VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX};
+    hi.imageView = im.view, hi.descriptorType = type, hi.sampler = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VK_NULL_HANDLE : sampler;
+    return (uint64_t)handleOf(g_dev, &hi);
+  };
+  /* as DLSS registers them: the game's inputs as textures, its own images and the output as surfaces */
+  const uint64_t hColor = handle(color, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hDepth = handle(depth, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                 hMotion = handle(motion, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hHistoryS = handle(history, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                 hHistoryT = handle(history, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hOutput = handle(output, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  std::printf("hold_test: handles: colour 0x%llx depth 0x%llx motion 0x%llx history 0x%llx/0x%llx output 0x%llx\n", (unsigned long long)hColor,
+              (unsigned long long)hDepth, (unsigned long long)hMotion, (unsigned long long)hHistoryS, (unsigned long long)hHistoryT, (unsigned long long)hOutput);
+
+  /* the kernel */
+  std::ifstream pf(SHN_TEST_PTX);
+  std::stringstream ps;
+  ps << pf.rdbuf();
+  std::string ptx = ps.str();
+  if (ptx.empty()) {
+    std::fprintf(stderr, "hold_test: cannot read %s\n", SHN_TEST_PTX);
+    return 2;
+  }
+  VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX};
+  mci.dataSize = ptx.size() + 1, mci.pData = ptx.c_str();
+  VkCuModuleNVX module;
+  CHECK(createModule(g_dev, &mci, nullptr, &module));
+  VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX};
+  fci.module = module, fci.pName = "mock_upscaler";
+  VkCuFunctionNVX function;
+  CHECK(createFunction(g_dev, &fci, nullptr, &function));
+
+  /* the game's own compute pass, with its descriptor set (or descriptor buffer) and a push constant */
+  Buf marker = makeBuffer(16, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (descriptorBuffer ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0), nullptr);
+  VkMemoryAllocateFlagsInfo addressable{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+  addressable.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  if (descriptorBuffer) {   /* buffers named by address need memory made for it */
+    vkDestroyBuffer(g_dev, marker.buffer, nullptr), vkFreeMemory(g_dev, marker.memory, nullptr);
+    marker = makeBuffer(16, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &addressable);
+  }
+  Buf probe = makeBuffer(32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                 (descriptorBuffer ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
+                         descriptorBuffer ? &addressable : nullptr);
+  *(uint32_t *)marker.mapped = 0xC0DE0000u;
+  const VkDescriptorSetLayoutBinding bind[] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  lci.flags = descriptorBuffer ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0;
+  lci.bindingCount = 2, lci.pBindings = bind;
+  VkDescriptorSetLayout setLayout;
+  CHECK(vkCreateDescriptorSetLayout(g_dev, &lci, nullptr, &setLayout));
+  const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+  VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  plci.setLayoutCount = 1, plci.pSetLayouts = &setLayout, plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &range;
+  VkPipelineLayout layout;
+  CHECK(vkCreatePipelineLayout(g_dev, &plci, nullptr, &layout));
+  VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  smci.codeSize = sizeof kGamePassSpv, smci.pCode = kGamePassSpv;
+  VkShaderModule shader;
+  CHECK(vkCreateShaderModule(g_dev, &smci, nullptr, &shader));
+  VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cpci.flags = descriptorBuffer ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0;
+  cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, cpci.stage.module = shader, cpci.stage.pName = "main";
+  cpci.layout = layout;
+  VkPipeline pipeline;
+  CHECK(vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline));
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  Buf descriptors;
+  VkDeviceAddress descriptorsAt = 0;
+  auto bindBuffers = (PFN_vkCmdBindDescriptorBuffersEXT)vkGetDeviceProcAddr(g_dev, "vkCmdBindDescriptorBuffersEXT");
+  auto setOffsets = (PFN_vkCmdSetDescriptorBufferOffsetsEXT)vkGetDeviceProcAddr(g_dev, "vkCmdSetDescriptorBufferOffsetsEXT");
+  if (!descriptorBuffer) {
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 1, dpci.poolSizeCount = 2, dpci.pPoolSizes = sizes;
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(g_dev, &dpci, nullptr, &pool));
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = pool, dai.descriptorSetCount = 1, dai.pSetLayouts = &setLayout;
+    CHECK(vkAllocateDescriptorSets(g_dev, &dai, &set));
+    const VkDescriptorBufferInfo bi0{marker.buffer, 0, VK_WHOLE_SIZE}, bi1{probe.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wr[2]{};
+    wr[0].sType = wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wr[0].dstSet = wr[1].dstSet = set, wr[0].descriptorCount = wr[1].descriptorCount = 1;
+    wr[0].dstBinding = 0, wr[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wr[0].pBufferInfo = &bi0;
+    wr[1].dstBinding = 1, wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[1].pBufferInfo = &bi1;
+    vkUpdateDescriptorSets(g_dev, 2, wr, 0, nullptr);
+  } else {
+    auto layoutSize = (PFN_vkGetDescriptorSetLayoutSizeEXT)vkGetDeviceProcAddr(g_dev, "vkGetDescriptorSetLayoutSizeEXT");
+    auto bindingOffset = (PFN_vkGetDescriptorSetLayoutBindingOffsetEXT)vkGetDeviceProcAddr(g_dev, "vkGetDescriptorSetLayoutBindingOffsetEXT");
+    auto getDescriptor = (PFN_vkGetDescriptorEXT)vkGetDeviceProcAddr(g_dev, "vkGetDescriptorEXT");
+    auto addressOf = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_dev, "vkGetBufferDeviceAddress");
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT dbp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &dbp;
+    vkGetPhysicalDeviceProperties2(g_pd, &p2);
+    VkDeviceSize size = 0, off0 = 0, off1 = 0;
+    layoutSize(g_dev, setLayout, &size);
+    bindingOffset(g_dev, setLayout, 0, &off0), bindingOffset(g_dev, setLayout, 1, &off1);
+    descriptors = makeBuffer(size + 256, VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &addressable);
+    VkBufferDeviceAddressInfo ba{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    ba.buffer = descriptors.buffer;
+    descriptorsAt = addressOf(g_dev, &ba);
+    VkDescriptorAddressInfoEXT a0{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT}, a1{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT};
+    ba.buffer = marker.buffer;
+    a0.address = addressOf(g_dev, &ba), a0.range = 16;
+    ba.buffer = probe.buffer;
+    a1.address = addressOf(g_dev, &ba), a1.range = 32;
+    VkDescriptorGetInfoEXT gi{VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+    gi.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gi.data.pUniformBuffer = &a0;
+    getDescriptor(g_dev, &gi, dbp.uniformBufferDescriptorSize, (uint8_t *)descriptors.mapped + off0);
+    gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gi.data.pStorageBuffer = &a1;
+    getDescriptor(g_dev, &gi, dbp.storageBufferDescriptorSize, (uint8_t *)descriptors.mapped + off1);
+  }
+
+  Buf outColor = makeBuffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT), outOutput = makeBuffer((VkDeviceSize)OW * OH * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, pci.queueFamilyIndex = family;
+  VkCommandPool pool;
+  CHECK(vkCreateCommandPool(g_dev, &pci, nullptr, &pool));
+  VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cai.commandPool = pool, cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, cai.commandBufferCount = 1;
+  VkCommandBuffer cb;
+  CHECK(vkAllocateCommandBuffers(g_dev, &cai, &cb));
+
+  /* what a launch looks like through DXVK and vkd3d-proton: CUDA's parameter buffer in the «extras» list, extraCount 1 */
+  struct KernelParams {
+    uint64_t a, b, c, d;
+    int32_t width, height;
+  };
+  KernelParams k0{hColor, hDepth, hMotion, hHistoryS, (int32_t)W, (int32_t)H}, k1{hHistoryT, hOutput, 0, 0, (int32_t)OW, (int32_t)OH};
+  size_t ksize = sizeof(KernelParams);
+  const void *extras0[5] = {(void *)1, &k0, (void *)2, &ksize, nullptr}, *extras1[5] = {(void *)1, &k1, (void *)2, &ksize, nullptr};
+  VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX};
+  li.function = function;
+  li.gridDimX = li.gridDimY = li.gridDimZ = 1, li.blockDimX = li.blockDimY = li.blockDimZ = 1;
+  li.extraCount = 1;
+
+  const float base[3] = {0.50f, 0.25f, 0.75f};
+  const float luma = 0.2126f * base[0] + 0.7152f * base[1] + 0.0722f * base[2];
+  const float before[3] = {luma * 1.45f, luma * 0.45f, luma * 1.35f};
+  auto near = [&](const float *got, const float *want) {
+    for (int c = 0; c < 3; c++)
+      if (std::fabs(got[c] - want[c]) > 0.02f + 0.03f * std::fabs(want[c])) return false;
+    return true;
+  };
+  auto pixel = [&](const Buf &b, uint32_t w, uint32_t x, uint32_t y, float *out) {
+    const uint16_t *h = (const uint16_t *)b.mapped + ((size_t)y * w + x) * 4;
+    for (int c = 0; c < 3; c++) out[c] = halfToFloat(h[c]);
+  };
+  int failures = 0, held = 0;
+  for (int frame = 0; frame < frames; frame++) {
+    std::memset(probe.mapped, 0, 32);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cb, &bi));
+    toGeneral(cb, color, VK_IMAGE_ASPECT_COLOR_BIT), toGeneral(cb, depth, VK_IMAGE_ASPECT_DEPTH_BIT), toGeneral(cb, motion, VK_IMAGE_ASPECT_COLOR_BIT);
+    toGeneral(cb, history, VK_IMAGE_ASPECT_COLOR_BIT), toGeneral(cb, output, VK_IMAGE_ASPECT_COLOR_BIT), toGeneral(cb, readColor, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, wholeDepth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    const VkClearColorValue cc{{base[0], base[1], base[2], 1.0f}}, cm{{0.5f, -0.5f, 0.0f, 0.0f}}, zero{{0, 0, 0, 0}};
+    const VkClearDepthStencilValue cd{0.25f, 0};
+    vkCmdClearColorImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &whole);
+    vkCmdClearColorImage(cb, motion.image, VK_IMAGE_LAYOUT_GENERAL, &cm, 1, &whole);
+    vkCmdClearColorImage(cb, history.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
+    vkCmdClearColorImage(cb, output.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
+    vkCmdClearDepthStencilImage(cb, depth.image, VK_IMAGE_LAYOUT_GENERAL, &cd, 1, &wholeDepth);
+    wait(cb);
+    /* the game's compute state, bound once */
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    if (descriptorBuffer) {
+      VkDescriptorBufferBindingInfoEXT dbi{VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT};
+      dbi.address = descriptorsAt, dbi.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      bindBuffers(cb, 1, &dbi);
+      const uint32_t index = 0;
+      const VkDeviceSize offset = 0;
+      setOffsets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &index, &offset);
+    } else {
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    }
+    uint32_t index = 0;
+    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &index);
+    vkCmdDispatch(cb, 1, 1, 1);
+    index = 1;
+    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &index);
+    wait(cb);
+    /* the «evaluate» */
+    li.pExtras = extras0;
+    launch(cb, &li);
+    wait(cb);
+    VkImageBlit up{};
+    up.srcSubresource = up.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    up.srcOffsets[1] = {(int32_t)W, (int32_t)H, 1}, up.dstOffsets[1] = {(int32_t)OW, (int32_t)OH, 1};
+    vkCmdBlitImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, output.image, VK_IMAGE_LAYOUT_GENERAL, 1, &up, VK_FILTER_NEAREST);
+    wait(cb);
+    li.pExtras = extras1;
+    launch(cb, &li);
+    /* the game goes on: nothing is bound again */
+    vkCmdDispatch(cb, 1, 1, 1);
+    wait(cb);
+    VkImageBlit same{};
+    same.srcSubresource = same.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    same.srcOffsets[1] = same.dstOffsets[1] = {(int32_t)W, (int32_t)H, 1};
+    vkCmdBlitImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, readColor.image, VK_IMAGE_LAYOUT_GENERAL, 1, &same, VK_FILTER_NEAREST);
+    wait(cb);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {W, H, 1};
+    vkCmdCopyImageToBuffer(cb, readColor.image, VK_IMAGE_LAYOUT_GENERAL, outColor.buffer, 1, &r);
+    r.imageExtent = {OW, OH, 1};
+    vkCmdCopyImageToBuffer(cb, output.image, VK_IMAGE_LAYOUT_GENERAL, outOutput.buffer, 1, &r);
+    wait(cb);
+    CHECK(vkEndCommandBuffer(cb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1, si.pCommandBuffers = &cb;
+    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(queue));
+
+    const uint32_t *pr = (const uint32_t *)probe.mapped;
+    float left[3], right[3], outLow[3], outTop[3], outRight[3];
+    pixel(outColor, W, W / 4, H * 2 / 3, left), pixel(outColor, W, W * 3 / 4, H * 2 / 3, right);
+    /* in the output, clear of the before-pass's badge, which the «upscaler» enlarged with the rest */
+    pixel(outOutput, OW, OW / 4, OH * 2 / 3, outLow), pixel(outOutput, OW, OW * 2 / 5, OH / 6, outTop), pixel(outOutput, OW, OW * 3 / 4, OH * 2 / 3, outRight);
+    const bool edited = near(left, before), untouched = near(left, base);
+    /* the after-pass: cyan over the top third of whatever the output held */
+    const float *under = edited ? before : base;
+    const float lumaOut = 0.2126f * under[0] + 0.7152f * under[1] + 0.0722f * under[2];
+    const float after[3] = {lumaOut * 0.40f, lumaOut * 1.30f, lumaOut * 1.45f};
+    const bool afterDone = near(outTop, after), afterNot = near(outTop, under);
+    const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u;
+    const bool rightOk = near(right, base) && near(outRight, base);
+    const bool upscaledOk = near(outLow, under);   /* the «upscaler» read what was in the colour when it ran */
+    if (edited || afterDone) held++;
+    std::printf("hold_test: frame %d: colour left (%.3f %.3f %.3f) %s · right %s · output below the third %s, top third %s · game's markers %08x %08x %s\n",
+                frame, left[0], left[1], left[2], edited ? "EDITED before the upscaler" : untouched ? "untouched" : "UNEXPECTED",
+                rightOk ? "untouched" : "CHANGED", upscaledOk ? "is the enlarged colour" : "DIFFERS from the colour",
+                afterDone ? "EDITED after the upscaler" : afterNot ? "untouched" : "UNEXPECTED", pr[0], pr[1], stateOk ? "ok" : "WRONG");
+    if (!stateOk || !rightOk || !upscaledOk || !(edited || untouched) || !(afterDone || afterNot)) failures++;
+    /* two evaluates to identify, then every frame */
+    const bool late = frame >= 3;
+    if (late && expectBefore != edited) failures++, std::printf("hold_test:   expected the colour %s\n", expectBefore ? "edited" : "untouched");
+    if (late && expectAfter != afterDone) failures++, std::printf("hold_test:   expected the output %s\n", expectAfter ? "edited" : "untouched");
+    if (frame == 0 && (edited || afterDone)) failures++, std::printf("hold_test:   the first evaluate must go untouched\n");
+    if (present) {
+      VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+      present(queue, &pi);
+    }
+    usleep(6000);
+  }
+  vkDeviceWaitIdle(g_dev);
+  if (destroyFunction) destroyFunction(g_dev, function, nullptr);
+  if (destroyModule) destroyModule(g_dev, module, nullptr);
+  vkDestroyDevice(g_dev, nullptr);
+  vkDestroyInstance(inst, nullptr);
+  std::printf("hold_test: %s (%d of %d frames held, %d failures)\n", failures ? "FAILED" : "passed", held, frames, failures);
+  return failures ? 1 : 0;
+}

@@ -1,3 +1,8 @@
 build/
+build-*/
+# never the weights, nor anything extracted from NVIDIA files
 *.e4m3
 model/
+*.dll
+# dumps of the test pass
+*.rgba16f

@@ -1,0 +1,402 @@
+# SpatialHub Neural: design
+
+Rodolfo: «No veo por qué no podrías tener un modo before DLSS … si obtienes la profundidad DLSS directamente del juego.»
+
+SpatialHub's Vulkan layer already sits inside the game and already records a copy of the game's depth into the game's
+own command buffer right before DLSS's kernels. This project puts a neural rendering pass at that same point: on the
+colour DLSS is about to read ("before DLSS"), and on what it has just written ("after DLSS"). It is an optional plugin;
+SpatialHub runs the same without it.
+
+Status: milestone 1. The interface, the hook in the layer and the hold are built and tested; the pass itself is a test
+pass that marks the picture. The network is milestone 2. What is measured and what is not is in section 10.
+
+## 1. The two halves
+
+| | Where | What it holds |
+|---|---|---|
+| SpatialHub | `capa/neural_plugin.h` | The interface: a C ABI, version 1. |
+| | `capa/neural_hook.h` (inside `capa/spatialhub_layer.cpp`) | Finds DLSS's evaluate, calls the plugin, puts the game's compute state back. |
+| | `src/neural_plugin_ctl.h`, `src/launch_decision.h` (`ownNeural`) | Is the plugin installed, each game's settings file, and the launch rule. |
+| | `src/preferencias.cpp` (Efectos › Renderizado neuronal) | «Dónde corre» → «En el juego · SpatialHub», with its rows. |
+| This repository | `include/spatialhub/neural_plugin.h` | The same interface file, copied (`tools/check_interface.sh` compares them). |
+| | `src/plugin.cpp`, `shaders/test_pass.comp` | The plugin: the hold's commands and the pass. |
+| | `tests/` | The hold without a game: a Vulkan program that does what a game does around a DLSS evaluate. |
+| | `third_party/OpenDLSS-NR/` | The network's implementation (MIT), unchanged so far. |
+
+The layer is small and is meant to stay still: it knows nothing about networks, models or shaders. Everything that will
+change often is on this side.
+
+**Install.** The layer looks for `libspatialhub_neural.so` in, in order: `SPATIALHUB_NEURAL_PLUGIN` (a full path),
+`~/.local/share/spatialhub/neural/`, `/usr/lib/spatialhub/neural/`, `/usr/local/lib/spatialhub/neural/`, and the last
+two again under `/run/host` (where Steam's container shows the system's `/usr`). The user's own folder needs no root
+and is visible inside the container, so it is the default. The library carries its own C++ runtime, as the layer does.
+
+**On for a game** when both hold: the game's environment has `SPATIALHUB_NEURAL=1`, and the library loads and speaks
+the interface's version. `spatialhub game`, the launcher every SpatialHub launch line already goes through, sets the
+variable from the game's settings at each launch (the Steam line does not have to be rewritten). Without both, the
+layer hands the game none of this project's hooks and its kernel-launch hook pays one null check. Verified: with the
+layer alone, the test's frames come out as drawn and the log has no `[neural-plugin]` line.
+
+## 2. The interface (version 1)
+
+`neural_plugin.h` is the contract; this is its summary.
+
+- One export, `shn_plugin_entry(host_abi)`, returns the plugin's table or NULL. Another version is not loaded.
+- `query_device` (optional), before the game's device is created: device extensions and a chain of feature structs the
+  plugin needs. The layer adds the extensions the card has and the game did not ask for, and the chain unless the game
+  already passes one of its struct types; if the device cannot be created that way it is created as before and the
+  plugin is told (`features_added`). The network needs this (section 8); milestone 1 asks for nothing, so this path is
+  written but has not run with a request.
+- `create(host, info)` once the device exists: the device, its enabled extensions, the game's Steam id, the settings
+  file's path, a folder for dumps. NULL back keeps the plugin out of that device (a game creates several; only NVIDIA
+  ones with kernel launches are offered).
+- `configure(text)`: the settings file, whole, at first and whenever it changes. The layer looks once a second.
+- `record(frame)`: the call that matters. The game's command buffer, the stage, and the frame's images (colour, depth,
+  motion vectors, exposure) with format, extent, usage and, when tracked, layout. The plugin records its commands and
+  says what it did: nothing, done, done and compute state disturbed.
+- `present(frame)`: once per `vkQueuePresentKHR`. Timings, dumps, releasing what is no longer used.
+- `status()`: one line for the layer's ten-second summary.
+- `destroy()`: the layer has waited for the device to be idle.
+
+The host gives the plugin `log` (lines go to the layer's log behind `[neural-plugin]`, rate-limited there) and
+`device_proc` / `instance_proc`, which return the functions *below* the layer. The plugin never links Vulkan and its
+calls never come back through the layer's hooks.
+
+**What `record` may put in the game's command buffer:** barriers, transfer commands, queries, a compute pipeline with
+descriptor sets and dispatches, kernel launches. **What it may not:** push constants, anything on the graphics bind
+point, dynamic state, render passes, descriptor-buffer binds, secondary command buffers. The reasons are in section 4.
+
+The layer calls one plugin instance from one thread at a time and holds none of its own locks while it does. Nothing
+blocks: a plugin that is not ready returns "nothing" and the frame goes on untouched.
+
+## 3. Finding the evaluate
+
+Under Proton, DLSS reaches Vulkan as CUDA kernels: `vkCmdCuLaunchKernelNVX`, on image views it first registers with
+`vkGetImageViewHandleNVX`, as a texture (read with a sampler) or as a surface (storage). DXVK and vkd3d-proton pass
+each kernel's arguments as CUDA's parameter buffer, in the `pExtras` list `{1, buffer, 2, &size, 0}` with
+`extraCount = 1`. The layer reads that buffer (never writes it; at most 4 KiB) and looks its 8-byte words up among the
+registered handles. That gives, per launch, the images it names and how.
+
+No NGX parameters are visible from a Vulkan layer, so the roles are **inferred** (the frame carries
+`SHN_FRAME_INFERRED`):
+
+- An evaluate's **run** starts at the first launch in a command buffer that reads, as a texture, a colour-format image
+  DLSS never registered as a surface. That is the game's own colour: DLSS's internal images are surfaces.
+- When the command buffer ends, the run says what it saw: the colour's shape; a **depth** of the same size read as a
+  texture (this is what tells Super Resolution, also as DLAA, from Frame Generation, whose colour is the output's
+  size); the **output**, a colour surface at least as large that no launch reads as a texture, and the launch that
+  names it last; **motion vectors** (RG16F, texture only) and **exposure** (1x1 R16F/R32F, texture only).
+- A run that says the same as an earlier one is an **identification**. Up to four are kept, so that Frame
+  Generation's runs do not undo Super Resolution's. Nothing is held on the runs that identify (two frames).
+- From then on: the plugin goes **before** the first launch that names a colour of the identified shape, with that
+  very image (a game may hand DLSS its input in one of several images of one shape), and **after** the launch the
+  output was last named in. A held run that ends differently from what it was held as takes its identification back
+  and says so in the log.
+- One image is not edited twice within 4 ms: Frame Generation reads Super Resolution's input again right after it.
+  Presents cannot be used to tell them apart, because a game may record the next frame before the previous one is
+  presented. (The layer's depth copy uses the same 4 ms rule.)
+
+The depth handed to the plugin is the one the layer already chooses for the viewer (the depth DLSS registered that
+the game used as a depth target in the last three frames), when it has the colour's size; else the one the run named.
+
+**What inference cannot give**, and what it costs:
+
+| Missing | Needed for | Until then |
+|---|---|---|
+| Camera jitter | the network's history reprojection; the edit cache | history off, or reprojection without jitter (shimmer on still views) |
+| Motion vector units (`MV.Scale`), low-res or not | history, edit cache | assumed from the vectors' size |
+| `Reset` | dropping history on cuts | a scene-cut detector of our own |
+| Sub-rectangles (Unreal hands DLSS larger images than it renders) | working on the right pixels | the whole image is edited; harmless for a pass without padding rules, wrong for the network's padding |
+| The feature (SR, Ray Reconstruction, Frame Generation) by name | never holding RR's noisy input | the depth-size rule above; RR is not told apart from SR yet |
+| Pre-exposure | the HDR encode | measured from the frame |
+
+The answer to all of them is section 7.
+
+Handles are small numbers (measured: textures `0x1200008…`, surfaces `0xc`, `0xe`, or `0x194a` on a device that had
+made more views). A kernel argument that happens to equal a surface's handle would name an image the launch does not
+use. The run's log lines show every named image, so a wrong identification can be seen; none was seen so far.
+
+## 4. The hold
+
+"Hold" is the name of what Neural Forge does at this point; here it is an **insertion**: the layer is inside the
+recording of `vkCmdCuLaunchKernelNVX`, so the plugin's commands simply go into the game's command buffer in front of
+that launch (or behind it). Commands in a command buffer run in order. There is no second queue, no submit taken
+apart, no fence and no wait on the host.
+
+Neural Forge's first path is different: it splits the game's submit and puts command buffers of its own in between,
+which leaves the game's buffers untouched but only works when DLSS's buffer does not also hold the frame's rendering,
+and needs every watched image's layout at the submit. Its second path, for games that record frame and DLSS in one
+buffer, is this one. DXVK puts whole stretches of a frame in one buffer, so the insertion is needed anyway, and it
+covers both cases. A split hold is not planned.
+
+**What is recorded** (`src/plugin.cpp`, `record`), per stage:
+
+1. a timestamp;
+2. a global memory barrier: everything that wrote the game's images has finished;
+3. the game's colour → our `in` (RGBA16F): `vkCmdCopyImage` when the game's is RGBA16F, else a 1:1 nearest
+   `vkCmdBlitImage`, which converts (Raji and other Unreal games hand DLSS `B10G11R11_UFLOAT`);
+4. the game's depth → a buffer of ours (`vkCmdCopyImageToBuffer`, the depth aspect, raw; D32, D24 and D16, and R32
+   handed over as colour); its motion vectors → our `motion` (a blit to the colour's size);
+5. the pass's parameters, with `vkCmdUpdateBuffer` (in order with everything else, so two frames recorded ahead do
+   not see each other's);
+6. our compute pipeline, our descriptor set, a dispatch: `in`, depth, motion → `out`;
+7. `out` → the game's colour, in place (copy or blit, as in 3);
+8. a global barrier: every later command, the upscaler's kernels first, sees it; a timestamp.
+
+**The game's images are only touched with transfer commands.** No view of them is made and nothing of ours is bound
+to them, so they need only `TRANSFER_SRC` and `TRANSFER_DST`, which DXVK and vkd3d-proton give every image. A native
+Vulkan game does not; adding the usage at image creation is safe only where it leaves the image's memory
+requirements unchanged (engines that place images in their own heaps size them by those numbers). That check is not
+built; the plugin refuses such a colour and says so.
+
+**Layouts.** The layer does not track the game's layouts yet. The barriers in 2 and 8 are memory barriers, which
+claim no layout, and the transfers name `GENERAL`. NVIDIA's driver does not look at layouts (the layer's depth copy
+has relied on this since 1.13, in every game it runs in), and this project only runs where DLSS's kernels do, which is
+NVIDIA. The interface carries a layout per image for the day the layer tracks them.
+
+**The game's compute state** is the part that can go wrong silently. Step 6 binds a compute pipeline and a
+descriptor set. A kernel launch touches no bound state, so neither DXVK nor vkd3d-proton binds its own again after
+DLSS, and a later dispatch of the game would run with ours. The layer therefore keeps, per command buffer, every bind
+the game makes on the compute bind point, **in the order made**: descriptor sets with their dynamic offsets,
+descriptor-buffer offsets, embedded samplers, push descriptors (their writes copied), and the pipeline. After the
+plugin returns it replays them in that order, so that a later bind disturbs an earlier one exactly as it did the first
+time (layout compatibility is not modelled; the order makes it unnecessary). Only binds of the current recording are
+kept, so every handle replayed is one the buffer already uses.
+
+- **Push constants are not allowed** in the plugin: they are one block shared with the game's graphics stages and
+  binding a pipeline does not disturb them, so not touching them is the whole solution. Parameters go in a uniform
+  buffer written in the command buffer.
+- **Graphics state is never touched.**
+- **What cannot be replayed** marks the command buffer and the plugin is not called in it: a push descriptor with a
+  `pNext` chain or of a type not kept, a push through a template (the bind point is the template's, which is not
+  followed), a compute shader object, more than 8 sets or 32 dynamic offsets in one bind. Refusing is logged with its
+  reason and counted.
+- After `vkCmdExecuteCommands` the primary's state is undefined by the specification; the kept state is dropped.
+- Not in a secondary command buffer, not inside a render pass (both tracked), not in a pool of a queue family that
+  cannot compute.
+
+Tested (`tests/hold_test.cpp`): the "game" binds its pipeline, a descriptor set or a descriptor buffer, and a push
+constant, dispatches, launches the kernels, and dispatches again with nothing bound again. Both dispatches write the
+right marker with the plugin in between, with descriptor sets and with descriptor buffers.
+
+**Lifetime.** What the recorded commands use (our images, buffers, the descriptor set, which is written once and never
+updated) is kept until the device is destroyed, or until no frame has used it for 600 presents and 5 seconds (another
+render size). The layer waits for the device to be idle before `destroy`. And every game image the plugin is handed is
+marked as read in the layer, whose existing rule then defers the game's own destruction of it by ten presents: a copy
+recorded now runs later, and reading memory the game has freed meanwhile is an Xid 31.
+
+**Did it run?** Each hold has two timestamp queries. When both are available the card ran it; the plugin counts
+those (`the card ran N`) and their difference is the hold's time on the card. A hold whose slot comes round again 64
+holds later without having run is counted as lost.
+
+## 5. Failure modes
+
+Everything fails open: the frame goes to the upscaler as the game drew it.
+
+| What | What happens |
+|---|---|
+| Plugin missing, or another interface version | Not loaded; one log line; the game as without it. |
+| Neural Forge on in the same game | The layer does not load the plugin; the launcher takes Neural Forge out first when ours is chosen (section 9). |
+| A game with an anticheat | The layer is inert there, and so is this. |
+| Not an NVIDIA card, or no kernel launches | The plugin is not offered the device. |
+| Launch parameters that cannot be read | That launch is matched to nothing (counted). |
+| Roles not identified, or the output not found | Nothing held before, or nothing after; the log says what each run named. |
+| Inside a render pass, secondary buffer, compute state not replayable, queue cannot compute | Refused with its reason, counted, first time logged. |
+| The colour cannot be copied both ways, or blitted | The plugin refuses and says which usage or format. |
+| No memory for a frame of that size | The plugin records nothing. |
+| The device cannot be created with what the plugin asked for | Created as before; the plugin is told. |
+| The plugin's pass is wrong | The picture is wrong, the game is not: only our own images are bound to it. |
+
+Not handled yet: a device lost while a hold is pending (the game is gone anyway); VRAM pressure (the network will
+need a guard that steps the model resolution down and then off).
+
+## 6. What Neural Forge handles that this must
+
+Read from its documentation (`docs/ARCHITECTURE.md` 4.2–4.10, `PRE_UPSCALER_DESIGN.md`, `PROTON_NGX.md`,
+`LESSONS.md`) for understanding. Neural Forge's layer is AGPL-3.0-or-later; none of its code is here and none was
+copied. Each item is a fact about games and drivers that any implementation meets.
+
+| Their finding | Here |
+|---|---|
+| The game's compute state must be bound again after work inside DLSS's buffer; a graphics-only push after a kept one must be replayed | State replayed in order (section 4). We never push constants, so there is nothing of the second kind. |
+| Nothing into a secondary buffer, another queue family's pool, a buffer for simultaneous use | First two refused. Simultaneous use: not checked yet. |
+| Chaining the network's launches through device counters faulted the GPU inside the game's buffer (Black Myth: Wukong); barriers instead | For milestone 2: barriers between launches when recording into the game's buffer. |
+| Frame Generation's buffers were held too: three runs per frame, two on the wrong input | The depth-size rule, separate identifications, the 4 ms rule. Exact only with section 7. |
+| Ray Reconstruction's input is the noisy frame: never before the upscaler | Not told apart yet. Needs section 7; until then RR games should use «after DLSS». |
+| Inputs that cycle through images of one shape (Expedition 33) | Identified by shape; the image is the one the launch names. |
+| A game hands DLSS a rectangle of a larger image (Unreal) | The whole image is edited. Needs section 7 for the network. |
+| The depth DLSS is given may be a copy made in the launch buffer from one of two alternating images (GTA V) | The layer's own choice of depth already follows the game's alternating pair. |
+| A depth image released while a copy of it is pending: Xid 31 | The layer's deferred release, extended to every image handed to the plugin. |
+| Nothing freed under a frame in flight (closing the network under a timed-out frame: Xid 31) | Resources outlive their last use by 600 presents and 5 s; device idle before destroy. Milestone 2 must keep this when the network is rebuilt for another size. |
+| Adding image usage can change memory requirements (id Tech) | Usage is not added; such a colour is refused. |
+| The model wants a display-referred picture: an HDR encode around it, exposure from the game's 1x1 texture or measured | Milestone 2. The game's exposure image is already found and handed over. |
+| Pause menus and loading screens: DLSS stops, nothing to hold | Nothing is held when nothing launches; no other path takes over. |
+| A scene cut must drop the history | Milestone 2 (a luma thumbnail compared between holds, as there is no `Reset`). |
+| One network frame in flight; a failed build retried with a back-off | Milestone 2. |
+
+## 7. NGX's own words: Neural Forge's Proton, and ours
+
+**What Neural Forge's "patched Proton" is** (read from its `PROTON_NGX.md` and from the copy on this machine,
+`GE-Proton11-12-NeuralForge`): nothing of Proton is rebuilt. It is a hard-linked copy of an installed Proton with
+three files of its own: a `compatibilitytool.vdf` with the new name; the `proton` script with seven added lines that
+set two DLL overrides, `_nvngx=b` and the driver's own `Z:\…\nvidia\wine\_nvngx=n`; and
+`files/lib/wine/x86_64-windows/_nvngx.dll`, a Wine builtin that forwards NVIDIA's NGX core export by export and
+writes, around every `EvaluateFeature`, a record of what the game told NGX: which image is the colour input, depth,
+motion vectors, output and exposure, the jitter, the vectors' units, pre-exposure, reset, the sub-rectangles, and the
+feature (Super Resolution, Ray Reconstruction, Frame Generation). The records go to a ring in
+`/dev/shm/neural-forge-ngx-<pid>.ring`, which its layer reads and unlinks.
+
+**Why it exists.** Until its 4.0 Neural Forge inferred DLSS's inputs from the kernels, as section 3 does, "with rules
+that every new engine needed changed". The wrapper replaced inference with the game's own words. That is the
+per-game trouble it solved. It does **not** change how DLSS reaches Vulkan: no CUDA interop inside Wine, no queue or
+memory sharing, nothing in DXVK, vkd3d-proton or dxvk-nvapi. The kernels are launched through Vulkan on the Linux
+side either way, and a layer sees them on any Proton.
+
+**SpatialHub does not use it.** Checked across every branch: no NGX wrapper, ring reader or Proton patch in
+SpatialHub; the layer finds DLSS through the two NVX calls alone, in its own code (the approach Neural Forge started
+with). On this machine Steam's default compatibility tool is `GE-Proton11-12-NeuralForge`, so Neural Forge's wrapper
+is in fact loaded by every Proton game, but it only writes a ring when `NEURAL_FORGE_ENABLE=1`, and nothing of
+SpatialHub's reads it. The hold test in section 10 ran the game on stock `GE-Proton11-12`.
+
+**Which of those problems are ours:** all of the identification ones (the table in section 3). None of the
+transport ones.
+
+**What to do about it.** Three options were weighed:
+
+1. *Reuse Neural Forge's Proton when present.* Not workable: its wrapper writes the ring only with
+   `NEURAL_FORGE_ENABLE=1`, which also loads Neural Forge's layer, and the two renderers must never share a game; and
+   its layer unlinks the ring once mapped. It would also tie us to another project's private, versioned format.
+2. *Require it.* No: it would make an AGPL program's install a dependency of ours for no technical gain.
+3. *A recorder of our own, written from scratch.* **This one**, as milestone 3. The mechanism is Wine's, not Neural
+   Forge's: a builtin DLL named `_nvngx` found through `WINEDLLPATH`, selected with `WINEDLLOVERRIDES`, forwarding to
+   NVIDIA's core loaded by full path from `NVIDIA_WINE_DLL_DIR`. Stock Proton needs **no copy and no patch** for it:
+   its `proton` script appends the environment's `WINEDLLPATH` to its own (GE-Proton11-12, lines 2150–2152) and
+   merges the environment's `WINEDLLOVERRIDES`. So `spatialhub game` can set both when ours is chosen, on any Proton
+   the user has. On a Neural Forge copy, `PROTON_NO_NEURAL_FORGE_NGX=1` (its own switch) keeps its wrapper out of our
+   games. The recorder is a small PE DLL (mingw-w64, no Wine code): forward every export, and around
+   `NVSDK_NGX_{D3D11,D3D12,VULKAN}_EvaluateFeature` write our own record to our own ring, named by a token the
+   launcher puts in the environment. The layer matches a record to a command buffer by the colour image's handle, as
+   it matches by shape today, and fills `jitter`, `motion_scale`, `pre_exposure`, the reset flag and the exact images
+   in `ShnFrame`; `SHN_FRAME_INFERRED` goes away. Without the recorder (a native Vulkan game outside Wine, an NGX
+   core that refuses it) inference stays as the fallback. Open points: the D3D resource → `VkImage` lookups (public
+   interop interfaces of DXVK and vkd3d-proton), NVIDIA's signature check on the system32 file (Wine keeps the
+   requested path for a builtin, so the check reads NVIDIA's file), keeping the export list in step with the driver.
+
+Milestones 1 and 2 do not wait for it: a pass without history needs none of the missing values.
+
+## 8. The network (milestone 2)
+
+`third_party/OpenDLSS-NR` (MIT) is an open implementation of the DLSS 5 Neural Rendering network: a 71-block Swin/ViT
+U-net, FP8 activations, 141 MiB of weights, bit-exact against the original per its authors. Input and output are the
+same size; it is not an upscaler. Its fast route launches PTX kernels through `VK_NV_cuda_kernel_launch`; its
+reference route is GLSL with cooperative matrices. Their figures on an RTX 4070 SUPER: 7.8 ms at 1080p, 12.6 ms at
+1440p, 29.3 ms at 4K.
+
+What it takes to run it at the hold:
+
+- **Device.** `VK_NV_cuda_kernel_launch` with its feature (and, for the GLSL route, `VK_KHR_cooperative_matrix`,
+  `VK_NV_cooperative_matrix2`, `VK_EXT_shader_float8`) must be enabled on the *game's* device: `query_device`.
+- **Recording.** The graph's launches go into the game's command buffer like the test pass does, with barriers
+  between launches instead of counter chaining (section 6). Launches touch no bound state; the pre- and post-passes
+  are compute shaders, which the layer's replay already covers.
+- **Model.** The user's own extraction, a folder with `manifest.json` and stage files. SpatialHub already finds and
+  verifies it (`spatialhub neural status`, `src/neural_model.h`: `SPATIALHUB_NEURAL_MODEL`, then
+  `~/.local/share/odysseyvk/models/neural-rendering/full`, then Neural Forge's `~/.local/share/neural-forge/model/full`). The plugin reads the same places.
+  Nothing extracts, ships or downloads weights here. On this machine the folder is there (11 stages, 153 tensors,
+  147.7 MB) and its manifest names the SHA-256 of the user's own `nvngx_dlssnr.dll`, build 310.8.0.0, which matches
+  the file he pointed to.
+- **HDR.** The network expects a display-referred picture in [0, 1]. Around it: exposure (the game's 1x1 value, or
+  measured), a shoulder, the sRGB curve, and the exact inverse on the way back, keeping the original where the encode
+  clipped. Our own, from OpenDLSS-NR's documented proxy.
+- **History.** The network's temporal lanes want the previous answer reprojected with motion vectors and jitter.
+  First without history (what OpenDLSS-NR's own tool does), then with it once section 7 gives the jitter.
+- **Loading** on a thread of its own; holds return "nothing" until it is ready; a rebuild for another render size
+  never frees what a recorded buffer may still use.
+- **Cost.** Before DLSS it runs at render size, the cheapest place. The settings' `model_resolution` scales it down
+  further; `strength` is the composite's intensity.
+
+Later: **the edit cache** (run the network every second frame and carry its edit along the motion vectors in
+between; needs depth, vectors and jitter, so milestone 4) and **a second GPU** (milestone 5: the frame crosses to the
+other card and the edit comes back one frame late, or the other card presents; SpatialHub measured a 4K crossing at
+2.3–7 ms on this machine, so it pays only where the network costs more than that).
+
+## 9. Settings, the menu, the launch rule
+
+`~/.config/spatialhub/neural/<appid>.conf`, or `default.conf` for every other game: lines of `key = value`.
+
+| Key | Values | Read by |
+|---|---|---|
+| `enabled` | 0, 1 | layer and plugin |
+| `placement` | `before`, `after`, `both` | layer |
+| `strength` | 0..1 | plugin |
+| `compare`, `compare_split` | `off` / `split`, 0..1: the edit only left of the line | plugin |
+| `debug` | `tint`, `insets`, `identity` | plugin (the test pass) |
+| `preset`, `model_resolution`, `network` | reserved for milestone 2 | plugin |
+
+Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
+picture, so in 3D both eyes see the same split.
+
+**Menu.** Efectos › Renderizado neuronal › «Dónde corre» gains «En el juego · SpatialHub» between «En el juego ·
+Neural Forge» and the grey «En el visor», only when the plugin's library is found. Chosen, the section shows our
+rows (where it acts, intensity, compare) in place of Neural Forge's, and keeps the model row and the two notices: the
+model is NVIDIA's and the user's own extraction, and NVIDIA gives no licence to run it outside its own program, so it
+is at the user's own risk.
+
+**Never both.** `launchdecision::ownNeural`: ours goes in where the plugin is installed, chosen, and the game has no
+anticheat; exactly there `NEURAL_FORGE_ENABLE` is taken out of that game's launch, whatever Integraciones says.
+`spatialhub game` applies it at each launch. The layer keeps the rule on its side too: with
+`NEURAL_FORGE_ENABLE=1` in the game it does not load the plugin.
+
+## 10. Tests and what is measured
+
+`tests/run_hold_test.sh LAYER.so` runs `hold_test` through SpatialHub's real layer with this plugin, in a temporary
+home, with no window: about a second on the card named. It checks pixel values read back from the card, the game's
+markers, and that the card ran every hold recorded.
+
+Measured on 2026-12-06 (RTX 4090 and RTX 5080, driver 620.85.02), layer from SpatialHub branch
+`claude/neural-plugin-hook`:
+
+| Run | Result |
+|---|---|
+| RGBA16F colour, 4090 and 5080 | 6 of 8 frames held before and after (the first two identify); left of the line edited to the expected values, right untouched; the output is the enlarged *edited* colour; markers right; the card ran 6 and 6. |
+| `B10G11R11` colour (the blit path), both cards | Same; values within the format's precision. |
+| The game binding with descriptor buffers, both cards | Same; markers right. |
+| `placement = before`, `after` | Only that stage; the other picture untouched. |
+| The layer without the plugin; no layer at all | Every frame untouched; no `[neural-plugin]` line. |
+
+GAME_RESULTS_PLACEHOLDER
+
+Not tested: a D3D12 game (vkd3d-proton: push descriptors, descriptor buffers in a real engine); Frame Generation; Ray
+Reconstruction; DLAA; a native Vulkan NGX game; `query_device` with a request; a game on a non-default queue; what the
+tint does to DLSS's own history when it is switched on and off (expected: a fraction of a second of blend).
+
+## 11. Milestones
+
+1. **The hold** (this one): interface, hook, compute-state replay, identification by inference, the test pass, the
+   menu's place and the launch rule.
+2. **The network before DLSS, no history:** device extensions through `query_device`, model loading from the user's
+   extraction, the HDR encode and decode, OpenDLSS-NR's graph recorded into the game's buffer with barriers, strength,
+   model resolution, the compare line on the real picture, timings in the log and the menu's «Ahora» row.
+3. **Our own NGX recorder** (section 7): exact roles, jitter, vector units, reset, sub-rectangles, the feature. Then
+   the network's history, Ray Reconstruction handled, and «after DLSS» placed by NGX's output instead of by counting.
+4. **The edit cache:** the network every second frame while the camera moves.
+5. **A second GPU.**
+6. Hardening as games ask for it: layout tracking, image usage for native Vulkan games, the VRAM guard, more
+   push-descriptor shapes.
+
+## 12. Licences
+
+- **Our code** (this repository outside `third_party/`, and SpatialHub's side): CC BY-NC-SA 4.0, the same as
+  SpatialHub (`LICENSE`). No reason was found for the plugin to differ: it is loaded only by SpatialHub's layer,
+  through an interface file both carry.
+- **OpenDLSS-NR**: MIT, under `third_party/OpenDLSS-NR` with its `LICENSE` and `NOTICE` unchanged and
+  `UPSTREAM.md` naming the commit and what was left out. MIT code may be kept inside a CC BY-NC-SA project; its
+  notice stays with it.
+- **Neural Forge**: AGPL-3.0-or-later. Read for understanding only. No code, shader, table or file format of it is
+  here. Its AGPL layer could not be combined with CC BY-NC-SA code in one library, which is one reason this is a
+  separate implementation and not a fork.
+- **NVIDIA's weights** are not part of this project. Nothing ships, downloads or extracts them; the user points the
+  plugin at a model directory made from their own files. NVIDIA's licences (RTX SDKs License §1(c), §4; NGX EULA
+  §1.2(ii)) grant no right to run those weights outside NVIDIA's own runtime: doing so is the user's decision and at
+  the user's own risk, and the menu says so. This is not legal advice.
+- "DLSS" is NVIDIA's trademark, used to say what the hold sits next to.

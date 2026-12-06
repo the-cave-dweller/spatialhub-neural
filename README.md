@@ -1,11 +1,62 @@
 # SpatialHub Neural
 
-An optional plugin for [SpatialHub](https://github.com/the-cave-dweller/SpatialHub) that runs a neural rendering
-network inside the game, at DLSS's input ("before DLSS") or output ("after DLSS"), through SpatialHub's Vulkan layer.
+An optional plugin for [SpatialHub](https://github.com/the-cave-dweller/SpatialHub) that runs a neural rendering pass
+inside the game, on the picture DLSS is about to read ("before DLSS") or on the one it has just written ("after
+DLSS"). SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls this plugin there; the
+plugin records its work into that same command buffer.
 
-Status: early development, private.
+Status: early development, private. **Milestone 1:** the interface, the hook and the hold work and are tested; the pass
+is a test pass that marks the picture (a tint, a compare line, a badge). The network comes next. The design, what is
+measured and the milestones are in [docs/DESIGN.md](docs/DESIGN.md).
 
-- The network code is based on OpenDLSS-NR (MIT), kept under `third_party/` with its own licence.
+- The network code will be OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence.
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
   shipped or downloaded. Running NVIDIA's weights outside NVIDIA's own runtime is not covered by NVIDIA's licence and
   is at the user's own risk.
+- Our own code is under CC BY-NC-SA 4.0, as SpatialHub is (`LICENSE`).
+
+## Build
+
+Needs a C++20 compiler, CMake, the Vulkan headers and loader, and `glslc`.
+
+```sh
+cmake -S . -B build -G Ninja
+ninja -C build
+```
+
+`build/libspatialhub_neural.so` is the plugin. SpatialHub's layer looks for it in
+`~/.local/share/spatialhub/neural/`, then `/usr/lib/spatialhub/neural/`; `SPATIALHUB_NEURAL_PLUGIN=/full/path` names
+another. It needs a SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for
+now).
+
+## Try it
+
+With the plugin installed, Efectos › Renderizado neuronal › «Dónde corre» offers «En el juego · SpatialHub». Chosen for
+a game, the next launch of that game through SpatialHub carries it, and Neural Forge stays out of that game. The
+settings are a small text file, `~/.config/spatialhub/neural/<appid>.conf`, read again within a second while the game
+runs:
+
+```
+enabled = 1
+placement = both        # before | after | both
+strength = 1.0
+compare = split         # the edit only left of the line
+compare_split = 0.5
+debug = tint            # tint | insets (adds the held depth and motion vectors) | identity
+```
+
+The layer's log, `/tmp/odysseyvk-capa-<uid>/capa-<pid>.log`, says what happens in `[neural-plugin]` lines: what each
+evaluate named, when it was identified, the first hold of each stage, and every ten seconds how many were held, how
+many the card ran and how long they took. `touch /tmp/odysseyvk-capa-<uid>/neural-dump` writes the next hold of each
+stage to disk, before and after the pass; `tools/rgba16f_to_png.py DUMP.json` turns it into two PNGs.
+
+## Test
+
+```sh
+tests/run_hold_test.sh /path/to/SpatialHub/build/capa/VkLayer_odysseyvk_capa.so -- --gpu 4090
+```
+
+A small Vulkan program does what a game does around a DLSS evaluate, through SpatialHub's real layer with this plugin
+in it, and checks the pixels and the game's own compute state afterwards. No window; about a second; a temporary home.
+`-- --format r11g11b10`, `-- --descriptor-buffer`, `HOLD_TEST_PLACEMENT=before|after|none` cover the other paths.
+`tools/check_interface.sh SPATIALHUB_TREE` checks that both sides carry the same interface file.

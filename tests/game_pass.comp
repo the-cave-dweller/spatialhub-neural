@@ -1,0 +1,10 @@
+#version 450
+/* game_pass.comp — the «game's» own compute pass in tests/hold_test.cpp: it writes its marker where its push constant
+   says. The test binds it once, before the upscaler's kernels, and dispatches it again after them WITHOUT binding
+   anything again, as DXVK and vkd3d-proton do: if the plugin's work in between left the game's pipeline, descriptor set
+   or push constants changed, the second write goes wrong or nowhere. */
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std140) uniform Marker { uint marker; } u;
+layout(set = 0, binding = 1, std430) buffer Probe { uint v[8]; } probe;
+layout(push_constant) uniform Push { uint index; } pc;
+void main() { probe.v[pc.index] = u.marker + pc.index; }
