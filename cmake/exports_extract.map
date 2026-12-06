@@ -1,0 +1,5 @@
+/* extract.so: only the extractor's C entry points (include/spatialhub/neural_extract.h) */
+{
+  global: shn_extract_abi; shn_extract_dlssnr; shn_check_dlssnr;
+  local: *;
+};
