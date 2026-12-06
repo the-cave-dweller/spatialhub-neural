@@ -42,7 +42,9 @@ void main() {
   vec3 proxy = proxyOf(sceneAt(q));
   vec3 centered = vec3(roundF16(roundF16(roundF16(proxy.r) - 0.5) * 0.125), roundF16(roundF16(roundF16(proxy.g) - 0.5) * 0.125),
                        roundF16(roundF16(roundF16(proxy.b) - 0.5) * 0.125));
-  vec3 noise = gaussian3(id.x, id.y, p.seed);
+  /* (0.4.2) a compare's crop draws the noise the whole grid would have there: the same pixel gets the same noise either way */
+  uint cropOffset = uint(round(p.cropLo * float(p.validWidth) / cropSpan()));
+  vec3 noise = gaussian3(id.x + cropOffset, id.y, p.seed);
   uint base = (id.y * p.fullWidth + id.x) * 4u;
   features[base + 0u] = vec4(noise, 1.0);
   /* lanes 7-9: the previous answer where this pixel was, centred like the proxy; without one (the first frame, a pixel that
