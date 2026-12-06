@@ -588,8 +588,9 @@ void *create(const ShnHost *host, const ShnDeviceInfo *info) {
   p->stateDir = info->state_dir ? info->state_dir : "/tmp";
   p->deviceName = info->device_name ? info->device_name : "?";
   p->appId = info->app_id ? info->app_id : "";
-  for (uint32_t i = 0; i < info->extension_count; i++)
-    if (info->extensions[i] && !std::strcmp(info->extensions[i], VK_NV_CUDA_KERNEL_LAUNCH_EXTENSION_NAME)) p->hasCuda = true;
+  /* the kernel launches are on in this device if their function is there: the layer added the extension, or the game asked
+     for it, or a layer below did (Neural Forge's, where both are in the game) */
+  p->hasCuda = host->device_proc(host->context, "vkCmdCudaLaunchKernelNV") != nullptr && host->device_proc(host->context, "vkCreateCudaModuleNV") != nullptr;
 #define F(name) p->vk.name = (PFN_vk##name)host->device_proc(host->context, "vk" #name);
   SHN_FUNCTIONS(F)
 #undef F
