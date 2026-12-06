@@ -1,4 +1,6 @@
-/* nr_host.cpp — third_party/OpenDLSS-NR's Vulkan host, for a device that is a game's.
+/* nr_host.cpp — third_party/OpenDLSS-NR's Vulkan host, for a device that is somebody else's: a game's (the layer's module) or
+   SpatialHub's viewer's (the viewer's module). What follows is written for the game, the stricter of the two; nr_host.h
+   says why the viewer uses it as it is.
 
    Upstream's vk_context.cpp makes its own device, uploads through a queue of its own and waits for it, pushes constants,
    and records the graph into a command buffer every frame. None of that fits inside a game:
@@ -69,7 +71,7 @@ struct Upload {
 
 struct State {
   bool bound = false;
-  ShnHost host{};
+  Owner host{};
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice physical = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -192,9 +194,10 @@ std::vector<uint8_t> signatureOf(const std::string &ptx, const std::string &name
 }
 }  // namespace
 
-bool bind(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, VkDevice device, std::string *why) {
+bool bind(const Owner &owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device, std::string *why) {
+  const Owner *host = &owner;
   if (g.bound) {
-    if (why) *why = "another device of this game already runs the network";
+    if (why) *why = "another device of this process already runs the network";
     return false;
   }
   Functions fn;
@@ -202,7 +205,9 @@ bool bind(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, V
   NRHOST_FUNCTIONS(F)
 #undef F
   if (!fn.CmdCudaLaunchKernelNV || !fn.CreateCudaModuleNV || !fn.CreateCudaFunctionNV) {
-    if (why) *why = "VK_NV_cuda_kernel_launch is not on in the game's device (an RTX 40 or newer and a layer that takes the plugin's device request are needed)";
+    if (why)
+      *why = std::string("VK_NV_cuda_kernel_launch is not on in ") + host->whose +
+             " (an RTX 40 or newer is needed, and whoever makes the device has to take the plugin's device request)";
     return false;
   }
 #define F(name) \

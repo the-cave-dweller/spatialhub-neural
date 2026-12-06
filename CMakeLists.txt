@@ -1,8 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.2.0 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.3.0 LANGUAGES CXX)
 
-# SpatialHub Neural: the plugin SpatialHub's Vulkan layer loads inside a game (include/spatialhub/neural_plugin.h).
-# It is loaded in Steam's container next to whatever C++ library the game brings: its own goes inside it, as in the layer.
+# SpatialHub Neural: the plugin's two modules. `layer.so`, which SpatialHub's Vulkan layer loads inside a game
+# (include/spatialhub/neural_plugin.h), and `viewer.so`, which SpatialHub's viewer loads for the desktop, videos and any
+# game it shows (include/spatialhub/neural_viewer.h). The first is loaded in Steam's container next to whatever C++ library
+# the game brings: its own goes inside it, as in the layer; the second is built the same way.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -29,6 +31,18 @@ shn_shader(test_pass shaders/test_pass.comp kTestPassSpv)
 shn_shader(nr_pre shaders/nr_pre.comp kNrPreSpv)
 shn_shader(nr_blend shaders/nr_blend.comp kNrBlendSpv)
 shn_shader(nr_post shaders/nr_post.comp kNrPostSpv)
+# the same three passes for the viewer's module: a captured frame instead of a game's (SHN_VIEWER in shaders/nr_frame.glsl)
+function(shn_viewer_shader name source symbol)
+  add_custom_command(
+    OUTPUT ${GEN}/${name}_spv.h
+    COMMAND ${GLSLC} -fshader-stage=compute -O -DSHN_VIEWER=1 -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
+    COMMAND ${CMAKE_COMMAND} -DIN=${GEN}/${name}.spv -DOUT=${GEN}/${name}_spv.h -DNAME=${symbol} -P ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
+    VERBATIM)
+endfunction()
+shn_viewer_shader(nr_pre_viewer shaders/nr_pre.comp kNrPreViewerSpv)
+shn_viewer_shader(nr_blend_viewer shaders/nr_blend.comp kNrBlendViewerSpv)
+shn_viewer_shader(nr_post_viewer shaders/nr_post.comp kNrPostViewerSpv)
 
 # The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
 # table of its CPU reference), compiled against src/nr/volk.h, with src/nr/nr_host.cpp as their Vulkan host in place of
@@ -49,6 +63,19 @@ target_link_options(spatialhub_neural PRIVATE -static-libstdc++ -static-libgcc -
                     -Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/exports.map)
 set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/cmake/exports.map)
 
+# The viewer's module: the same network sources and the same host under them (src/nr/nr_host.h says why one host serves
+# both), with src/viewer.cpp in place of src/plugin.cpp. Its own copy of everything: the two modules never share a process.
+add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
+            ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h)
+target_include_directories(spatialhub_neural_viewer PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
+target_compile_definitions(spatialhub_neural_viewer PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
+target_compile_options(spatialhub_neural_viewer PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
+set_target_properties(spatialhub_neural_viewer PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(spatialhub_neural_viewer PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+target_link_options(spatialhub_neural_viewer PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--exclude-libs,ALL
+                    -Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/exports_viewer.map)
+set_property(TARGET spatialhub_neural_viewer APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/cmake/exports_viewer.map)
+
 # The plugin as SpatialHub looks for it (its layout for every plugin; this one's id is «neural»): a folder with the
 # manifest and the module the layer opens. build/plugin is that folder, ready to copy:
 #   ~/.local/share/spatialhub/plugins/neural/    the user's own, no root needed (tools/install-user.sh)
@@ -57,6 +84,9 @@ set(SHN_PLUGIN_FOLDER ${CMAKE_BINARY_DIR}/plugin)
 configure_file(plugin.conf.in ${SHN_PLUGIN_FOLDER}/plugin.conf @ONLY)
 add_custom_command(TARGET spatialhub_neural POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural> ${SHN_PLUGIN_FOLDER}/layer.so
+  VERBATIM)
+add_custom_command(TARGET spatialhub_neural_viewer POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural_viewer> ${SHN_PLUGIN_FOLDER}/viewer.so
   VERBATIM)
 # the network's kernels, next to the module: nr/shaders/*.spv and nr/ptx/*.ptx (tools/build-kernels.sh says how they are made)
 file(GLOB NR_KERNEL_SOURCES ${NR}/shaders/* ${NR}/scripts/ptx/*.py)
@@ -77,6 +107,12 @@ if(SHN_BUILD_TESTS)
   target_include_directories(hold_test PRIVATE include ${GEN} ${Vulkan_INCLUDE_DIRS})
   target_link_libraries(hold_test PRIVATE Vulkan::Vulkan)
   target_compile_definitions(hold_test PRIVATE SHN_TEST_PTX="${CMAKE_SOURCE_DIR}/tests/mock_upscaler.ptx")
+  # the viewer's module without a viewer: a small Vulkan program that does what SpatialHub's viewer does around a captured
+  # frame (tests/viewer_test.cpp), on the card named, with no window
+  add_executable(viewer_test tests/viewer_test.cpp)
+  target_include_directories(viewer_test PRIVATE include ${Vulkan_INCLUDE_DIRS})
+  target_compile_definitions(viewer_test PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+  target_link_libraries(viewer_test PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
   # a layer that only looks at what reaches the driver around the upscaler's evaluate (tests/spy_layer.cpp says how to
   # use it): build/spy/ is its folder, with its manifest
   add_library(shn_spy SHARED tests/spy_layer.cpp)

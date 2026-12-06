@@ -39,12 +39,15 @@ struct Entry {
 struct Where {
   std::string kernels;   /* a folder with shaders/ and ptx/ (tools/build-kernels.sh) */
   std::string model;     /* a folder with manifest.json and model/ (the user's own extraction) */
+  /* how the model was trained, as its own `model.conf` says (`training = temporal | single-frame | unknown`). The official
+     extraction is temporal: it expects its previous answer carried along the motion. A single-frame model expects none */
+  std::string training = "temporal";
 };
 
 class Network {
  public:
   /* the device's functions are bound here (nrhost::bind); throws std::runtime_error with the reason when it cannot be */
-  Network(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, VkDevice device, const Where &where);
+  Network(const nrhost::Owner &owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device, const Where &where);
   ~Network();   /* the device is idle */
 
   /* the game's side. The entry for this size if it is ready; else nullptr, and the loader is asked for it */
@@ -69,7 +72,7 @@ class Network {
   void build(uint32_t width, uint32_t height, bool chain);
   void log(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-  ShnHost host_{};
+  nrhost::Owner host_{};
   VkInstance instance_;
   VkPhysicalDevice physical_;
   VkDevice device_;
@@ -94,7 +97,11 @@ class Network {
   Core *core_ = nullptr;
 };
 
-/* where the kernels and the model are, as this process sees them. Empty strings when not found; `why` says what was looked at */
-Where find(std::string *why);
+/* where the kernels and the model are, as this process sees them. Empty strings when not found; `why` says what was looked at.
+   `model`: «official» (or empty) is the user's extraction of NVIDIA's own, looked for where SpatialHub looks; any other name is
+   a model the user put in ~/.local/share/spatialhub/plugins/neural/models/<name>/ (with `manifest.json` and `model/`, as an
+   extraction has them, and a `model.conf` that says how it was trained). Nothing is downloaded, and no name falls back to
+   another model */
+Where find(std::string *why, const std::string &model = std::string());
 
 }  // namespace nrnet

@@ -1,6 +1,11 @@
 /* nr_frame.glsl — what the network's two passes around it share: the parameters, the display proxy and the exact
    float-to-half steps. The proxy and the half steps are OpenDLSS-NR's (third_party/OpenDLSS-NR/demo/shaders/nr_common.glsl,
-   MIT, Copyright (c) 2026 maan), kept as they are: they are part of what the network was made to see. */
+   MIT, Copyright (c) 2026 maan), kept as they are: they are part of what the network was made to see.
+
+   Compiled twice. As it is, for the layer's module (the game's frame at the upscaler). With SHN_VIEWER defined, for the
+   viewer's module (src/viewer.cpp: a captured frame in SpatialHub's viewer), which adds, and only there: a picture that is
+   display-referred already (an SDR capture is its own proxy), motion that is an optical flow in an image's last two
+   channels, a history that stays where it was when there is no motion at all, and the viewer's depth map as a mask. */
 
 layout(set = 0, binding = 0) uniform sampler2D uColor;          /* the held colour, as the game drew it (nearest) */
 layout(set = 0, binding = 2, std140) uniform Params {
@@ -34,12 +39,24 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float blendScale;  /* the model's own cap on how much history is kept */
   float motionScaleX;   /* the game's stored vector times this is where the pixel was, as a part of the picture (y down) */
   float motionScaleY;
+#ifdef SHN_VIEWER
+  float motionLanes;       /* 0: the vector is the motion image's first two channels · 1: its last two (Weft's flow) */
+  float displayReferred;   /* 1: the colour is display code values already (an SDR capture): it is its own proxy */
+  float farMask;           /* > 0: what the depth map says is farther than this (0 the far plane, 1 the nearest) is left as it came */
+  float farSoft;           /* the width of that edge, in the same units */
+  float hasDepth;          /* 1: the depth map is this picture's */
+  float stillHistory;      /* 1: no motion is known and the history is read where the pixel is */
+#else
   float reserved0;
   float reserved1;
+#endif
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */
 layout(set = 0, binding = 7) uniform sampler2D uHistory;        /* the network's answers kept from frame to frame, at its own size (linear) */
+#ifdef SHN_VIEWER
+layout(set = 0, binding = 9) uniform sampler2D uDepth;          /* the viewer's depth map: its first channel is how near (linear) */
+#endif
 
 /* float -> half round trips at the bit level: NVIDIA's GLSL compiler elides float(float16_t(x)) */
 float roundF16(float value) {
@@ -91,6 +108,10 @@ float srgbDecode(float value) {
 
 /* the display proxy: paper-white relative scene value with a soft shoulder, sRGB encoded, on the half grid */
 float proxyComponent(float scene, float paperWhite) {
+#ifdef SHN_VIEWER
+  /* a captured SDR frame is what the screen shows: no exposure, no shoulder and no curve to put on it */
+  if (p.displayReferred > 0.5) return roundF16(clamp(scene, 0.0, 1.0));
+#endif
   float value = scene / max(paperWhite, 0.05);
   if (value > 0.75) value = 0.75 + 0.25 * (1.0 - exp(-5.770780 * (value - 0.75)));
   return roundF16(srgbEncode(value));
@@ -110,7 +131,13 @@ vec3 sceneAt(ivec2 q) {
    part of a pixel: the five-tap filter and the network's own blend weight live with that. */
 vec2 previousUv(ivec2 q) {
   vec2 uv = (vec2(q) + 0.5) / vec2(p.validWidth, p.validHeight);
+#ifdef SHN_VIEWER
+  if (p.stillHistory > 0.5) return uv;
+  vec4 lanes = textureLod(uMotion, uv, 0.0);
+  vec2 stored = p.motionLanes > 0.5 ? lanes.ba : lanes.rg;
+#else
   vec2 stored = textureLod(uMotion, uv, 0.0).rg;
+#endif
   if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);
   return uv + stored * vec2(p.motionScaleX, p.motionScaleY);
 }

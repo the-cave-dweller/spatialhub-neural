@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <stdexcept>
@@ -45,7 +46,7 @@ struct Network::Core {
   std::unique_ptr<nr::Kernels> kernels;
 };
 
-Where find(std::string *why) {
+Where find(std::string *why, const std::string &model) {
   Where w;
   std::string looked;
   /* the kernels: next to this module, as the build and the install leave them */
@@ -68,10 +69,33 @@ Where find(std::string *why) {
   if (w.kernels.empty() && why) *why = "the network's kernels are not installed (looked in " + looked + ")";
   /* the model: the user's own extraction. The same places, in the same order, as SpatialHub's `spatialhub neural status` */
   std::vector<std::string> modelDirs;
-  if (const char *e = std::getenv("SPATIALHUB_NEURAL_MODEL"); e && e[0]) modelDirs.push_back(e);
-  modelDirs.push_back(dataHome() + "/spatialhub/plugins/neural/model/full");   /* the plugin's own place (tools/find-model.sh) */
-  modelDirs.push_back(dataHome() + "/odysseyvk/models/neural-rendering/full");
-  modelDirs.push_back(dataHome() + "/neural-forge/model/full");
+  const bool named = !model.empty() && model != "official";
+  if (named) {
+    /* a model of the user's own, by its folder's name: letters, digits, dot, dash and underscore, so that it names no path */
+    bool plain = model.size() <= 64 && model[0] != '.';
+    for (const char c : model) plain = plain && (std::isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_');
+    if (!plain) {
+      if (why && why->empty()) *why = "«" + model + "» is not a model's name (letters, digits, dot, dash and underscore)";
+      return w;
+    }
+    const std::string root = dataHome() + "/spatialhub/plugins/neural/models/" + model;
+    modelDirs.push_back(root), modelDirs.push_back(root + "/full");
+    w.training = "unknown";
+    if (FILE *f = fopen((root + "/model.conf").c_str(), "r")) {
+      char line[256];
+      while (fgets(line, sizeof line, f)) {
+        char key[64], value[64];
+        if (sscanf(line, " %63[a-z_] = %63[a-z-]", key, value) == 2 && std::string(key) == "training") w.training = value;
+      }
+      fclose(f);
+    }
+    if (w.training != "temporal" && w.training != "single-frame") w.training = "unknown";
+  } else {
+    if (const char *e = std::getenv("SPATIALHUB_NEURAL_MODEL"); e && e[0]) modelDirs.push_back(e);
+    modelDirs.push_back(dataHome() + "/spatialhub/plugins/neural/model/full");   /* the plugin's own place (tools/find-model.sh) */
+    modelDirs.push_back(dataHome() + "/odysseyvk/models/neural-rendering/full");
+    modelDirs.push_back(dataHome() + "/neural-forge/model/full");
+  }
   looked.clear();
   for (const std::string &d : modelDirs) {
     if (isFile(d + "/manifest.json")) {
@@ -80,7 +104,9 @@ Where find(std::string *why) {
     }
     looked += (looked.empty() ? "" : ", ") + d;
   }
-  if (w.model.empty() && why && why->empty()) *why = "no model was found: the user extracts it from their own files (looked in " + looked + ")";
+  if (w.model.empty() && why && why->empty())
+    *why = named ? "the model «" + model + "» is not installed (looked in " + looked + ")"
+                 : "no model was found: the user extracts it from their own files (looked in " + looked + ")";
   return w;
 }
 
@@ -93,10 +119,10 @@ void Network::log(const char *fmt, ...) {
   if (host_.log) host_.log(host_.context, line);
 }
 
-Network::Network(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, VkDevice device, const Where &where)
-    : host_(*host), instance_(instance), physical_(physical), device_(device), where_(where) {
+Network::Network(const nrhost::Owner &owner, VkInstance instance, VkPhysicalDevice physical, VkDevice device, const Where &where)
+    : host_(owner), instance_(instance), physical_(physical), device_(device), where_(where) {
   std::string why;
-  if (!nrhost::bind(host, instance, physical, device, &why)) throw std::runtime_error(why);
+  if (!nrhost::bind(owner, instance, physical, device, &why)) throw std::runtime_error(why);
   core_ = new Core;
   loader_ = std::thread([this] { run(); });
 }
@@ -163,7 +189,7 @@ Entry *Network::want(uint32_t width, uint32_t height, bool chain, uint32_t queue
 
 bool Network::flush(VkCommandBuffer commands) {
   const uint64_t bytes = nrhost::flushUploads(commands);
-  if (bytes) log("the network's weights go to the card with this frame: %llu MiB copied in the game's command buffer", (unsigned long long)(bytes >> 20));
+  if (bytes) log("the network's weights go to the card with this frame: %llu MiB copied in its command buffer", (unsigned long long)(bytes >> 20));
   return bytes > 0;
 }
 void Network::play(Entry *entry, VkCommandBuffer commands) { nrhost::play(entry->tape, commands); }
