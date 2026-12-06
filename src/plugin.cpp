@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "presets.h"
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 
 #define SHN_VERSION_TEXT "0.1.0"
@@ -134,7 +135,11 @@ struct Plugin {
   /* settings (configure) */
   bool enabled = true;
   int debug = 1;
-  float strength = 1.0f, split = 0.5f;
+  float split = 0.5f;
+  /* what the network will be conditioned with (presets.h): a strength preset, each of its values changeable by its own
+     line, and a style. Without a network only the intensity acts, as the test pass's strength */
+  int strengthPreset = presets::kReference, style = 0;
+  float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
 
   /* each hold's two timestamps: when both are there, the card ran it */
   struct Slot {
@@ -451,7 +456,13 @@ std::string trim(const std::string &s) {
 }
 void configure(void *self, const char *text) {
   Plugin *p = (Plugin *)self;
-  p->enabled = true, p->debug = 1, p->strength = 1.0f, p->split = 0.5f;
+  p->enabled = true, p->debug = 1, p->split = 0.5f;
+  const auto preset = [&](int i) {
+    const presets::Strength &k = presets::kStrengths[i];
+    p->strengthPreset = i, p->intensity = k.intensity, p->localTone = k.localTone, p->localStructure = k.localStructure, p->skinStructure = k.skinStructure;
+  };
+  preset(presets::kReference);
+  p->style = 0;
   const std::string all = text ? text : "";
   size_t at = 0;
   while (at < all.size()) {
@@ -463,13 +474,21 @@ void configure(void *self, const char *text) {
     if (eq == std::string::npos || trim(line)[0] == '#') continue;
     const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
     if (k == "enabled") p->enabled = !(v == "0" || v == "no" || v == "off");
-    else if (k == "strength") p->strength = std::min(1.0f, std::max(0.0f, (float)std::atof(v.c_str())));
+    /* a preset sets the four values and the intensity; a line after it changes one of them */
+    else if (k == "preset" && presets::strengthNamed(v) >= 0) preset(presets::strengthNamed(v));
+    else if (k == "intensity") p->intensity = std::min(4.0f, std::max(0.0f, (float)std::atof(v.c_str())));
+    else if (k == "local_tone") p->localTone = std::min(4.0f, std::max(0.0f, (float)std::atof(v.c_str())));
+    else if (k == "local_structure") p->localStructure = std::min(4.0f, std::max(0.0f, (float)std::atof(v.c_str())));
+    else if (k == "skin_structure") p->skinStructure = std::min(4.0f, std::max(-1.0f, (float)std::atof(v.c_str())));
+    else if (k == "style" && presets::styleNamed(v) >= 0) p->style = presets::styleNamed(v);
     else if (k == "compare") p->split = v == "off" ? 1.0f : p->split;
     else if (k == "compare_split") p->split = std::min(1.0f, std::max(0.0f, (float)std::atof(v.c_str())));
     else if (k == "debug") p->debug = v == "identity" || v == "off" ? 0 : v == "insets" ? 2 : 1;
   }
-  p->log("settings: %s · test pass %s · strength %.2f · compare line at %.2f", p->enabled ? "on" : "off",
-         p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint", p->strength, p->split);
+  p->log("settings: %s · test pass %s · compare line at %.2f · for the network: strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin "
+         "%.2f), style «%s»",
+         p->enabled ? "on" : "off", p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint", p->split,
+         presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure, presets::kStyles[p->style].name);
 }
 
 uint32_t record(void *self, const ShnFrame *f) {
@@ -552,7 +571,7 @@ uint32_t record(void *self, const ShnFrame *f) {
   params.size[0] = (int32_t)s.extent.width, params.size[1] = (int32_t)s.extent.height;
   params.depthSize[0] = (int32_t)s.depthExtent.width, params.depthSize[1] = (int32_t)s.depthExtent.height;
   params.stage = (int32_t)f->stage, params.depthMode = s.depthMode, params.hasMotion = s.hasMotion ? 1 : 0, params.debug = p->debug;
-  params.strength = p->strength, params.split = p->split;
+  params.strength = std::min(1.0f, p->intensity), params.split = p->split;
   params.white = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 2.0f : 1.0f;
   p->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
   sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);

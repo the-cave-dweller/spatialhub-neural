@@ -5,9 +5,10 @@ inside the game, on the picture DLSS is about to read ("before DLSS") or on the 
 DLSS"). SpatialHub's Vulkan layer finds DLSS's evaluate in the game's command buffers and calls this plugin there; the
 plugin records its work into that same command buffer.
 
-Status: early development, private. **Milestone 1:** the interface, the hook and the hold work and are tested; the pass
-is a test pass that marks the picture (a tint, a compare line, a badge). The network comes next. The design, what is
-measured and the milestones are in [docs/DESIGN.md](docs/DESIGN.md).
+Status: early development, private. **Milestone 1:** the interface, the hook and the hold work, in the hold test on
+two cards and in one real game (Raji, DLSS through DXVK), before and after DLSS; the pass is a test pass that marks
+the picture (a tint, a compare line, a badge). The network comes next. The design, what is measured and the
+milestones are in [docs/DESIGN.md](docs/DESIGN.md).
 
 - The network code will be OpenDLSS-NR (MIT), kept under `third_party/OpenDLSS-NR` with its own licence.
 - The model weights are not part of this project. The user extracts them from their own NVIDIA files; nothing is
@@ -49,7 +50,9 @@ enabled = 0
 [730390]
 enabled = 1
 placement = both        # before | after | both
-strength = 1.0
+preset = reference      # light | moderate | reference | overdrive | remix: Neural Forge's names and numbers
+intensity = 1.0         # 0..2, over the preset's own
+style = default         # default | natural | cinematic
 compare = split         # the edit only left of the line
 compare_split = 0.5
 debug = tint            # tint | insets (adds the held depth and motion vectors) | identity

@@ -9,7 +9,11 @@ the `dlss5vk` tool), `shaders/` (the GLSL kernels), `scripts/ptx/` (the Python g
 `scripts/build.ps1` and `scripts/build_shaders.ps1` (for the build's steps, which are written for Windows), `docs/*.md`
 and the README.
 
-What was left out: `demo/` (the Filament demo and its patch), `ports/browser-webgpu/` (the WebGPU port),
+Also taken, from `demo/`: `nr_pass.cpp`, `nr_pass.h` and `shaders/` (the network inside a frame: the proxy, the
+reprojected history, the temporal blend, the style operator and the intensity), which is what the plugin's own pass
+will be modelled on.
+
+What was left out: the rest of `demo/` (the Filament demo and its patch), `ports/browser-webgpu/` (the WebGPU port),
 `docs/images/` and the scene scripts. Nothing of them is needed to run the network in a game.
 
 Nothing here has been changed yet. Changes made for SpatialHub Neural will be listed in this file, with the reason.

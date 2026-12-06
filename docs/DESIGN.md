@@ -93,30 +93,49 @@ blocks: a plugin that is not ready returns "nothing" and the frame goes on untou
 Under Proton, DLSS reaches Vulkan as CUDA kernels: `vkCmdCuLaunchKernelNVX`, on image views it first registers with
 `vkGetImageViewHandleNVX`, as a texture (read with a sampler) or as a surface (storage). DXVK and vkd3d-proton pass
 each kernel's arguments as CUDA's parameter buffer, in the `pExtras` list `{1, buffer, 2, &size, 0}` with
-`extraCount = 1`. The layer reads that buffer (never writes it; at most 4 KiB) and looks its 8-byte words up among the
-registered handles. That gives, per launch, the images it names and how.
+`extraCount = 1`. The layer reads that buffer (never writes it; at most 4 KiB) and looks its words up among the
+registered handles. A handle is a 32-bit number and sits wherever four bytes fit: measured in Raji, the colour's
+handles are at multiples of eight, the depth's and the vectors' are not, and reading only 8-byte words found no depth
+at all. That gives, per launch, the images it names and how.
 
 No NGX parameters are visible from a Vulkan layer, so the roles are **inferred** (the frame carries
-`SHN_FRAME_INFERRED`):
+`SHN_FRAME_INFERRED`). Every launch of a command buffer is noted with what it names, and when the buffer ends its
+launches say what the evaluate works on:
 
-- An evaluate's **run** starts at the first launch in a command buffer that reads, as a texture, a colour-format image
-  DLSS never registered as a surface. That is the game's own colour: DLSS's internal images are surfaces.
-- When the command buffer ends, the run says what it saw: the colour's shape; a **depth** of the same size read as a
-  texture (this is what tells Super Resolution, also as DLAA, from Frame Generation, whose colour is the output's
-  size); the **output**, a colour surface at least as large that no launch reads as a texture, and the launch that
-  names it last; **motion vectors** (RG16F, texture only) and **exposure** (1x1 R16F/R32F, texture only).
-- A run that says the same as an earlier one is an **identification**. Up to four are kept, so that Frame
-  Generation's runs do not undo Super Resolution's. Nothing is held on the runs that identify (two frames).
-- From then on: the plugin goes **before** the first launch that names a colour of the identified shape, with that
-  very image (a game may hand DLSS its input in one of several images of one shape), and **after** the launch the
-  output was last named in. A held run that ends differently from what it was held as takes its identification back
-  and says so in the log.
-- One image is not edited twice within 4 ms: Frame Generation reads Super Resolution's input again right after it.
-  Presents cannot be used to tell them apart, because a game may record the next frame before the previous one is
-  presented. (The layer's depth copy uses the same 4 ms rule.)
+- The **colour input** is a colour-format image read as a texture that DLSS never registered as a surface (the game's
+  own: DLSS's internal images are surfaces) **and** that comes with a **depth** of its own size, also read as a
+  texture. The depth is what tells Super Resolution, also as DLAA, from Frame Generation, whose colour is the output's
+  size.
+- The **output** is the colour surface at least as large that the evaluate **writes before it reads it**. DLSS keeps
+  its own history at the output's size, and the history is the other way round: read first, as a texture, and written
+  at the end. Measured in Raji: two 4K RGBA16F images, both read and written within one evaluate and both created
+  with the same usage; the last launch reads the output and writes the history. Two simpler rules were tried there
+  and are wrong: "a surface nothing reads as a texture" matches neither image, and "what the last launch writes" is
+  the history, whose edit never reaches the screen (the after-pass ran 4,646 times on it and the picture did not
+  change). Among several written before read, the one written latest; two that cannot be told apart leave the output
+  unknown, and nothing is done after the upscaler. The plugin goes after the evaluate's **last** launch, whichever
+  launch wrote the output.
+- **Motion vectors** (RG16F, texture only; in Raji they are at the output's size) and **exposure** (1x1 R16F/R32F,
+  texture only).
+- A buffer that says the same as an earlier one is an **identification**. Up to four are kept, because **an evaluate
+  comes in variants**: measured in Raji, 17 launches, or 22 when five launches that measure the exposure come first,
+  alternating. What the first launch names besides the colour tells the variants apart at once, which matters for
+  the stage after the upscaler: the evaluate ends 16 launches after the colour is first read in one variant and 21 in
+  the other. Before this was told apart, each variant kept undoing the other's identification and under half of the
+  evaluates were held. Frame Generation's evaluates get their own identifications and do not undo Super Resolution's.
+- Nothing is held on the buffers that identify (two evaluates per variant).
+- From then on: the plugin goes **before** the first launch that reads a colour of an identified shape, with that
+  very image (a game may hand DLSS its input in one of several images of one shape), whatever the variant; and
+  **after** its variant's last launch, only when the variant is known by its first launch.
+  A buffer held as a known variant that ends differently takes that identification back and says so in the log.
+- One image is not edited twice within a millisecond: Frame Generation reads Super Resolution's input again right
+  after it. Presents cannot be used to tell them apart, because a game may record the next frame before the previous
+  one is presented. (It was 4 ms, the layer's rule for its depth copy; Raji's menu runs at about 350 frames a second,
+  and every other frame went unedited.) This guard is a stopgap: section 7 is the real answer.
 
 The depth handed to the plugin is the one the layer already chooses for the viewer (the depth DLSS registered that
-the game used as a depth target in the last three frames), when it has the colour's size; else the one the run named.
+the game used as a depth target in the last three frames), when it has the colour's size; else the one the evaluate
+named.
 
 **What inference cannot give**, and what it costs:
 
@@ -132,8 +151,10 @@ the game used as a depth target in the last three frames), when it has the colou
 The answer to all of them is section 7.
 
 Handles are small numbers (measured: textures `0x1200008…`, surfaces `0xc`, `0xe`, or `0x194a` on a device that had
-made more views). A kernel argument that happens to equal a surface's handle would name an image the launch does not
-use. The run's log lines show every named image, so a wrong identification can be seen; none was seen so far.
+made more views), and every 4-byte word of a parameter buffer is compared with them. A kernel argument that happens
+to equal a surface's handle would name an image the launch does not use. The log shows, for the first buffers and for
+every one that breaks an identification, each named image with the launches that read and write it, so a wrong
+identification can be seen; none was seen so far.
 
 ## 4. The hold
 
@@ -240,7 +261,7 @@ copied. Each item is a fact about games and drivers that any implementation meet
 | The game's compute state must be bound again after work inside DLSS's buffer; a graphics-only push after a kept one must be replayed | State replayed in order (section 4). We never push constants, so there is nothing of the second kind. |
 | Nothing into a secondary buffer, another queue family's pool, a buffer for simultaneous use | First two refused. Simultaneous use: not checked yet. |
 | Chaining the network's launches through device counters faulted the GPU inside the game's buffer (Black Myth: Wukong); barriers instead | For milestone 2: barriers between launches when recording into the game's buffer. |
-| Frame Generation's buffers were held too: three runs per frame, two on the wrong input | The depth-size rule, separate identifications, the 4 ms rule. Exact only with section 7. |
+| Frame Generation's buffers were held too: three runs per frame, two on the wrong input | The depth-size rule, separate identifications, the one-millisecond rule. Not tested with Frame Generation; exact only with section 7. |
 | Ray Reconstruction's input is the noisy frame: never before the upscaler | Not told apart yet. Needs section 7; until then RR games should use «after DLSS». |
 | Inputs that cycle through images of one shape (Expedition 33) | Identified by shape; the image is the one the launch names. |
 | A game hands DLSS a rectangle of a larger image (Unreal) | The whole image is edited. Needs section 7 for the network. |
@@ -349,17 +370,65 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 |---|---|---|
 | `enabled` | 0, 1 | layer and plugin |
 | `placement` | `before`, `after`, `both` | layer |
-| `strength` | 0..1 | plugin |
+| `preset` | `light`, `moderate`, `reference`, `overdrive`, `remix` | plugin (below) |
+| `intensity`, `local_tone`, `local_structure`, `skin_structure` | one value of the preset changed on its own | plugin |
+| `style` | `default`, `natural`, `cinematic` | plugin |
 | `compare`, `compare_split` | `off` / `split`, 0..1: the edit only left of the line | plugin |
 | `debug` | `tint`, `insets`, `identity` | plugin (the test pass) |
-| `preset`, `model_resolution`, `network` | reserved for milestone 2 | plugin |
+| `model_resolution`, `network` | reserved for milestone 2 | plugin |
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
 
+**Presets and styles: Neural Forge's names and numbers.** Rodolfo wants to compare the two renderers side by side, so
+ours take the same names and the same values. What Neural Forge has was read from its user guide, its
+`DLSSNR_PARAMETERS.md` and `NATIVE_BACKEND.md`, its settings files on this machine (`~/.config/neural-forge/`), its
+command line's help, and the strings of the installed 4.7.0 binaries; what each value does inside the network is
+OpenDLSS-NR's (`docs/network.md`, `demo/shaders/nr_composite.comp`), which is MIT and kept here.
+
+*Strength presets* set four of the network's inputs and the blend after it, together:
+
+| Preset | Intensity | Local tone | Local structure | Skin structure | |
+|---|---|---|---|---|---|
+| Light | 0.45 | 0.55 | 0.25 | 0.15 | |
+| Moderate | 0.70 | 0.80 | 0.55 | 0.40 | |
+| Reference | 1.00 | 1.00 | 1.00 | follows the structure (−1) | NVIDIA's own defaults for the network; the default here too |
+| Overdrive | 1.30 | 1.25 | 1.45 | 1.20 | NVIDIA's own runtime stops intensity at 1 |
+| Remix | 1.00 | 0.30 | 0.70 | 0.50 | RTX Remix's defaults |
+
+| Value | Where it goes |
+|---|---|
+| Local tone | the network's input lane 11; also scales the style's grade |
+| Local structure, skin structure, auto mask | lanes 12–14: with the auto mask on `1, skin, structure` (a skin below 0 means "as the structure"); off, `structure, −1, −1` |
+| Intensity | after the network: `picture + intensity × (network's answer − picture)`; above 1 it extrapolates |
+
+*Style* is one setting with three values, **Default, Natural, Cinematic**: the network's lane 10 gets the style's
+number over 128, and Natural and Cinematic add a small grade after the network, each term times the local tone
+clamped to 0..1: Natural −0.10 stops of exposure, −0.25 contrast, −0.10 saturation; Cinematic −0.15 saturation only.
+
+**"Overkill" is not a Neural Forge preset.** The name is in none of its documents, in no string of the installed
+4.7.0 programs, and there are no saved profiles on this machine. The strongest preset it has is Overdrive, which
+SpatialHub's menu calls «Intensa». `preset = overkill` is read as `overdrive`; if Rodolfo means something else (a
+profile of his own, or another build), it needs its numbers.
+
+Everything else in Neural Forge is a setting of its own, which no preset touches: the masks (`mask_sky`, on by
+default; `mask_dark`, `mask_motion`, each with an intensity, a structure and a threshold; `auto_mask`), passes and
+`pass_feedback`, the model's resolution (`preupscale_scale` before DLSS, `working_scale` after: 1, 0.667, 0.58, 0.5,
+0.333), how often the model runs (`model_interval` after DLSS; before DLSS its edit cache decides), the network (full
+or small), and the finishing after the model (`sharpen_cas`, `clarity_*`, the colour group `colour_mode` /
+`edit_saturation` / `edit_contrast` / `edit_detail` / `edit_lut_strength` and its protections). Ours will take them
+one at a time as their stage exists: model resolution and the network with milestone 2, the sky mask as soon as depth
+is used (it is already held), the cadence with the edit cache, the finishing last.
+
+In this milestone the plugin reads `preset`, the four values and `style`, keeps them, and says them in its log; only
+the intensity acts, as the test pass's strength up to 1. The menu has the rows («Fuerza», «Intensidad», «Estilo»)
+with the same labels Neural Forge's rows carry in SpatialHub. **Not done:** switching each preset on a running game
+with Neural Forge and comparing captures; that comparison only means something once our side runs the network.
+
 **Menu.** Efectos › Renderizado neuronal › «Dónde corre» gains «En el juego · SpatialHub» between «En el juego ·
-Neural Forge» and the grey «En el visor», only when the plugin's library is found. Chosen, the section shows our
-rows (where it acts, intensity, compare) in place of Neural Forge's, and keeps the model row and the two notices: the
+Neural Forge» and the grey «En el visor», only when the plugin is installed. Chosen, the section shows our rows
+(where it acts, strength, intensity, style, compare) in place of Neural Forge's, and keeps the model row and the two
+notices: the
 model is NVIDIA's and the user's own extraction, and NVIDIA gives no licence to run it outside its own program, so it
 is at the user's own risk.
 
@@ -387,11 +456,44 @@ Measured on 2026-12-06 (RTX 4090 and RTX 5080, driver 620.85.02), layer from Spa
 | The layer without the plugin; no layer at all | Every frame untouched; no `[neural-plugin]` line. |
 | The plugin found through its manifest, and named outright | Both load; a manifest of another id or interface version, or naming a file outside its folder, is left out (SpatialHub's `tools/test_neural_plugin.cpp`). |
 
-GAME_RESULTS_PLACEHOLDER
+**In a game.** Raji: An Ancient Epic (Unreal Engine 4, D3D11 through DXVK, DLSS Super Resolution, 3840x2160 output,
+render 1920x1080 in its menu and 2564x1444 after), on the RTX 4090. Launched as SpatialHub launches it (`gamescope -f
+-- env … spatialhub game <proton> Raji.exe`, the line Steam has for it), with the branch's `spatialhub game` and
+layer, the plugin's build named by `SPATIALHUB_NEURAL_PLUGIN`, and **stock GE-Proton11-12**, not the Neural Forge
+copy. The launch line still carried `NEURAL_FORGE_ENABLE=1`: the launcher took it out («Neural Forge stays out of
+this game, never both»). Settings: `placement = both`, `debug = tint`, then `insets`, then `enabled = 0`, all
+changed while the game ran. Five runs of about 80 seconds; the last one, with everything above in place:
 
-Not tested: a D3D12 game (vkd3d-proton: push descriptors, descriptor buffers in a real engine); Frame Generation; Ray
-Reconstruction; DLAA; a native Vulkan NGX game; `query_device` with a request; a game on a non-default queue; what the
-tint does to DLSS's own history when it is switched on and off (expected: a fraction of a second of blend).
+| | |
+|---|---|
+| Evaluates seen while on | 6,643; held before DLSS 6,636, after DLSS 6,635 (the difference is the evaluates that identify) |
+| Run by the card | every one (both timestamps of each hold); 0 lost, 0 refused |
+| Identifications broken | 0 (two variants, 17 and 22 launches, each identified once per render size) |
+| Recording, on the game's thread | mean 0.010–0.041 ms per hold; up to 22 ms on the three holds that also allocated a dump or a new size |
+| The pass on the card, before DLSS | mean 0.34 ms at 1920x1080, 0.64–0.70 ms at 2564x1444, max 2.8 ms (blit in, depth copy, vectors blit from 4K, compute, blit back) |
+| The pass on the card, after DLSS | mean 0.63–1.04 ms at 3840x2160, max 2.9 ms (7.4 ms once) |
+| The game's compute state | put back on every hold: pipeline, 3 binds, descriptor buffers (DXVK uses them here) |
+| Switched off while running | holds stop within a second; evaluates go on; the picture is the game's own again |
+
+The window's picture, captured from the compositor (`spatialhub ctl capture`), shows the before-pass's magenta left
+half and line under DLSS's upscaling, the after-pass's cyan top third and badge crisp at 4K, and the game's own HUD
+icon drawn over both, untinted: after DLSS is before the HUD. The plugin's dumps of the same run show DLSS's input as
+the game drew it and as written back, and DLSS's output with the magenta half in it, as DLSS left it and as written
+back. With `insets` the held depth and motion vectors appear in the picture. The viewer kept receiving the layer's
+depth and HUD mask throughout. Pictures and logs: `/var/tmp/spatialhub-neural-m1/raji/` on the development machine.
+
+What the game runs changed in the code, each found by its log line: handles at every four bytes, not eight (no depth
+was found at all); the two variants of the evaluate; the output told from the history by written-before-read; the
+repeat guard from 4 ms to 1 ms.
+
+One thing seen and not explained: in a dump taken during the intro's cutscene, DLSS's output carried the before-pass's
+magenta only in patches of the left half, where the input of that same frame was magenta all over; the window
+captured eleven seconds later, in a steady shot, was magenta all over the left half. Probably DLSS's own history
+across a cut (there is no `Reset` to pass on yet), but it was not checked.
+
+Not tested: any second game; a D3D12 game (vkd3d-proton: push descriptors in a real engine); Frame Generation; Ray
+Reconstruction; DLAA; a native Vulkan NGX game; a game through Steam's own launch and container (the test started
+Proton directly, with the same line); `query_device` with a request; a game on a non-default queue; a long session.
 
 ## 11. Milestones
 

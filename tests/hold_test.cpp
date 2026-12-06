@@ -5,10 +5,13 @@
        colour (render size), depth and motion vectors are filled
        the game's own compute pass is bound and dispatched (marker 0)           ← the game's compute state
        its push constant changes to 1
-       launch 0: reads colour, depth, motion as textures; history as a surface   ← the plugin goes BEFORE this one
+       launch 0: reads colour, depth, motion and its own history as textures     ← the plugin goes BEFORE this one
        colour is blitted, enlarged, into the output                              (what the upscaler does with what it read)
-       launch 1: reads history as a texture; the output as a surface             ← the plugin goes AFTER this one
+       launch 1: the output as a surface
+       launch 2: reads the output as a texture, writes its history as a surface  ← the plugin goes AFTER this one
        the game's pass is dispatched again with NOTHING bound again (marker 1)
+   which is the shape measured in a real game (Raji, DLSS through DXVK): the history is read first and written by the
+   last launch, from the output; the output is written before anything reads it.
        colour, output and the markers are copied out
    and checks, once the card has run it:
      - the first frames, while the layer identifies the evaluate, come out untouched;
@@ -241,12 +244,14 @@ int main(int argc, char **argv) {
     hi.imageView = im.view, hi.descriptorType = type, hi.sampler = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VK_NULL_HANDLE : sampler;
     return (uint64_t)handleOf(g_dev, &hi);
   };
-  /* as DLSS registers them: the game's inputs as textures, its own images and the output as surfaces */
+  /* as DLSS registers them: the game's inputs as textures; its own history and the output both ways */
   const uint64_t hColor = handle(color, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hDepth = handle(depth, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                  hMotion = handle(motion, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hHistoryS = handle(history, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                 hHistoryT = handle(history, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hOutput = handle(output, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-  std::printf("hold_test: handles: colour 0x%llx depth 0x%llx motion 0x%llx history 0x%llx/0x%llx output 0x%llx\n", (unsigned long long)hColor,
-              (unsigned long long)hDepth, (unsigned long long)hMotion, (unsigned long long)hHistoryS, (unsigned long long)hHistoryT, (unsigned long long)hOutput);
+                 hHistoryT = handle(history, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), hOutput = handle(output, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                 hOutputT = handle(output, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  std::printf("hold_test: handles: colour 0x%llx depth 0x%llx motion 0x%llx history 0x%llx/0x%llx output 0x%llx/0x%llx\n", (unsigned long long)hColor,
+              (unsigned long long)hDepth, (unsigned long long)hMotion, (unsigned long long)hHistoryS, (unsigned long long)hHistoryT, (unsigned long long)hOutput,
+              (unsigned long long)hOutputT);
 
   /* the kernel */
   std::ifstream pf(SHN_TEST_PTX);
@@ -365,9 +370,11 @@ int main(int argc, char **argv) {
     uint64_t a, b, c, d;
     int32_t width, height;
   };
-  KernelParams k0{hColor, hDepth, hMotion, hHistoryS, (int32_t)W, (int32_t)H}, k1{hHistoryT, hOutput, 0, 0, (int32_t)OW, (int32_t)OH};
+  KernelParams k0{hColor, hDepth, hMotion, hHistoryT, (int32_t)W, (int32_t)H}, k1{hOutput, 0, 0, 0, (int32_t)OW, (int32_t)OH},
+      k2{hOutputT, hHistoryS, 0, 0, (int32_t)OW, (int32_t)OH};
   size_t ksize = sizeof(KernelParams);
-  const void *extras0[5] = {(void *)1, &k0, (void *)2, &ksize, nullptr}, *extras1[5] = {(void *)1, &k1, (void *)2, &ksize, nullptr};
+  const void *extras0[5] = {(void *)1, &k0, (void *)2, &ksize, nullptr}, *extras1[5] = {(void *)1, &k1, (void *)2, &ksize, nullptr},
+             *extras2[5] = {(void *)1, &k2, (void *)2, &ksize, nullptr};
   VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX};
   li.function = function;
   li.gridDimX = li.gridDimY = li.gridDimZ = 1, li.blockDimX = li.blockDimY = li.blockDimZ = 1;
@@ -429,6 +436,9 @@ int main(int argc, char **argv) {
     vkCmdBlitImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, output.image, VK_IMAGE_LAYOUT_GENERAL, 1, &up, VK_FILTER_NEAREST);
     wait(cb);
     li.pExtras = extras1;
+    launch(cb, &li);
+    wait(cb);
+    li.pExtras = extras2;
     launch(cb, &li);
     /* the game goes on: nothing is bound again */
     vkCmdDispatch(cb, 1, 1, 1);
