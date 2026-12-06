@@ -6,3 +6,4 @@ model/
 *.dll
 # dumps of the test pass
 *.rgba16f
+dist/

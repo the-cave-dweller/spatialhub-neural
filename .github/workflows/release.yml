@@ -1,0 +1,69 @@
+# Builds the release package (tools/make-release.sh) on every push of a tag v*, and by hand. No NVIDIA file is
+# involved: the plugin and the network's kernels are built from this repository's sources only.
+# Two jobs: the network's kernels need glslang 16 (Arch has it); the module is built on Ubuntu 24.04 so that it runs with
+# glibc 2.39, the oldest of SpatialHub's distributions (built on Arch it would need the newest glibc).
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  kernels:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git vulkan-headers glslang python
+      - uses: actions/checkout@v4
+      - name: Kernels and headers
+        run: |
+          tools/build-kernels.sh out/nr
+          mkdir -p out/include && cp -r /usr/include/vulkan /usr/include/vk_video out/include/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels
+          path: out/
+  package:
+    needs: kernels
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git build-essential \
+            g++-14 cmake ninja-build libvulkan-dev glslang-tools glslc python3 zstd curl
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernels
+          path: out
+      - name: Build the package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          CXX=g++-14 SHN_NR_DIR="$PWD/out/nr" SHN_VULKAN_INCLUDE="$PWD/out/include" tools/make-release.sh dist
+      - name: Check it
+        run: |
+          f=$(ls dist/*.tar.zst)
+          (cd dist && sha256sum -c *.sha256)
+          mkdir x && tar -xf "$f" -C x
+          so=$(ls x/*/plugin/layer.so)
+          newest=$(objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
+          echo "module needs $newest"
+          [ "$(printf '%s\nGLIBC_2.39\n' "$newest" | sort -V | tail -n1)" = GLIBC_2.39 ]
+          [ "$(nm -D --defined-only "$so" | awk '{print $3}')" = shn_plugin_entry ]
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then test -f "dist/spatialhub-neural-${GITHUB_REF_NAME#v}-x86_64.tar.zst"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spatialhub-neural-x86_64
+          path: dist/*
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          type gh >/dev/null 2>&1 || { curl -fsSL -o /tmp/gh.deb https://github.com/cli/cli/releases/download/v2.63.2/gh_2.63.2_linux_amd64.deb && apt-get install -y /tmp/gh.deb; }
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "SpatialHub Neural ${GITHUB_REF_NAME#v}" \
+              --notes "Optional in-game neural rendering plugin for SpatialHub 2.7.5 or newer. Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh\`. The model is not included: it comes from your own nvngx_dlssnr.dll, at your own risk."
+          gh release upload "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --clobber
