@@ -1414,7 +1414,7 @@ void writeStatus(Plugin *p, bool closing) {
           p->cacheLast, p->droppedLast, !p->fov.on ? "off" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : "waiting", fovea::kFollowNames[p->fov.follow],
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
           p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
-  fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces);
+  fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces, p->fovActive ? &p->fovZone : nullptr, &p->steer);
   fclose(f);
   rename(tmp, path);
 }

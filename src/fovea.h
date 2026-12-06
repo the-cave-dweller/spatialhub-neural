@@ -332,6 +332,7 @@ class Steer {
       if (sure > 0.0) kind = 3;
     }
     tx = std::min(1.0, std::max(0.0, tx)), ty = std::min(1.0, std::max(0.0, ty));
+    target[0] = tx, target[1] = ty;
     const Zone probe = zoneAt(o, 0.5, 0.5, bucket_, panel);
     /* hysteresis: still until the head points well off the centre (a third of the full zone), then a glide of ~0.12 s
        until it is close (a twentieth), then still again */
@@ -351,6 +352,7 @@ class Steer {
   long moves = 0;          /* glides started: each a clear turn of the head */
   long distanceSteps = 0;  /* new distance steps: each a new grid */
   Zone centred;            /* the same zones in the middle: what the grid's size is made from */
+  double target[2] = {0.5, 0.5};   /* (0.4.1) where the area is going: what it follows, in parts of the picture */
 
  private:
   HeadReader reader_;
@@ -648,12 +650,23 @@ inline void packFaces(const FaceSteer &steer, const FaceLayout &l, const FaceHis
   }
 }
 
-/* (0.4.1) the faces, for SpatialHub's menu and the measurements */
-inline void writeFaces(FILE *out, bool option, bool active, const FaceSteer &f) {
+/* (0.4.1) the faces, for SpatialHub's menu and the measurements; and the zones as they are now, for SpatialHub's debug view
+   (centre and half size in parts of the picture: the full area, where the fade ends, each face's box and how much it shows,
+   and the point the area follows) */
+inline void writeFaces(FILE *out, bool option, bool active, const FaceSteer &f, const Zone *zone = nullptr, const Steer *steer = nullptr) {
   int shown = 0;
   for (const FaceSteer::Slot &s : f.slot) shown += s.used && s.alpha > 0.0 ? 1 : 0;
   fprintf(out, "foveated_faces = %s\nfaces_seen = %d\nfaces_shown = %d\nfaces_tracked = %ld\nfaces_source = %s\n", !option ? "off" : active ? "on" : "waiting",
           f.seen, shown, f.tracked, f.fresh ? "spatialhub" : "none");
+  if (!zone || !zone->on) return;
+  fprintf(out, "foveated_full = %.4f %.4f %.4f %.4f\nfoveated_outer = %.4f %.4f %.4f %.4f\n", zone->x.c, zone->y.c, zone->x.a, zone->y.a, zone->x.c, zone->y.c,
+          zone->x.b, zone->y.b);
+  if (steer) fprintf(out, "foveated_point = %.4f %.4f\n", steer->target[0], steer->target[1]);
+  if (!active) return;
+  for (int k = 0; k < kFaceSlots; k++) {
+    const FaceSteer::Slot &s = f.slot[k];
+    if (s.used && s.alpha > 0.0) fprintf(out, "face_box%d = %.4f %.4f %.4f %.4f %.3f\n", k, s.box[0], s.box[1], s.box[2], s.box[3], s.alpha);
+  }
 }
 
 }  // namespace fovea

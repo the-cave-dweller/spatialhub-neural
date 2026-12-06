@@ -1135,7 +1135,8 @@ void writeStatus(Module *m, bool closing) {
                          m->historyNow == kFlowHistory ? "flow" : m->historyNow == kStillHistory ? "still" : "off", (double)s.modelResolution);
   if (n <= 0) return;
   const bool changed = m->statusSaid != text;
-  if (!closing && !changed && t - m->statusWritten < 1.0) return;
+  /* (0.4.1) with the foveation on, ten times a second: SpatialHub's debug view draws its zones from here, as they move */
+  if (!closing && !changed && t - m->statusWritten < (m->fovActive ? 0.1 : 1.0)) return;
   m->statusSaid = text, m->statusWritten = t;
   char path[600], tmp[620];
   snprintf(path, sizeof path, "%s/neural-viewer-status-%d", m->stateDir.c_str(), (int)getpid());
@@ -1152,7 +1153,7 @@ void writeStatus(Module *m, bool closing) {
           !s.fov.on ? "off" : m->fovActive ? "on" : m->fovStoodDown ? "standing-down" : "waiting", fovea::kSizeNames[s.fov.size], (double)m->fovShare,
           m->fovUniform[0], m->fovUniform[1], (double)m->fovZone.x.c, (double)m->fovZone.y.c,
           m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle", m->steer.moves, m->fovHistoryKept, m->fovFresh);
-  fovea::writeFaces(out, s.fov.faces, m->facesActive, m->faces);
+  fovea::writeFaces(out, s.fov.faces, m->facesActive, m->faces, m->fovActive ? &m->fovZone : nullptr, &m->steer);
   fclose(out);
   rename(tmp, path);
 }

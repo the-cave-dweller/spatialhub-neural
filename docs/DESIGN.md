@@ -1700,7 +1700,15 @@ face's box changes as little as the area's middle (0.205–0.226).
 Picture: the zones over a 4K desktop drawn for it (`viewer_test --image … --faces file:…` with the boxes YuNet found on it),
 green the area, cyan each face's box, blue where its fade ends.
 
-### 18.4 What it does not do yet
+### 18.4 The zones for SpatialHub's debug view
+
+Rodolfo: «que el debug visor muestre el área de foveat, no se ve». The viewer module's status file says the zones as they
+are now: `foveated_full` and `foveated_outer` (centre and half size of the full area and of where the fade ends),
+`foveated_point` (where the area is going: what it follows) and `face_box0..2` (each face's box and how much of it shows).
+While the foveation runs the module writes the file ten times a second instead of once, so SpatialHub's debug view draws
+them as they move. The layer's module writes the same lines.
+
+### 18.5 What it does not do yet
 
 - Faces in a game come from SpatialHub's viewer, so only while a viewer shows that game (a 3D session, Full 3D's viewer
   with the game, the viewer's game pages). A game on a plain desktop gets no boxes and runs as without the option, the
