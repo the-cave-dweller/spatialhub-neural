@@ -163,6 +163,9 @@ void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(xy, p.size))) return;
   vec4 raw = texelFetch(uColor, xy, 0);
+#ifdef SHN_VIEWER
+  raw.a = 1.0;   /* a capture's fourth byte means nothing */
+#endif
   float u = (float(xy.x) + 0.5) / float(p.size.x);
   if (p.side > 0.5 ? u < p.split : u >= p.split) {   /* the other side of the compare line: as it was */
     imageStore(uOut, xy, raw);
@@ -191,6 +194,18 @@ void main() {
       }
     published = clamp(proxyCode + edit, vec3(0.0), vec3(1.0));
   }
+#ifdef SHN_VIEWER
+  /* what the depth map says is far (the sky, a wallpaper behind the windows) stays as it came, with a soft edge */
+  if (p.hasDepth > 0.5 && p.farMask > 0.0) {
+    float near = textureLod(uDepth, (vec2(xy) + 0.5) / vec2(p.size), 0.0).r;
+    published = mix(proxyCode, published, smoothstep(p.farMask - p.farSoft, p.farMask + p.farSoft, near));
+  }
+  /* display-referred: the answer is the picture, with no tone to carry back */
+  if (p.displayReferred > 0.5) {
+    imageStore(uOut, xy, vec4(published, 1.0));
+    return;
+  }
+#endif
   vec3 proxyLinear = vec3(srgbDecode(proxyCode.r), srgbDecode(proxyCode.g), srgbDecode(proxyCode.b));
   vec3 neuralLinear = vec3(srgbDecode(published.r), srgbDecode(published.g), srgbDecode(published.b));
   vec3 upgraded = upgradeToneMap(original, proxyLinear, neuralLinear);

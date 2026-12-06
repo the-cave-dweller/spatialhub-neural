@@ -1,0 +1,958 @@
+/* viewer.cpp — SpatialHub Neural's viewer module: the network on the FINISHED frame, inside SpatialHub's viewer
+   (include/spatialhub/neural_viewer.h). `viewer.so` in the plugin's folder, next to the layer's `layer.so`.
+
+   The layer's module (plugin.cpp) holds a game's frame at its upscaler. This one gets what the viewer has captured: the
+   desktop (Full 3D), a video, or a game's window, whatever drew it. Once per source frame the viewer hands over a command
+   buffer of its own and the frame's images, and this file records, into that command buffer:
+       the captured colour  → `in`   (ours, RGBA16F; a blit, which converts the capture's 8 bits)
+       the flow, the depth  → images of ours (a copy and a blit)
+       the network          in → `out`: nr_pre, the graph's tape, nr_blend, nr_post, as in a game (docs/DESIGN.md, 13)
+       `out`                → the viewer's own image, which it then shows, weaves and hands to its frame generation
+   The viewer's images are only touched with transfer commands, as a game's are.
+
+   WHAT DIFFERS FROM A GAME'S FRAME, and why this is a module of its own and not a mode of the other:
+     - the device is the viewer's, made with what the network needs because this module asked for it (query_device), and
+       the command buffer is one the viewer submits on its own queue: nothing of a game's state to keep or put back;
+     - an SDR capture is display-referred: it is its own proxy. No exposure, no shoulder, and no tone to carry back
+       (SHN_VIEWER in shaders/nr_frame.glsl). An HDR capture goes through the proxy a game's frame goes through;
+     - there are no motion vectors and no jitter. The history is carried by the viewer's optical flow (Weft's) when it
+       hands one over; with `history = still` and no flow it is read where the pixel is, which is right for whatever
+       does not move (a desktop); else the network runs without one. A single-frame model never gets one;
+     - the settings are the content's own: [desktop], [video], [viewer] (neural_viewer.h). Nothing of a game's section;
+     - the compare line comes with each frame (the viewer's preview line), not from the settings;
+     - one pass: `passes` is not read here.
+
+   NEVER TWICE ON ONE PICTURE: when a renderer inside the game is acting (this plugin's layer module, or Neural Forge), the
+   viewer says so with an `aside = <reason>` line after the settings and this module records nothing until the line goes.
+   The decision is the viewer's (it sees the game's status); this file obeys it and says it in its status file.
+
+   The status file, for SpatialHub's menu: <state>/neural-viewer-status-<pid>, `key = value` lines, written once a second
+   and whenever what it says changes. */
+#include "spatialhub/neural_viewer.h"
+
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nr/network.h"
+#include "nr_blend_viewer_spv.h"   /* generated from shaders/nr_blend.comp with SHN_VIEWER */
+#include "nr_post_viewer_spv.h"    /* generated from shaders/nr_post.comp with SHN_VIEWER */
+#include "nr_pre_viewer_spv.h"     /* generated from shaders/nr_pre.comp with SHN_VIEWER */
+#include "presets.h"
+
+#ifndef SHN_VERSION_TEXT
+#define SHN_VERSION_TEXT "0.3.0"
+#endif
+
+namespace {
+
+double now() {
+  timespec t{};
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+#define SHV_FUNCTIONS(F) \
+  F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(BindImageMemory) F(CreateImageView) F(DestroyImageView) \
+  F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(BindBufferMemory) F(AllocateMemory) F(FreeMemory) \
+  F(CreateSampler) F(DestroySampler) F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout) \
+  F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateComputePipelines) F(DestroyPipeline) \
+  F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(UpdateDescriptorSets) F(CreateQueryPool) \
+  F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdPipelineBarrier) F(CmdCopyImage) F(CmdBlitImage) F(CmdUpdateBuffer) \
+  F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp)
+
+struct Vk {
+#define F(name) PFN_vk##name name = nullptr;
+  SHV_FUNCTIONS(F)
+#undef F
+};
+
+struct Image {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+};
+struct Buffer {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
+/* the passes' parameters, as shaders/nr_frame.glsl reads them with SHN_VIEWER (std140) */
+struct Params {
+  int32_t size[2];
+  int32_t depthSize[2];
+  int32_t stage, depthMode, hasMotion, debug;
+  float strength, split, white, side;
+  uint32_t fullWidth, fullHeight, validWidth, validHeight;
+  uint32_t seed;
+  float autoMask, paperWhite, colorStrength;
+  float intensity, localTone, localStructure, skinStructure;
+  float style;
+  uint32_t scaled, historyValid;
+  float blendScale, motionScaleX, motionScaleY;
+  float gradeShadows, gradeContrast, gradeSaturation, gradeWarmth;   /* the grade after the style's (nr_post.comp); all zero: none */
+  float motionLanes, displayReferred;
+  float farMask, farSoft, hasDepth, stillHistory;
+};
+
+enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };
+const char *const kContentNames[SHV_CONTENT_COUNT] = {"desktop", "video", "game"};
+
+/* one kind of content's settings (configure) */
+struct Settings {
+  bool enabled = false;
+  int strengthPreset = presets::kReference, style = 0;
+  float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
+  float modelResolution = 1.0f, exposure = 1.0f, colorStrength = 1.0f;
+  float gradeShadows = 0.0f, gradeContrast = 0.0f, gradeSaturation = 0.0f, gradeWarmth = 0.0f;   /* as the layer's module: -1..1, 0 none */
+  int history = kFlowHistory;
+  bool autoMask = true, movingNoise = false, chain = false;
+  float farMask = 0.0f, farSoft = 0.05f;
+  std::string model = "official";
+  std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
+};
+
+/* what one shape of frame works with: made when a frame of that shape first comes */
+struct Shape {
+  VkFormat format = VK_FORMAT_UNDEFINED, outFormat = VK_FORMAT_UNDEFINED;
+  VkExtent2D extent{}, flowExtent{}, depthExtent{};
+  VkFormat flowFormat = VK_FORMAT_UNDEFINED;
+  bool same(const Shape &o) const {
+    return format == o.format && outFormat == o.outFormat && extent.width == o.extent.width && extent.height == o.extent.height &&
+           flowExtent.width == o.flowExtent.width && flowExtent.height == o.flowExtent.height && flowFormat == o.flowFormat &&
+           depthExtent.width == o.depthExtent.width && depthExtent.height == o.depthExtent.height;
+  }
+};
+struct NetSets {
+  uint64_t serial = 0;   /* nrnet::Entry::serial */
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  Image history[2];      /* the network's answers kept from frame to frame: one is read while the other is written, by turns */
+  VkDescriptorSet sets[2][3] = {};   /* [which history is read][before the network · the blend · back to the picture] */
+  uint32_t turn = 0;
+  bool fresh = true;
+  uint64_t lastFrame = 0;
+  double lastAt = 0.0;
+};
+struct Work {
+  Shape shape;
+  Image in, out, motion, depth;
+  Buffer params;
+  std::vector<NetSets> netSets;
+  uint64_t usedTick = 0;
+  double usedAt = 0.0;
+};
+
+constexpr uint32_t kSlots = 16;   /* records whose timestamps may be pending at once */
+constexpr uint32_t kStamps = 4;   /* start, before the network, after it, end */
+
+struct Module {
+  ShvHost host{};
+  Vk vk;
+  VkDevice dev = VK_NULL_HANDLE;
+  VkPhysicalDevice pd = VK_NULL_HANDLE;
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDeviceMemoryProperties memory{};
+  PFN_vkGetPhysicalDeviceFormatProperties formatProps = nullptr;
+  double nsPerTick = 1.0;
+  uint32_t queueFamily = 0;
+  std::string stateDir, deviceName;
+
+  VkSampler sampler = VK_NULL_HANDLE, linearSampler = VK_NULL_HANDLE;
+  VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkPipeline prePipeline = VK_NULL_HANDLE, blendPipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
+  VkQueryPool queries = VK_NULL_HANDLE;
+  std::vector<std::unique_ptr<Work>> works;
+
+  /* the network: made at the first frame that wants it */
+  std::unique_ptr<nrnet::Network> net;
+  std::string netModel, netTraining;   /* the model it was made with, and how that model was trained */
+  std::string netTriedModel;           /* the model whose making failed: not tried again until another is asked for */
+  std::string netOff;                  /* why there is no network on this device; empty while there may be one */
+  std::string netSaid, cannot;         /* the last reason logged · why this card cannot run it at all (query_device's) */
+  bool retiring = false;               /* another model was asked for: nothing is recorded until the old one's work has run */
+  uint64_t uploadRecord = 0;
+  bool uploadRan = false, toldWaiting = false, toldShape = false, toldFormat = false;
+  uint32_t netSize[2] = {0, 0}, sourceSize[2] = {0, 0};
+
+  Settings settings[SHV_CONTENT_COUNT];
+  uint32_t content = SHV_CONTENT_DESKTOP;   /* of the last frame offered */
+  int historyNow = kNoHistory;              /* what the last recorded frame ran with */
+  std::string asideSaid;
+
+  struct Slot {
+    bool pending = false;
+    uint64_t record = 0;
+  } slots[kSlots];
+  uint64_t records = 0, ticks = 0;
+  long ran = 0, skipped = 0, lost = 0, asideFrames = 0;
+  double netSum = 0, netMax = 0, netMin = 1e9, netLast = 0, allLast = 0, netAllSum = 0;
+  long netN = 0, netAllN = 0, withHistory = 0, withoutHistory = 0;
+  double statusWritten = 0.0, lastRecordedAt = 0.0, lastRanAt = 0.0;
+  std::string statusSaid;
+
+  void log(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    char line[900];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (host.log) host.log(host.context, line);
+  }
+};
+
+uint32_t memoryType(Module *m, uint32_t bits, VkMemoryPropertyFlags want) {
+  for (uint32_t i = 0; i < m->memory.memoryTypeCount; i++)
+    if ((bits & (1u << i)) && (m->memory.memoryTypes[i].propertyFlags & want) == want) return i;
+  return UINT32_MAX;
+}
+bool makeImage(Module *m, Image *im, VkFormat format, VkExtent2D e, VkImageUsageFlags usage) {
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ci.imageType = VK_IMAGE_TYPE_2D, ci.format = format, ci.extent = {e.width, e.height, 1};
+  ci.mipLevels = 1, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = usage, ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE, ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (m->vk.CreateImage(m->dev, &ci, nullptr, &im->image) != VK_SUCCESS) return false;
+  VkMemoryRequirements mr{};
+  m->vk.GetImageMemoryRequirements(m->dev, im->image, &mr);
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = mr.size;
+  ai.memoryTypeIndex = memoryType(m, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (ai.memoryTypeIndex == UINT32_MAX || m->vk.AllocateMemory(m->dev, &ai, nullptr, &im->memory) != VK_SUCCESS) return false;
+  if (m->vk.BindImageMemory(m->dev, im->image, im->memory, 0) != VK_SUCCESS) return false;
+  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  vi.image = im->image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = format;
+  vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  return m->vk.CreateImageView(m->dev, &vi, nullptr, &im->view) == VK_SUCCESS;
+}
+void freeImage(Module *m, Image *im) {
+  if (im->view) m->vk.DestroyImageView(m->dev, im->view, nullptr);
+  if (im->image) m->vk.DestroyImage(m->dev, im->image, nullptr);
+  if (im->memory) m->vk.FreeMemory(m->dev, im->memory, nullptr);
+  *im = Image{};
+}
+bool makeBuffer(Module *m, Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage) {
+  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  ci.size = size, ci.usage = usage, ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (m->vk.CreateBuffer(m->dev, &ci, nullptr, &b->buffer) != VK_SUCCESS) return false;
+  VkMemoryRequirements mr{};
+  m->vk.GetBufferMemoryRequirements(m->dev, b->buffer, &mr);
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = mr.size;
+  ai.memoryTypeIndex = memoryType(m, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (ai.memoryTypeIndex == UINT32_MAX || m->vk.AllocateMemory(m->dev, &ai, nullptr, &b->memory) != VK_SUCCESS) return false;
+  return m->vk.BindBufferMemory(m->dev, b->buffer, b->memory, 0) == VK_SUCCESS;
+}
+void freeBuffer(Module *m, Buffer *b) {
+  if (b->buffer) m->vk.DestroyBuffer(m->dev, b->buffer, nullptr);
+  if (b->memory) m->vk.FreeMemory(m->dev, b->memory, nullptr);
+  *b = Buffer{};
+}
+void freeWork(Module *m, Work *w) {
+  for (NetSets &n : w->netSets) {
+    if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
+    freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
+  }
+  w->netSets.clear();
+  freeImage(m, &w->in), freeImage(m, &w->out), freeImage(m, &w->motion), freeImage(m, &w->depth);
+  freeBuffer(m, &w->params);
+}
+
+Work *workFor(Module *m, const Shape &s) {
+  for (auto &w : m->works)
+    if (w->shape.same(s)) return w.get();
+  auto w = std::make_unique<Work>();
+  w->shape = s;
+  const VkExtent2D one{1, 1};
+  const bool hasFlow = s.flowExtent.width > 0, hasDepth = s.depthExtent.width > 0;
+  const VkImageUsageFlags moved = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  const bool ok = makeImage(m, &w->in, VK_FORMAT_R16G16B16A16_SFLOAT, s.extent, moved) &&
+                  makeImage(m, &w->out, VK_FORMAT_R16G16B16A16_SFLOAT, s.extent,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+                  makeImage(m, &w->motion, VK_FORMAT_R16G16B16A16_SFLOAT, hasFlow ? s.flowExtent : one, moved) &&
+                  makeImage(m, &w->depth, VK_FORMAT_R8G8B8A8_UNORM, hasDepth ? s.depthExtent : one, moved) &&
+                  makeBuffer(m, &w->params, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  if (!ok) {
+    m->log("no memory for a %ux%u frame: it is shown as it came", s.extent.width, s.extent.height);
+    freeWork(m, w.get());
+    return nullptr;
+  }
+  m->works.push_back(std::move(w));
+  return m->works.back().get();
+}
+
+bool formatHas(Module *m, VkFormat f, VkFormatFeatureFlags want) {
+  VkFormatProperties fp{};
+  m->formatProps(m->pd, f, &fp);
+  return (fp.optimalTilingFeatures & want) == want;
+}
+
+void sync(Module *m, VkCommandBuffer cb, VkPipelineStageFlags from, VkAccessFlags fromAccess, VkPipelineStageFlags to, VkAccessFlags toAccess) {
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = fromAccess, mb.dstAccessMask = toAccess;
+  m->vk.CmdPipelineBarrier(cb, from, to, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+/* one of ours, whatever it held: it is written whole right after */
+void fresh(Module *m, VkCommandBuffer cb, VkImage img) {
+  VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  ib.srcAccessMask = 0, ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  ib.image = img;
+  ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  m->vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &ib);
+}
+/* a copy when the two are the same bit for bit, else a blit, which converts and stretches */
+void transfer(Module *m, VkCommandBuffer cb, VkImage from, VkImageLayout fromLayout, VkFormat fromFormat, VkExtent2D fromExtent, VkImage to,
+              VkImageLayout toLayout, VkFormat toFormat, VkExtent2D toExtent, VkFilter filter = VK_FILTER_NEAREST) {
+  if (fromFormat == toFormat && fromExtent.width == toExtent.width && fromExtent.height == toExtent.height) {
+    VkImageCopy r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {fromExtent.width, fromExtent.height, 1};
+    m->vk.CmdCopyImage(cb, from, fromLayout, to, toLayout, 1, &r);
+    return;
+  }
+  VkImageBlit r{};
+  r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  r.srcOffsets[1] = {(int32_t)fromExtent.width, (int32_t)fromExtent.height, 1};
+  r.dstOffsets[1] = {(int32_t)toExtent.width, (int32_t)toExtent.height, 1};
+  m->vk.CmdBlitImage(cb, from, fromLayout, to, toLayout, 1, &r, filter);
+}
+VkImageLayout layoutOf(const ShvImage &im) { return im.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : im.layout; }
+
+/* what the network's passes use with one of its sizes: the two history images and the sets, made once and never written again */
+NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e) {
+  for (NetSets &n : w->netSets)
+    if (n.serial == e->serial) return &n;
+  NetSets n;
+  n.serial = e->serial;
+  const VkExtent2D size{e->width, e->height};
+  const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * 6},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 6},
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = 6, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
+  const VkDescriptorSetLayout layouts[6] = {m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout, m->setLayout};
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorSetCount = 6, ai.pSetLayouts = layouts;
+  bool ok = makeImage(m, &n.history[0], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) && makeImage(m, &n.history[1], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) &&
+            m->vk.CreateDescriptorPool(m->dev, &pi, nullptr, &n.pool) == VK_SUCCESS;
+  ai.descriptorPool = n.pool;
+  ok = ok && m->vk.AllocateDescriptorSets(m->dev, &ai, &n.sets[0][0]) == VK_SUCCESS;
+  if (!ok) {
+    if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
+    freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
+    return nullptr;
+  }
+  const VkDescriptorImageInfo in{m->sampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL}, out{VK_NULL_HANDLE, w->out.view, VK_IMAGE_LAYOUT_GENERAL},
+      motion{m->sampler, w->motion.view, VK_IMAGE_LAYOUT_GENERAL}, inLinear{m->linearSampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL},
+      depth{m->linearSampler, w->depth.view, VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorBufferInfo params{w->params.buffer, 0, VK_WHOLE_SIZE}, features{e->features, 0, VK_WHOLE_SIZE}, answer{e->head, 0, VK_WHOLE_SIZE};
+  for (int turn = 0; turn < 2; turn++) {
+    /* before the network and in the blend, the history read is the previous frame's and the blend writes the other; back
+       to the picture, what is read is what the blend has just written */
+    const VkDescriptorImageInfo read{m->linearSampler, n.history[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        written{m->linearSampler, n.history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL}, write{VK_NULL_HANDLE, n.history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        other{VK_NULL_HANDLE, n.history[turn].view, VK_IMAGE_LAYOUT_GENERAL};
+    for (int k = 0; k < 3; k++) {
+      /* the layout's bindings, in its order: 0, 1, 2, 4, 5, 6, 7, 8, 9 */
+      const uint32_t bindings[9] = {0, 1, 2, 4, 5, 6, 7, 8, 9};
+      VkWriteDescriptorSet wr[9]{};
+      for (int i = 0; i < 9; i++)
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, wr[i].dstSet = n.sets[turn][k], wr[i].dstBinding = bindings[i], wr[i].descriptorCount = 1;
+      wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[0].pImageInfo = &in;
+      wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[1].pImageInfo = &out;
+      wr[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wr[2].pBufferInfo = &params;
+      wr[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[3].pImageInfo = &motion;
+      wr[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[4].pBufferInfo = k == 0 ? &features : &answer;
+      wr[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[5].pImageInfo = &inLinear;
+      wr[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[6].pImageInfo = k == 2 ? &written : &read;
+      wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[7].pImageInfo = k == 2 ? &other : &write;
+      wr[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[8].pImageInfo = &depth;
+      m->vk.UpdateDescriptorSets(m->dev, 9, wr, 0, nullptr);
+    }
+  }
+  w->netSets.push_back(n);
+  return &w->netSets.back();
+}
+
+/* ---------- the interface ---------- */
+
+/* what the network needs turned on in the viewer's device: upstream's own list (third_party/OpenDLSS-NR, src/vk_context.cpp,
+   DeviceRequirements) without what only its tool uses. In a game the core ones come from the game itself; the viewer's
+   device has none of them unless asked */
+VkPhysicalDeviceFeatures2 g_core;
+VkPhysicalDeviceVulkan11Features g_v11;
+VkPhysicalDeviceVulkan12Features g_v12;
+VkPhysicalDeviceVulkan13Features g_v13;
+VkPhysicalDeviceCudaKernelLaunchFeaturesNV g_cuda;
+VkPhysicalDeviceCooperativeMatrixFeaturesKHR g_matrix;
+VkPhysicalDeviceCooperativeMatrix2FeaturesNV g_matrix2;
+VkPhysicalDeviceShaderFloat8FeaturesEXT g_float8;
+char g_refusal[400];
+const char *const kWantExtensions[] = {VK_NV_CUDA_KERNEL_LAUNCH_EXTENSION_NAME, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+                                       VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME};
+
+/* the chain, with `on` in every feature the network uses (the request) or cleared for the card to fill (what it has) */
+void fillChain(VkBool32 on) {
+  g_core = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  g_v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  g_v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  g_v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  g_cuda = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUDA_KERNEL_LAUNCH_FEATURES_NV};
+  g_matrix = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+  g_matrix2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
+  g_float8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+  g_core.features.shaderInt16 = g_core.features.shaderInt64 = on;
+  g_v11.storageBuffer16BitAccess = g_v11.uniformAndStorageBuffer16BitAccess = on;
+  g_v12.storageBuffer8BitAccess = g_v12.uniformAndStorageBuffer8BitAccess = g_v12.shaderFloat16 = g_v12.shaderInt8 = on;
+  g_v12.vulkanMemoryModel = g_v12.vulkanMemoryModelDeviceScope = g_v12.bufferDeviceAddress = on;
+  g_v13.subgroupSizeControl = g_v13.computeFullSubgroups = g_v13.synchronization2 = g_v13.maintenance4 = on;
+  g_cuda.cudaKernelLaunchFeatures = on;
+  g_matrix.cooperativeMatrix = on;
+  g_matrix2.cooperativeMatrixWorkgroupScope = g_matrix2.cooperativeMatrixFlexibleDimensions = g_matrix2.cooperativeMatrixReductions = on;
+  g_matrix2.cooperativeMatrixConversions = g_matrix2.cooperativeMatrixPerElementOperations = g_matrix2.cooperativeMatrixTensorAddressing = on;
+  g_matrix2.cooperativeMatrixBlockLoads = on;
+  g_float8.shaderFloat8 = g_float8.shaderFloat8CooperativeMatrix = on;
+  g_core.pNext = &g_v11, g_v11.pNext = &g_v12, g_v12.pNext = &g_v13, g_v13.pNext = &g_cuda;
+  g_cuda.pNext = &g_matrix, g_matrix.pNext = &g_matrix2, g_matrix2.pNext = &g_float8, g_float8.pNext = nullptr;
+}
+bool chainHasAll() {
+  return g_core.features.shaderInt16 && g_core.features.shaderInt64 && g_v11.storageBuffer16BitAccess && g_v11.uniformAndStorageBuffer16BitAccess &&
+         g_v12.storageBuffer8BitAccess && g_v12.uniformAndStorageBuffer8BitAccess && g_v12.shaderFloat16 && g_v12.shaderInt8 && g_v12.vulkanMemoryModel &&
+         g_v12.vulkanMemoryModelDeviceScope && g_v12.bufferDeviceAddress && g_v13.subgroupSizeControl && g_v13.computeFullSubgroups &&
+         g_v13.synchronization2 && g_v13.maintenance4 && g_cuda.cudaKernelLaunchFeatures && g_matrix.cooperativeMatrix &&
+         g_matrix2.cooperativeMatrixWorkgroupScope && g_matrix2.cooperativeMatrixFlexibleDimensions && g_matrix2.cooperativeMatrixReductions &&
+         g_matrix2.cooperativeMatrixConversions && g_matrix2.cooperativeMatrixPerElementOperations && g_matrix2.cooperativeMatrixTensorAddressing &&
+         g_matrix2.cooperativeMatrixBlockLoads && g_float8.shaderFloat8 && g_float8.shaderFloat8CooperativeMatrix;
+}
+
+void queryDevice(const ShvHost *host, VkPhysicalDevice pd, ShvDeviceRequest *request) {
+  if (!host || !request || request->struct_size < sizeof(ShvDeviceRequest)) return;
+  request->extension_count = 0, request->extensions = nullptr, request->features = nullptr, request->refusal = nullptr;
+  g_refusal[0] = 0;
+  const auto refuse = [&](const char *fmt, const char *a, const char *b) {
+    std::snprintf(g_refusal, sizeof g_refusal, fmt, a, b);
+    request->refusal = g_refusal;
+    if (host->log) host->log(host->context, g_refusal);
+  };
+  auto props = (PFN_vkGetPhysicalDeviceProperties)host->instance_proc(host->context, "vkGetPhysicalDeviceProperties");
+  auto extensions = (PFN_vkEnumerateDeviceExtensionProperties)host->instance_proc(host->context, "vkEnumerateDeviceExtensionProperties");
+  auto features = (PFN_vkGetPhysicalDeviceFeatures2)host->instance_proc(host->context, "vkGetPhysicalDeviceFeatures2");
+  if (!props || !extensions || !features) return refuse("%s%s", "the viewer's Vulkan instance cannot be asked what the card has", "");
+  VkPhysicalDeviceProperties pp{};
+  props(pd, &pp);
+  if (pp.vendorID != 0x10DE)
+    return refuse("%s is not an NVIDIA card: the network runs on NVIDIA's kernel launches (an RTX 40 or newer)%s", pp.deviceName, "");
+  uint32_t n = 0;
+  extensions(pd, nullptr, &n, nullptr);
+  std::vector<VkExtensionProperties> has(n);
+  extensions(pd, nullptr, &n, has.data());
+  for (const char *want : kWantExtensions) {
+    bool there = false;
+    for (uint32_t i = 0; i < n; i++) there = there || !std::strcmp(has[i].extensionName, want);
+    if (!there) return refuse("%s has no %s: the network needs an RTX 40 or newer", pp.deviceName, want);
+  }
+  fillChain(VK_FALSE);
+  features(pd, &g_core);
+  if (!chainHasAll()) return refuse("%s lacks a feature the network's kernels use (FP8 cooperative matrices, kernel launches, 8 and 16 bit storage)%s", pp.deviceName, "");
+  fillChain(VK_TRUE);
+  request->extension_count = 4, request->extensions = kWantExtensions;
+  request->features = &g_core;
+}
+
+VkPipeline makePipeline(Module *m, const uint32_t *code, size_t bytes) {
+  VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  mi.codeSize = bytes, mi.pCode = code;
+  VkShaderModule module = VK_NULL_HANDLE;
+  if (m->vk.CreateShaderModule(m->dev, &mi, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
+  VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = module, ci.stage.pName = "main";
+  ci.layout = m->layout;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  if (m->vk.CreateComputePipelines(m->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline) != VK_SUCCESS) pipeline = VK_NULL_HANDLE;
+  m->vk.DestroyShaderModule(m->dev, module, nullptr);
+  return pipeline;
+}
+
+void destroyModule(Module *m);
+void writeStatus(Module *m, bool closing);
+
+void *create(const ShvHost *host, const ShvDeviceInfo *info) {
+  if (!host || !info || info->struct_size < sizeof(ShvDeviceInfo) || host->abi_version != SHV_ABI_VERSION) return nullptr;
+  auto m = std::make_unique<Module>();
+  m->host = *host;
+  m->dev = info->device, m->pd = info->physical_device, m->instance = info->instance, m->queueFamily = info->queue_family;
+  m->stateDir = info->state_dir ? info->state_dir : "/tmp";
+  m->deviceName = info->device_name ? info->device_name : "?";
+  /* a card that cannot, or a device made without what was asked for: the module stays, only to say why in its status file */
+  if (g_refusal[0]) m->cannot = g_refusal;
+  else if (!info->request_granted) m->cannot = "the viewer's device was made without what the network needs";
+#define F(name) m->vk.name = (PFN_vk##name)host->device_proc(host->context, "vk" #name);
+  SHV_FUNCTIONS(F)
+#undef F
+#define F(name) \
+  if (!m->vk.name) { \
+    m->log("the device lacks vk" #name ": staying out"); \
+    return nullptr; \
+  }
+  SHV_FUNCTIONS(F)
+#undef F
+  auto memProps = (PFN_vkGetPhysicalDeviceMemoryProperties)host->instance_proc(host->context, "vkGetPhysicalDeviceMemoryProperties");
+  auto props = (PFN_vkGetPhysicalDeviceProperties)host->instance_proc(host->context, "vkGetPhysicalDeviceProperties");
+  m->formatProps = (PFN_vkGetPhysicalDeviceFormatProperties)host->instance_proc(host->context, "vkGetPhysicalDeviceFormatProperties");
+  if (!memProps || !props || !m->formatProps) return nullptr;
+  memProps(m->pd, &m->memory);
+  VkPhysicalDeviceProperties pp{};
+  props(m->pd, &pp);
+  m->nsPerTick = pp.limits.timestampPeriod;
+  if (!m->cannot.empty()) {
+    m->netOff = m->cannot;
+    m->log("SpatialHub Neural " SHN_VERSION_TEXT " (viewer) on %s: %s", m->deviceName.c_str(), m->cannot.c_str());
+    writeStatus(m.get(), false);
+    return m.release();
+  }
+
+  VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+  si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  VkSamplerCreateInfo sl = si;
+  sl.magFilter = sl.minFilter = VK_FILTER_LINEAR;
+  /* one layout for the three passes: 0 the captured colour, 1 what the last pass writes, 2 the parameters, 4 the motion,
+     5 the network's features (before it) or its answer (after it), 6 the colour through a linear sampler, 7 the history
+     read, 8 the history written, 9 the depth map. (3 is the layer module's depth buffer: not here) */
+  const VkDescriptorSetLayoutBinding b[] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  li.bindingCount = 9, li.pBindings = b;
+  VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = kSlots * kStamps;
+  bool ok = m->vk.CreateSampler(m->dev, &si, nullptr, &m->sampler) == VK_SUCCESS && m->vk.CreateSampler(m->dev, &sl, nullptr, &m->linearSampler) == VK_SUCCESS &&
+            m->vk.CreateDescriptorSetLayout(m->dev, &li, nullptr, &m->setLayout) == VK_SUCCESS;
+  pl.setLayoutCount = 1, pl.pSetLayouts = &m->setLayout;
+  ok = ok && m->vk.CreatePipelineLayout(m->dev, &pl, nullptr, &m->layout) == VK_SUCCESS && m->vk.CreateQueryPool(m->dev, &qi, nullptr, &m->queries) == VK_SUCCESS;
+  if (ok) {
+    m->prePipeline = makePipeline(m.get(), kNrPreViewerSpv, sizeof kNrPreViewerSpv);
+    m->blendPipeline = makePipeline(m.get(), kNrBlendViewerSpv, sizeof kNrBlendViewerSpv);
+    m->postPipeline = makePipeline(m.get(), kNrPostViewerSpv, sizeof kNrPostViewerSpv);
+    ok = m->prePipeline && m->blendPipeline && m->postPipeline;
+  }
+  if (!ok) {
+    m->log("could not make the passes on %s: staying out", m->deviceName.c_str());
+    destroyModule(m.release());
+    return nullptr;
+  }
+  m->log("SpatialHub Neural " SHN_VERSION_TEXT " (viewer) on %s: the network's kernel launches are on in the viewer's device", m->deviceName.c_str());
+  writeStatus(m.get(), false);
+  return m.release();
+}
+
+void destroyModule(Module *m) {
+  if (!m) return;
+  m->net.reset();   /* joins its thread; the device is idle */
+  for (auto &w : m->works) freeWork(m, w.get());
+  if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
+  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline})
+    if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
+  if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
+  if (m->setLayout) m->vk.DestroyDescriptorSetLayout(m->dev, m->setLayout, nullptr);
+  if (m->sampler) m->vk.DestroySampler(m->dev, m->sampler, nullptr);
+  if (m->linearSampler) m->vk.DestroySampler(m->dev, m->linearSampler, nullptr);
+  delete m;
+}
+
+void destroy(void *self) {
+  Module *m = (Module *)self;
+  m->log("closing: the network ran on %ld frames, mean %.2f ms on the card · %ld shown as they came while it was not ready · %ld left to a renderer in the game",
+         m->ran, m->netAllN ? m->netAllSum / (double)m->netAllN : 0.0, m->skipped, m->asideFrames);
+  writeStatus(m, true);
+  destroyModule(m);
+}
+
+std::string trim(const std::string &s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+  return s.substr(a, b - a);
+}
+
+void configure(void *self, uint32_t content, const char *text) {
+  Module *m = (Module *)self;
+  if (content >= SHV_CONTENT_COUNT) return;
+  Settings s;
+  const auto preset = [&](int i) {
+    const presets::Strength &k = presets::kStrengths[i];
+    s.strengthPreset = i, s.intensity = k.intensity, s.localTone = k.localTone, s.localStructure = k.localStructure, s.skinStructure = k.skinStructure;
+  };
+  preset(presets::kReference);
+  const std::string all = text ? text : "";
+  const auto number = [](const std::string &v, float lo, float hi) { return std::min(hi, std::max(lo, (float)std::atof(v.c_str()))); };
+  const auto yes = [](const std::string &v) { return !(v == "0" || v == "no" || v == "off" || v.empty()); };
+  size_t at = 0;
+  while (at < all.size()) {
+    size_t end = all.find('\n', at);
+    if (end == std::string::npos) end = all.size();
+    const std::string line = all.substr(at, end - at);
+    at = end + 1;
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos || trim(line)[0] == '#') continue;
+    const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+    if (k == "enabled") s.enabled = yes(v);
+    /* a preset sets the four values and the intensity; a line after it changes one of them */
+    else if (k == "preset" && presets::strengthNamed(v) >= 0) preset(presets::strengthNamed(v));
+    else if (k == "intensity") s.intensity = number(v, 0.0f, 4.0f);
+    else if (k == "local_tone") s.localTone = number(v, 0.0f, 4.0f);
+    else if (k == "local_structure") s.localStructure = number(v, 0.0f, 4.0f);
+    else if (k == "skin_structure") s.skinStructure = number(v, -1.0f, 4.0f);
+    else if (k == "style" && presets::styleNamed(v) >= 0) s.style = presets::styleNamed(v);
+    else if (k == "model_resolution") s.modelResolution = number(v, 0.25f, 1.0f);
+    else if (k == "history") s.history = v == "still" ? kStillHistory : yes(v) ? kFlowHistory : kNoHistory;
+    else if (k == "exposure") s.exposure = number(v, 0.05f, 20.0f);
+    else if (k == "color_strength") s.colorStrength = number(v, 0.0f, 1.0f);
+    else if (k == "grade_shadows") s.gradeShadows = number(v, -1.0f, 1.0f);
+    else if (k == "grade_contrast") s.gradeContrast = number(v, -1.0f, 1.0f);
+    else if (k == "grade_saturation") s.gradeSaturation = number(v, -1.0f, 1.0f);
+    else if (k == "grade_warmth") s.gradeWarmth = number(v, -1.0f, 1.0f);
+    else if (k == "auto_mask") s.autoMask = yes(v);
+    else if (k == "noise") s.movingNoise = v == "moving";
+    else if (k == "chain") s.chain = yes(v);
+    else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
+    else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
+    else if (k == "model" && !v.empty()) s.model = v;
+    else if (k == "aside") s.aside = v;
+  }
+  m->settings[content] = s;
+  m->log("%s: %s · the network at %.0f %% of the picture · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s» · history %s · "
+         "model «%s»%s%s",
+         kContentNames[content], s.enabled ? "on" : "off", s.modelResolution * 100.0, presets::kStrengths[s.strengthPreset].name, s.intensity, s.localTone,
+         s.localStructure, s.skinStructure, presets::kStyles[s.style].name,
+         s.history == kFlowHistory ? "along the viewer's flow" : s.history == kStillHistory ? "along the flow, or in place without one" : "off", s.model.c_str(),
+         s.aside.empty() ? "" : " · STANDING ASIDE: ", s.aside.c_str());
+  m->toldWaiting = false;
+}
+
+/* why the network does not run now, said once per reason */
+void sayNetwork(Module *m, const std::string &why) {
+  if (why == m->netSaid) return;
+  m->netSaid = why;
+  m->log("the network is off, the frames are shown as they came: %s", why.c_str());
+}
+
+bool pendingSlots(const Module *m) {
+  for (const Module::Slot &s : m->slots)
+    if (s.pending) return true;
+  return false;
+}
+
+/* the network for the model `name`. nullptr: there is none (yet), and m->netOff says why when it is for good */
+nrnet::Network *networkOf(Module *m, const std::string &name) {
+  if (!m->cannot.empty()) return nullptr;
+  if (m->net && m->netModel == name) return m->net.get();
+  if (m->net) {
+    /* another model: the one loaded goes once nothing recorded can still use it. Every command buffer it was recorded
+       into has its timestamps when it has run */
+    if (!m->retiring) m->retiring = true, m->log("the model changes from «%s» to «%s»: the frames are shown as they came until the old one's work has run", m->netModel.c_str(), name.c_str());
+    if (pendingSlots(m) || now() - m->lastRecordedAt < 0.25) return nullptr;
+    for (auto &w : m->works) freeWork(m, w.get());
+    m->works.clear();
+    m->net.reset();
+    m->netOff.clear(), m->netTriedModel.clear();
+  }
+  m->retiring = false;
+  if (m->netTriedModel == name) return nullptr;
+  m->netTriedModel = name;
+  std::string why;
+  const nrnet::Where where = nrnet::find(&why, name);
+  if (where.kernels.empty() || where.model.empty()) {
+    m->netOff = why;
+    return nullptr;
+  }
+  try {
+    nrhost::Owner owner;
+    owner.context = m->host.context, owner.log = m->host.log, owner.device_proc = m->host.device_proc, owner.instance_proc = m->host.instance_proc;
+    owner.whose = "the viewer's device";
+    m->net = std::make_unique<nrnet::Network>(owner, m->instance, m->pd, m->dev, where);
+  } catch (const std::exception &e) {
+    m->netOff = e.what();
+    return nullptr;
+  }
+  m->netModel = name, m->netTraining = where.training, m->netOff.clear();
+  m->log("the network: kernels from %s, the model «%s» from %s (%s; the user's own files, nothing of it is in this plugin)", where.kernels.c_str(), name.c_str(),
+         where.model.c_str(), where.training.c_str());
+  return m->net.get();
+}
+
+uint32_t record(void *self, const ShvFrame *f) {
+  Module *m = (Module *)self;
+  if (!f || f->struct_size < sizeof(ShvFrame) || f->content >= SHV_CONTENT_COUNT || f->color.image == VK_NULL_HANDLE || f->out.image == VK_NULL_HANDLE)
+    return SHV_RECORD_NOTHING;
+  m->content = f->content;
+  const Settings &s = m->settings[f->content];
+  if (!s.enabled) return SHV_RECORD_NOTHING;
+  /* never twice on one picture: a renderer inside the game acts on it already (the viewer's own word) */
+  if (!s.aside.empty()) {
+    m->asideFrames++;
+    if (m->asideSaid != s.aside) m->asideSaid = s.aside, m->log("standing aside, the frames are shown as they came: %s", s.aside.c_str());
+    return SHV_RECORD_NOTHING;
+  }
+  if (!m->asideSaid.empty()) m->asideSaid.clear(), m->log("acting again: no renderer inside a game is acting on this picture");
+  const VkCommandBuffer cb = f->command_buffer;
+  if (f->color.extent.width < 64 || f->color.extent.height < 64 || f->out.extent.width != f->color.extent.width || f->out.extent.height != f->color.extent.height)
+    return SHV_RECORD_NOTHING;
+  const bool sameFormats = f->color.format == VK_FORMAT_R16G16B16A16_SFLOAT && f->out.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+  if (!sameFormats && (!formatHas(m, f->color.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !formatHas(m, f->out.format, VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
+    if (!m->toldFormat) m->toldFormat = true, m->log("the card cannot blit from format %d or to format %d: the frames are shown as they came", (int)f->color.format, (int)f->out.format);
+    return SHV_RECORD_NOTHING;
+  }
+
+  nrnet::Network *net = networkOf(m, s.model);
+  if (!net) {
+    if (!m->retiring) sayNetwork(m, m->netOff);
+    m->skipped++;
+    return SHV_RECORD_NOTHING;
+  }
+  Shape shape;
+  shape.format = f->color.format, shape.outFormat = f->out.format, shape.extent = f->color.extent;
+  const bool flowGiven = f->flow.image != VK_NULL_HANDLE && f->flow.extent.width > 1 && formatHas(m, f->flow.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+  const bool depthGiven = f->depth.image != VK_NULL_HANDLE && f->depth.extent.width > 1 && formatHas(m, f->depth.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+  if (flowGiven) shape.flowExtent = f->flow.extent, shape.flowFormat = f->flow.format;
+  if (depthGiven) shape.depthExtent = f->depth.extent;
+  const float scale = s.modelResolution;
+  const uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
+                 vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
+  nrnet::Entry *e = net->want(vw, vh, s.chain, m->queueFamily);
+  if (!e) {
+    if (net->failed()) sayNetwork(m, net->failure());
+    else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
+    m->skipped++;
+    return SHV_RECORD_NOTHING;
+  }
+  m->netSaid.clear(), m->toldWaiting = false;
+  Work *w = workFor(m, shape);
+  NetSets *sets = w ? netSetsFor(m, w, e) : nullptr;
+  if (!sets) return SHV_RECORD_NOTHING;
+
+  /* the history: what kind this frame can have. A single-frame model was trained without one */
+  const bool temporal = m->netTraining != "single-frame";
+  const bool follows = !sets->fresh && f->frame > sets->lastFrame && !(f->flags & SHV_FRAME_RESET);
+  int history = kNoHistory;
+  if (temporal && follows && s.history != kNoHistory) {
+    if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history = kFlowHistory;
+    else if (s.history == kStillHistory) history = kStillHistory;
+  }
+  const bool hdr = (f->flags & SHV_FRAME_HDR) != 0;
+  const double t = now();
+  if (!m->toldShape || w->usedTick == 0)
+    m->toldShape = true, m->log("%s: %ux%u format %d, %s · the network on %ux%u of it · flow %s · depth map %s", kContentNames[f->content], shape.extent.width,
+                                shape.extent.height, (int)shape.format, hdr ? "HDR through the game's proxy" : "display-referred (its own proxy)", e->width, e->height,
+                                flowGiven ? "given" : "none", depthGiven ? "given" : "none");
+  w->usedTick = m->ticks + 1, w->usedAt = t;
+  e->usedFrame = m->ticks + 1, e->usedAt = t;
+  m->sourceSize[0] = shape.extent.width, m->sourceSize[1] = shape.extent.height, m->netSize[0] = e->width, m->netSize[1] = e->height;
+  m->historyNow = history;
+
+  const uint64_t rec = ++m->records;
+  const uint32_t slot = (uint32_t)(rec % kSlots);
+  if (m->slots[slot].pending) m->lost++;
+  m->slots[slot] = {true, rec};
+  m->lastRecordedAt = t;
+
+  const VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kCopy = VK_PIPELINE_STAGE_TRANSFER_BIT, kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  const VkPipelineStageFlagBits kDone = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+  const VkAccessFlags kReadWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  m->vk.CmdResetQueryPool(cb, m->queries, slot * kStamps, kStamps);
+  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps);
+  sync(m, cb, kAll, VK_ACCESS_MEMORY_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  fresh(m, cb, w->in.image), fresh(m, cb, w->out.image), fresh(m, cb, w->motion.image), fresh(m, cb, w->depth.image);
+  transfer(m, cb, f->color.image, layoutOf(f->color), f->color.format, shape.extent, w->in.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent);
+  if (flowGiven)
+    transfer(m, cb, f->flow.image, layoutOf(f->flow), f->flow.format, f->flow.extent, w->motion.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT,
+             shape.flowExtent);
+  if (depthGiven)
+    transfer(m, cb, f->depth.image, layoutOf(f->depth), f->depth.format, f->depth.extent, w->depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM,
+             shape.depthExtent);
+  /* the weights, the first time (and whatever a new size made): copies in this same command buffer, before anything reads them */
+  if (net->flush(cb)) m->uploadRecord = rec, m->uploadRan = false;
+
+  Params params{};
+  params.size[0] = (int32_t)shape.extent.width, params.size[1] = (int32_t)shape.extent.height;
+  params.depthSize[0] = (int32_t)shape.depthExtent.width, params.depthSize[1] = (int32_t)shape.depthExtent.height;
+  params.hasMotion = history == kFlowHistory ? 1 : 0;
+  params.strength = std::min(1.0f, s.intensity);
+  /* no line: it is at the left edge with the edit on its right, which is the whole picture */
+  params.split = f->compare_split >= 0.0f ? std::min(1.0f, f->compare_split) : 0.0f, params.side = 1.0f;
+  params.white = 1.0f;
+  params.fullWidth = e->fullWidth, params.fullHeight = e->fullHeight, params.validWidth = e->width, params.validHeight = e->height;
+  /* with a history the noise is new every frame, as the network's own runtime has it; without one the same noise each
+     time keeps what the network invents still */
+  params.seed = history != kNoHistory || s.movingNoise ? (uint32_t)rec : 0u;
+  params.autoMask = s.autoMask ? 1.0f : 0.0f;
+  params.paperWhite = hdr ? (f->paper_white > 0.0f ? f->paper_white : 1.0f) / s.exposure : 1.0f;
+  params.colorStrength = s.colorStrength;
+  params.intensity = s.intensity, params.localTone = s.localTone, params.localStructure = s.localStructure, params.skinStructure = s.skinStructure;
+  params.style = (float)s.style;
+  params.gradeShadows = s.gradeShadows, params.gradeContrast = s.gradeContrast, params.gradeSaturation = s.gradeSaturation, params.gradeWarmth = s.gradeWarmth;
+  params.scaled = e->width != shape.extent.width || e->height != shape.extent.height ? 1u : 0u;
+  params.historyValid = history != kNoHistory ? 1u : 0u;
+  params.blendScale = net->blendScale();
+  params.motionScaleX = f->flow_scale[0], params.motionScaleY = f->flow_scale[1];
+  params.motionLanes = f->flow_lanes ? 1.0f : 0.0f;
+  params.displayReferred = hdr ? 0.0f : 1.0f;
+  params.farMask = s.farMask, params.farSoft = s.farSoft, params.hasDepth = depthGiven ? 1.0f : 0.0f;
+  params.stillHistory = history == kStillHistory ? 1.0f : 0.0f;
+  (history != kNoHistory ? m->withHistory : m->withoutHistory)++;
+  m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
+  const uint32_t turn = sets->turn;
+  if (sets->fresh) fresh(m, cb, sets->history[0].image), fresh(m, cb, sets->history[1].image), sets->fresh = false;
+  sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
+  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
+  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->prePipeline);
+  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][0], 0, nullptr);
+  m->vk.CmdDispatch(cb, (e->fullWidth + 7) / 8, (e->fullHeight + 7) / 8, 1);
+  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+  net->play(e, cb);
+  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+  /* the answer on the proxy, with the history: the next frame's history */
+  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->blendPipeline);
+  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][1], 0, nullptr);
+  m->vk.CmdDispatch(cb, (e->width + 7) / 8, (e->height + 7) / 8, 1);
+  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+  /* and back to the picture */
+  m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
+  m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &sets->sets[turn][2], 0, nullptr);
+  m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
+  sets->turn = 1 - turn, sets->lastFrame = f->frame, sets->lastAt = t;
+  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2);
+  sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  /* into the viewer's own image, whole */
+  transfer(m, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent, f->out.image, layoutOf(f->out), f->out.format, shape.extent);
+  /* and whatever the viewer records next sees it */
+  sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kAll, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 3);
+  return SHV_RECORD_DONE;
+}
+
+/* what runs now, for SpatialHub's menu: `key = value` lines, written whole and renamed into place */
+void writeStatus(Module *m, bool closing) {
+  const Settings &s = m->settings[m->content];
+  std::string net = "idle", why;
+  if (!m->cannot.empty()) net = "unavailable", why = m->cannot;
+  else if (!m->netOff.empty()) net = "unavailable", why = m->netOff;
+  else if (!m->net) net = "idle";
+  else if (m->net->busy()) net = "loading";
+  else if (m->net->failed()) net = "failed", why = m->net->failure();
+  else net = "ready";
+  const double t = now();
+  char text[2400];
+  /* everything but the two ages, which change by themselves: the file is written at once when any of this changes */
+  const int n = snprintf(text, sizeof text,
+                         "pid = %d\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\ncapable = %d\ncontent = %s\nenabled = %d\nenabled_desktop = %d\n"
+                         "enabled_video = %d\nenabled_game = %d\naside = %s\nnetwork = %s\nreason = %s\nmodel = %s\ntraining = %s\nsource_size = %ux%u\n"
+                         "network_size = %ux%u\nnetwork_ms = %.3f\npass_ms = %.3f\nhistory = %s\nmodel_resolution = %.3f\n",
+                         (int)getpid(), m->deviceName.c_str(), closing ? 1 : 0, m->cannot.empty() ? 1 : 0, kContentNames[m->content], s.enabled ? 1 : 0,
+                         m->settings[SHV_CONTENT_DESKTOP].enabled ? 1 : 0, m->settings[SHV_CONTENT_VIDEO].enabled ? 1 : 0, m->settings[SHV_CONTENT_GAME].enabled ? 1 : 0,
+                         s.aside.c_str(), net.c_str(), why.c_str(), m->net ? m->netModel.c_str() : s.model.c_str(), m->net ? m->netTraining.c_str() : "",
+                         m->sourceSize[0], m->sourceSize[1], m->netSize[0], m->netSize[1], m->netLast, m->allLast,
+                         m->historyNow == kFlowHistory ? "flow" : m->historyNow == kStillHistory ? "still" : "off", (double)s.modelResolution);
+  if (n <= 0) return;
+  const bool changed = m->statusSaid != text;
+  if (!closing && !changed && t - m->statusWritten < 1.0) return;
+  m->statusSaid = text, m->statusWritten = t;
+  char path[600], tmp[620];
+  snprintf(path, sizeof path, "%s/neural-viewer-status-%d", m->stateDir.c_str(), (int)getpid());
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *out = fopen(tmp, "w");
+  if (!out) return;
+  fputs(text, out);
+  fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
+  fclose(out);
+  rename(tmp, path);
+}
+
+void tick(void *self, uint64_t presented) {
+  Module *m = (Module *)self;
+  m->ticks = presented;
+  const double t = now();
+  if (m->queries)
+    for (uint32_t i = 0; i < kSlots; i++) {
+      Module::Slot &s = m->slots[i];
+      if (!s.pending) continue;
+      uint64_t v[kStamps * 2] = {};
+      const VkResult r = m->vk.GetQueryPoolResults(m->dev, m->queries, i * kStamps, kStamps, sizeof v, v, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      bool all = r == VK_SUCCESS;
+      for (uint32_t q = 0; q < kStamps; q++) all = all && v[q * 2 + 1];
+      if (!all) continue;
+      s.pending = false;
+      const double whole = (double)(v[3 * 2] - v[0]) * m->nsPerTick * 1e-6, net = (double)(v[2 * 2] - v[1 * 2]) * m->nsPerTick * 1e-6;
+      m->ran++, m->lastRanAt = t;
+      m->netSum += net, m->netN++, m->netMax = std::max(m->netMax, net), m->netMin = std::min(m->netMin, net), m->netLast = net, m->allLast = whole;
+      /* the frame that carried the weights is not a frame's cost */
+      if (s.record != m->uploadRecord) m->netAllSum += net, m->netAllN++;
+      if (m->uploadRecord && s.record == m->uploadRecord) m->uploadRan = true, m->uploadRecord = 0;
+    }
+  if (m->net) {
+    m->net->present(presented, m->uploadRan);
+    m->uploadRan = false;
+    if (const uint32_t waits = m->net->chainTimeouts(); waits)
+      for (Settings &s : m->settings)
+        if (s.chain) s.chain = false, m->log("%u chained wait(s) of the network timed out: that frame was wrong · back to a barrier between launches", waits);
+  }
+  /* what no frame has used for a long while (another size of window) goes; never anything a command buffer may still use */
+  if (!pendingSlots(m))
+    for (size_t i = 0; i < m->works.size();) {
+      Work *w = m->works[i].get();
+      if (w->usedTick && presented > w->usedTick + 600 && t - w->usedAt > 5.0 && m->works.size() > 1) {
+        freeWork(m, w);
+        m->works.erase(m->works.begin() + (long)i);
+      } else {
+        i++;
+      }
+    }
+  writeStatus(m, false);
+}
+
+int status(void *self, char *out, size_t size) {
+  Module *m = (Module *)self;
+  char net[700];
+  if (!m->cannot.empty()) snprintf(net, sizeof net, "network: this card cannot (%s)", m->cannot.c_str());
+  else if (!m->netOff.empty()) snprintf(net, sizeof net, "network: unavailable (%s)", m->netOff.c_str());
+  else if (!m->net) snprintf(net, sizeof net, "network: not asked for yet");
+  else if (m->net->failed()) snprintf(net, sizeof net, "network: failed (%s)", m->net->failure().c_str());
+  else
+    snprintf(net, sizeof net, "network: %s · ran on %ld frames, on the GPU mean %.2f ms, min %.2f, max %.2f · with a history %ld, without %ld", m->net->said().c_str(),
+             m->netN, m->netN ? m->netSum / (double)m->netN : 0.0, m->netN ? m->netMin : 0.0, m->netMax, m->withHistory, m->withoutHistory);
+  const int n = snprintf(out, size, "viewer module: %s · %ld frames edited, %ld shown as they came while not ready, %ld left to a renderer in the game, %ld lost · %s",
+                         kContentNames[m->content], m->ran, m->skipped, m->asideFrames, m->lost, net);
+  m->netSum = 0.0, m->netN = 0, m->netMax = 0.0, m->netMin = 1e9, m->withHistory = m->withoutHistory = 0;
+  return n;
+}
+
+const ShvPlugin kPlugin = {sizeof(ShvPlugin), SHV_ABI_VERSION, "SpatialHub Neural", SHN_VERSION_TEXT, queryDevice, create, destroy, configure, record, tick, status};
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) const ShvPlugin *shv_plugin_entry(uint32_t host_abi) {
+  return host_abi == SHV_ABI_VERSION ? &kPlugin : nullptr;
+}

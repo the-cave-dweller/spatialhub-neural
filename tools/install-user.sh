@@ -6,7 +6,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 to=${XDG_DATA_HOME:-$HOME/.local/share}/spatialhub/plugins/neural
 if [ "${1:-}" = "--remove" ]; then
-  rm -f -- "$to/plugin.conf" "$to/layer.so"
+  rm -f -- "$to/plugin.conf" "$to/layer.so" "$to/viewer.so"
   rm -rf -- "$to/nr" "$to/profiles"
   rmdir -- "$to" 2>/dev/null || true
   echo "removed from $to"
@@ -20,6 +20,11 @@ mkdir -p "$to"
 # the module first under another name, then renamed: a running game never maps half a file
 cp -f -- "$from/layer.so" "$to/layer.so.new"
 mv -f -- "$to/layer.so.new" "$to/layer.so"
+# the viewer's module, the same way (SpatialHub's viewer opens it when it starts)
+if [ -f "$from/viewer.so" ]; then
+  cp -f -- "$from/viewer.so" "$to/viewer.so.new"
+  mv -f -- "$to/viewer.so.new" "$to/viewer.so"
+fi
 cp -f -- "$from/plugin.conf" "$to/plugin.conf"
 # the network's kernels (nr/shaders, nr/ptx): a new folder beside the old one, then swapped. No model goes with them:
 # the network runs on the user's own extraction, found where SpatialHub's `spatialhub neural status` finds it

@@ -54,7 +54,7 @@
 #include "presets.h"
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 
-#define SHN_VERSION_TEXT "0.2.0"
+#define SHN_VERSION_TEXT "0.3.0"
 
 namespace {
 
@@ -822,7 +822,10 @@ nrnet::Network *networkOf(Plugin *p) {
     return nullptr;
   }
   try {
-    p->net = std::make_unique<nrnet::Network>(&p->host, p->instance, p->pd, p->dev, where);
+    /* the network's host takes the device's functions from the layer, as this file does */
+    nrhost::Owner owner;
+    owner.context = p->host.context, owner.log = p->host.log, owner.device_proc = p->host.device_proc, owner.instance_proc = p->host.instance_proc;
+    p->net = std::make_unique<nrnet::Network>(owner, p->instance, p->pd, p->dev, where);
   } catch (const std::exception &e) {
     p->netOff = e.what();
     return nullptr;
