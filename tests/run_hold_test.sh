@@ -11,6 +11,7 @@
 # 4242) on in a section of its own and every other game off. With MODULE.so, that module is named outright and the
 # settings are a file of plain lines: the two shortcuts SPATIALHUB_NEURAL_PLUGIN and SPATIALHUB_NEURAL_CONFIG.
 # Environment: HOLD_TEST_PLACEMENT=before|after|both|none (default both; none: the layer without the plugin) ·
+# HOLD_TEST_MODELS=DIR puts the user models of DIR in the plugin's models/ ·
 # HOLD_TEST_KEEP=1 keeps the folder, makes PNGs of the dumps and says where ·
 # HOLD_TEST_NETWORK=1 runs the network in the hold instead of the test pass (pass `-- --network --frames 600 …` too):
 # it needs an RTX 40 or newer and the user's own model, taken from HOLD_TEST_MODEL or from where the user has it
@@ -57,6 +58,10 @@ if [ -n "$plugin" ]; then
 else
   mkdir -p "$tmp/home/.local/share/spatialhub/plugins" "$tmp/home/.config/spatialhub/plugins"
   cp -r "$here/../build/plugin" "$tmp/home/.local/share/spatialhub/plugins/neural"
+  # HOLD_TEST_MODELS: a folder of the user's own models (neural-models' layout), seen by the plugin as its models/
+  if [ -n "${HOLD_TEST_MODELS:-}" ]; then
+    for m in "$HOLD_TEST_MODELS"/*/; do ln -s "${m%/}" "$tmp/home/.local/share/spatialhub/plugins/neural/models/$(basename "$m")"; done
+  fi
   printf "[default]\nenabled = 0\nplacement = %s\n$pass\n\n[4242]\nenabled = 1\n\n[1]\nplacement = nowhere\n" "$placement" \
     > "$tmp/home/.config/spatialhub/plugins/neural.conf"
   named="SteamAppId=4242"

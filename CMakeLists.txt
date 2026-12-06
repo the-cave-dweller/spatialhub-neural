@@ -96,6 +96,20 @@ add_custom_command(TARGET spatialhub_neural POST_BUILD
 add_custom_command(TARGET spatialhub_neural_viewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural_viewer> ${SHN_PLUGIN_FOLDER}/viewer.so
   VERBATIM)
+# (0.3.0) `neural-models`: the user's own models (src/models/models.cpp, docs/MODELS.md), next to the modules, with the curated list
+add_executable(neural_models src/models/models.cpp)
+target_include_directories(neural_models PRIVATE ${NR}/src)
+target_compile_options(neural_models PRIVATE -Wall -Wextra -O2)
+target_link_options(neural_models PRIVATE -static-libstdc++ -static-libgcc)
+set_target_properties(neural_models PROPERTIES OUTPUT_NAME neural-models RUNTIME_OUTPUT_DIRECTORY ${SHN_PLUGIN_FOLDER})
+add_custom_command(
+  OUTPUT ${SHN_PLUGIN_FOLDER}/models/index.conf
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SHN_PLUGIN_FOLDER}/models
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/models/index.conf ${SHN_PLUGIN_FOLDER}/models/index.conf
+  DEPENDS ${CMAKE_SOURCE_DIR}/models/index.conf
+  VERBATIM)
+add_custom_target(spatialhub_neural_model_index ALL DEPENDS ${SHN_PLUGIN_FOLDER}/models/index.conf)
+
 # the network's kernels, next to the module: nr/shaders/*.spv and nr/ptx/*.ptx (tools/build-kernels.sh says how they are made)
 file(GLOB NR_KERNEL_SOURCES ${NR}/shaders/* ${NR}/scripts/ptx/*.py)
 add_custom_command(
