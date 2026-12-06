@@ -405,6 +405,7 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `history` | 1 (the default), 0 | plugin |
 | `motion_units`, `motion_sign` | what the game's vectors are, when the default is wrong: `own` pixels of their image (default), `render`, `uv`, `clip`; 1 or −1 | plugin |
 | `exposure`, `color_strength`, `auto_mask`, `noise`, `chain` | the scene value that is display white (1), how much of the model's colour (1), the network's own skin mask (1), `moving` noise without a history, launches chained by counters (0) | plugin |
+| `grade_shadows`, `grade_contrast`, `grade_saturation`, `grade_warmth` | −1..1 each, 0 none: a grade on the network's answer, after the style's and before the intensity (section 15.4) | plugin |
 | `neural_forge` | 1: Neural Forge is the one chosen where both go in the game (section 13) | SpatialHub's launcher |
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
@@ -828,7 +829,9 @@ than on NF». What produced it, so that later work does not change it unnoticed:
   counterpart for (`transfer`, `transfer_strength = 1.05`, `max_ratio = 1`, `white_point…`). Ours runs the network on
   every frame; Neural Forge ran it with `model_interval = 2` and an edit cache. Ours carries its history without the
   camera's jitter. Which of these makes the deeper shadows was NOT MEASURED.
-- A check that the look has not moved: not built. The numbers above and the captures are the reference.
+- A check that the look has not moved: `tools/control-scan.py` (section 15.3) runs the network on one kept frame at any
+  settings, so two builds can be compared on the same picture. Done once, for the branch that added the grade: this
+  look's result on a Raji frame is the same file bit for bit as 0.2.0's (section 15.5). It is not run by itself.
 
 ### 13.7 The model, looked for once
 
@@ -903,3 +906,254 @@ frames and carries the edit with them. The preview's compare line divides it lik
 5. The settings, pages and profiles of rule 1, and the hand-off of rule 2.
 6. To measure first: the 5080's times at 0.5 and 0.333 of 4K; the flow's quality as the history's motion on real
    videos (film grain, cuts); what text looks like through the network at each strength.
+
+## 15. The look's controls, measured, and the looks that come with the plugin (6 Dec 2026)
+
+Rodolfo showed a picture, «izquierda original, derecha con mejoras de musubi» (a snow scene: lifted shadows, light
+shafts, warmer), and asked for better presets and better sliders for our own renderer, next to «SpatialHub», which
+stays as it is. Every statement here is marked: MEASURED (run on his machine that day), READ (in a document or
+source named) or ASSUMED.
+
+Evidence: `/var/tmp/spatialhub-neural-presets/` on the development machine (`scan/` the still scans, `runs/S2-looks/`
+the captures in the game, `numbers-S2-looks.md`, `contact-sheet-S2-looks.jpg`, `changes.log`).
+
+### 15.1 What was read
+
+- sdbds/musubi-tuner-scripts (AGPL-3.0) and its backend sdbds/musubi-tuner, branch qinglong: the DLSS-NR guide
+  (`docs/dlssnr.md`: dataset conditions, «Optional Control Randomization», «Control Response Scan», «Data Contract»),
+  the spec (`docs/dlssnr_310_8_0_musubi_tuner_spec_v0.2.md`, §7 and §9), the forward experiment against NVIDIA's DLL
+  (`docs/dlssnr_forward_experiment_2026-09-24.md`), `src/musubi_tuner/dlssnr/controls.py`, the GUI's panel and its
+  presets (`gui/components/dlssnr_panel.py`, `gui/presets/generate/dlssnr_*.toml`), the dataset templates. Read for
+  facts (names, ranges, values, method); no code of it is here.
+- huggingface.co/inarikami/dlss5-nr-reverse-engineering, `docs/nr-options-abi.md` and `nr-texture-contract.md`:
+  NVIDIA's own options for the network, as its Streamline plugin takes them.
+- `third_party/OpenDLSS-NR` (MIT, in this repository): `docs/frame.md`, `demo/nr_pass.h`, `demo/shaders/`.
+- Neural Forge's settings on this machine (section 9).
+
+**musubi has no look presets** (READ). It is a training tool: its «presets» are jobs (full or LoRA, single frame or
+temporal; an image or a sequence to run), and its inference page has a size, a seed, a device and a numerics choice,
+nothing of the look. A look in musubi is five numbers of a DATASET (what the training pairs were conditioned with)
+and, above all, the weights it trains. So what it gives us is not a preset to copy but three things: what the
+network's lanes mean and where they are valid, a method to measure them, and the fact that the «improvements» of that
+picture are other weights (section 15.6).
+
+### 15.2 Every control, side by side
+
+| What | NVIDIA's options (READ, options ABI) | musubi (READ) | Neural Forge (READ, its files here) | Ours: key, range in the plugin, default | In SpatialHub's menu |
+|---|---|---|---|---|---|
+| On | `mode` 0, 1 | – | `enabled` | `enabled` | «Dónde corre» |
+| How much reaches the picture | `intensity`, 0 pass-through, 1 full; a linear blend with the input (READ: 0.5 is the mean of both within 0.00003) | none at inference | `intensity`, over 1 allowed | `intensity`, 0..4, the preset's (1) | «Intensidad», 0..2 |
+| Light and tone of each zone | `localToneStrength` (a float; its default is not known) | `nr_tone`, 0..1, default 1; lane 11 | `local_tone` | `local_tone`, 0..4, the preset's (1) | «Tono local», 0..2 (new) |
+| Detail and relief | `localStructureStrength` | `nr_structure`, 0..1, default 1; lanes 12 to 14 | `local_structure` | `local_structure`, 0..4, the preset's (1) | «Estructura local», 0..2 (new) |
+| The structure on skin | `skinStructureStrength` (1.0 for old callers) | `nr_skin`, 0..1, or −1: as the structure (default) | `skin_structure` | `skin_structure`, −1..4, the preset's (−1) | only through «Fuerza» and the profiles |
+| The network masks skin itself | `useAutoMask` (false for old callers) | `nr_auto_mask`, default true: lanes `[tone, 1, skin, structure]`; off `[tone, structure, −1, −1]` | `auto_mask` | `auto_mask`, 1 | no |
+| A mask from the game | a `ControlMask` texture, point sampled (READ, texture contract); «manual / semantic masks» in NVIDIA's report | a control file per sample may carry the five lanes per pixel (`[5,H,W]`) | `mask_sky`, `mask_dark`, `mask_motion`, each with a strength and a threshold | **none**: the lanes are one value for the whole picture | no |
+| Style | `style`, ids 0, 1, 2 | `nr_style`, any id ≥ 0, lane 10 = id / 128; «output still excludes the DLL's postprocessing color grading» | `style` 0, 1, 2 | `style`: default, natural, cinematic (lane 10 and OpenDLSS-NR's grade for 1 and 2) | «Estilo» |
+| The style's own knobs | – | – | `edit_saturation`, `edit_contrast`, `edit_detail`, a LUT, `sharpen_cas`, `clarity_*` | OpenDLSS-NR's demo has a custom style (exposure, contrast, gamma, saturation, hue, vibrance; READ). Ours, new: `grade_shadows`, `grade_contrast`, `grade_saturation`, `grade_warmth`, −1..1, 0; and `color_strength`, 0..1, 1 | «TONO Y COLOR», folded (new) |
+| A deprecated global tone | `globalToneStrength` («deprecated in the current SDK») | – | – | – | – |
+| A hint of the renderer | `renderPreset` (meaning not known) | – | – | – | – |
+| The network's own size | `performanceMode` 1, 2, 3, 4, 6: DLSS's modes, a scaling ratio | a bucket per job | `preupscale_scale`, `working_scale`: 1, 0.667, 0.58, 0.5, 0.333 | `model_resolution`, 0.25..1, 1 | «Resolución del modelo» |
+| Passes | – | – | `passes`, `pass_feedback`, per-pass overrides | `passes` 1..3, `passN_scale`, `passN_intensity`, `passN_preset`… | «Pases del modelo», each pass's size and strength |
+| What the network takes as white | – (the game's exposure) | the proxy is given, `srgb_proxy` | `preupscale_exposure`, `preupscale_brightness`, `transfer`, `max_ratio` | `exposure`, 0.05..20, 1 | no |
+| History | a counter; zero means no history (READ) | a sequence with a reset first frame; the blend's cap is a learned 0.7397 | `model_interval`, its edit cache | `history` 1; the layer's reset flag; no cut detector | «Historial» |
+| Noise | a counter hashed with the pixel (READ) | a seed per frame; paired seeds in its scan | – | new every frame with a history; `noise = moving` without | no |
+| In the weights, not at run time | – | `--mix` 0..1, `--strength`, `--lora_multiplier` when packing a DLL | – | – (the models milestone) | – |
+
+What we lack, in order of what it would give: (1) a per-pixel mask (the lanes ARE per pixel: the sky, the HUD or a
+dark zone can have less tone and structure than the rest; today `nr_pre.comp` writes one value everywhere), (2) the
+skin and the auto mask judged on a game with faces, (3) the game's own exposure instead of a constant, (4) a look per
+pass in the menu.
+
+### 15.3 The scan, and what each control does (MEASURED)
+
+`tools/control-scan.py` is this plugin's counterpart of musubi's control response scan (READ: a grid of tone and
+structure, 0 / 0.5 / 1 each, on stills with no history and the same noise, measuring the change against the input and
+its low and high bands under a Gaussian of 6 px). Ours runs `tests/hold_test` once per point on a kept frame, through
+SpatialHub's layer, with no window, and writes a PNG and a row of numbers per point. The frame: Raji's own input to
+DLSS at the place where the game starts (1920x1080, scene values; dumped with `network = off`, `debug = identity`),
+and a second one a few steps away (sunlit stairs). Card: RTX 5080. Numbers are on the display proxy, of 255 a channel.
+
+Local tone (rows) against local structure (columns), intensity 1, default style, frame A. First the change BELOW 6 px
+(light and tone), then ABOVE it (detail):
+
+| low | 0 | 0.25 | 0.5 | 0.75 | 1 | 1.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| tone 0 | 0.19 | 0.61 | 1.31 | 1.91 | 2.54 | 2.90 |
+| 0.25 | 1.02 | 1.30 | 1.88 | 2.36 | 2.92 | 3.26 |
+| 0.5 | 1.90 | 2.11 | 2.62 | 3.03 | 3.56 | 3.78 |
+| 0.75 | 2.90 | 3.08 | 3.49 | 3.75 | 4.23 | 4.57 |
+| 1 | 3.76 | 3.96 | 4.34 | 4.55 | 4.98 | 5.21 |
+| 1.5 | 5.18 | 5.35 | 5.53 | 5.80 | 5.83 | 5.98 |
+
+| high | 0 | 0.25 | 0.5 | 0.75 | 1 | 1.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| tone 0 | 0.15 | 0.52 | 1.05 | 1.52 | 2.03 | 2.21 |
+| 0.5 | 0.28 | 0.58 | 1.09 | 1.55 | 2.00 | 2.19 |
+| 1 | 0.48 | 0.70 | 1.17 | 1.61 | 2.07 | 2.27 |
+| 1.5 | 0.66 | 0.82 | 1.25 | 1.69 | 2.10 | 2.29 |
+
+- **Tone and structure are two different things, as musubi's randomisation assumes** (READ: its target scales the whole
+  residual by the structure and the low-passed part by the tone). The detail answers to the structure alone, in a
+  straight line up to 1 (0.15, 0.52, 1.05, 1.52, 2.03) and then hardly at all: 1.5 adds 9 %. The light answers to the
+  tone, about 3.7 a unit up to 1, less beyond (5.18 at 1.5), and a little to the structure.
+- **Both at zero is nearly the picture as it was** (0.20), as NVIDIA's own DLL does (READ: 0.0009 of 1 in musubi's
+  experiment).
+- **Beyond 1 is outside what NVIDIA and musubi take** (READ: both stop at 1). The structure has nothing there; the
+  tone goes on, by extrapolation. Overdrive's 1.25 and 1.45 are Neural Forge's numbers and are kept for comparing with it.
+- **Intensity is a straight line** through 0, 0.25 … 2: 0.02, 1.10, 2.21, 3.31, 4.41, 5.52, 6.62, 8.83. Above 1 it
+  exaggerates the same edit; nothing new comes.
+- **What the model does at Reference**: the dark quarter of the picture 1.0 darker, the middle 0.9 darker, the bright
+  quarter 2.5 brighter (contrast), 6 % less chroma, a touch cooler.
+- **Style**. Natural at tone 1: the dark quarter 3.6 DARKER, the middle 1.2 brighter, chroma 3 % up and warmer, although
+  its grade alone (−0.10 stops, −0.25 contrast, −0.10 saturation) would do the opposite: lane 10 changes what the
+  network answers, and the grade is made for that answer. Cinematic: flatter (the bright quarter 1.1 down, the dark 0.7
+  up) and 12 % less chroma. This is the «different shadows and contrast» of section 13.6.
+- **The skin and the auto mask do nothing here** (4.41 against 4.51, 4.52 and 4.49): Raji's girl is a few pixels tall.
+  NOT JUDGED; it needs a game with faces.
+- **`exposure` is a calibration, not a look**: from 0.25 to 4 the change goes from 4.66 to 3.73 at Reference. With a
+  style it moves the picture more (the style's curve turns about the middle of whatever is called white).
+- **`color_strength`**: at 0 the chroma is the frame's own (1.73 both) and red minus blue nearly (8.09 against 8.19),
+  where Reference has 1.62 and 7.51; the light is still the model's. The game's palette kept. Used by «Fiel».
+- **The model's size**: smaller is NOT gentler. At half size the low band is 7.74 against 4.98 on frame A, and the
+  detail 1.83 against 2.07 (it is an enlarged edit); on frame B the half-size look is weaker instead (2.16 against
+  3.27 for the SpatialHub look, where A gives 4.61 against 3.61). No compensation holds for both, so «Rendimiento»
+  has none.
+- **Passes**: a second pass doubles the edit (8.84, detail 4.28), a third triples it (12.85), each at its cost. An
+  intensity of 2 gives almost the same numbers (8.83, 4.14) for nothing.
+
+### 15.4 The grade (new)
+
+What the conditioning cannot do is move the whole picture's tone or colour: the model is not asked for «warmer». So
+the network's answer gets a grade of ours after the style's and before the intensity, in `nr_post.comp` (`nrGrade`),
+on display code values; with more than one pass, on the last one only. All four at zero it is not run and the
+picture is the same bit for bit (15.5).
+
+| Key | −1..1, 0 none | MEASURED on frame A, over Remix |
+|---|---|---|
+| `grade_shadows` | `x + s·c·x(1−x)^8`: a lift that is largest a ninth of the way up and leaves black and the upper half; c 2.309 above zero (+0.10 at 1), 1 below (a toe) | +0.3: dark quarter +6.0, middle +2.9, bright +1.0 · +1: +20, +10, +3.3 · −1: −8.7, −4.3, −1.5 |
+| `grade_contrast` | the style operator's own blend towards a smoothstep curve (Natural is −0.25 of it) | ±0.25: the dark quarter ∓5.7, the bright ∓2.3 (it turns about the middle of the range, and Raji is below it) |
+| `grade_saturation` | the style operator's own HSL multiplier, added to one | ±0.2: chroma ±19 % |
+| `grade_warmth` | red × (1 + 0.1 w), blue × (1 − 0.1 w), at the same luminance | ±0.5: red minus blue ±7.7, the luminance unchanged |
+
+The first curve tried for the shadows, `x(1−x)^4`, lifted Raji's bright quarter 60 % as much as its dark one (a dark
+game is all «shadows» to it); the eighth power gives a sixth. Cost, MEASURED in Raji on the RTX 5080 at 1920x1080:
+the hold takes 6.86 and 6.88 ms without the grade and 6.94 and 6.85 ms with it: nothing that can be told from the noise.
+
+### 15.5 The looks that come with the plugin
+
+`profiles/*.conf`, copied next to the module (`<plugin folder>/profiles/`): lines of settings with a value for every
+slider, and `order = N` for the list. SpatialHub lists them under «Perfiles generales» after the user's own (so
+Rodolfo's «SpatialHub» stays first, and is his file), marks them «Incluido con el complemento», and cannot delete or
+overwrite them; a profile of the user's with the same name hides the plugin's. A profile is put over the DEFAULTS,
+not over what was loaded before: without that, a profile saved before the grade existed would keep the grade of the
+one before it.
+
+| | SpatialHub | Fiel | Luz cálida | Intenso | Rendimiento |
+|---|---|---|---|---|---|
+| `preset` (what «Fuerza» starts from) | remix | reference | remix | reference | remix |
+| `intensity` | 1.00 | 1.00 | 1.00 | 1.30 | 1.00 |
+| `local_tone` | 0.30 | 0.00 | 0.00 | 1.00 | 0.30 |
+| `local_structure` | 0.70 | 0.75 | 0.70 | 1.00 | 0.70 |
+| `skin_structure` | 0.50 | −1 | 0.50 | −1 | 0.50 |
+| `style` | natural | default | default | natural | natural |
+| `auto_mask`, `exposure` | 1, 1.00 | 1, 1.00 | 1, 1.00 | 1, 1.00 | 1, 1.00 |
+| `color_strength` | 1.00 | 0.00 | 1.00 | 1.00 | 1.00 |
+| `grade_shadows` / `contrast` / `saturation` / `warmth` | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 0.50 / 0 / −0.10 / 0.40 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| `model_resolution`, `passes`, `history` | 1, 1, 1 | 1, 1, 1 | 1, 1, 1 | 1, 1, 1 | 0.5, 1, 1 |
+
+Why each:
+- **SpatialHub**: Rodolfo's look of section 13.6, for every user. On his machine his own file of that name is the one
+  listed and loaded.
+- **Fiel** (faithful): the model's detail on the game's own light and colour. No tone (the lane that relights), three
+  quarters of the structure (two thirds of Reference's detail), none of the model's colour.
+- **Luz cálida** (warm light): what he liked in that picture, as far as a grade goes (15.6). No tone, so the game's own
+  light, shafts included, is left alone (ASSUMED for shafts: there are none where it was measured; MEASURED is that
+  tone 0 leaves the low band at 1.8 against 5.0 at Reference); Remix's structure; shadows lifted, a tenth less colour,
+  warmer.
+- **Intenso** (strong): Reference's lanes, which are the values the network takes (nothing above 1, where the
+  structure answers no more), the intensity Overdrive has, and the Natural style for its deeper shadows.
+- **Rendimiento** (performance): the SpatialHub look with the network on half the picture. MEASURED in Raji:
+  3.0 ms against 6.75 ms on the RTX 5080 (4.0 against 9.6 on the RTX 4090 in section 13.4), 82 % of its detail, and
+  a stronger light at that place (above).
+
+**In the game** (MEASURED: Raji, 730390, one run, the same place and the game standing still; headless gamescope on
+the RTX 5080, before DLSS, 1920x1080 into 3840x2160; three screenshots a look, averaged; numbers over the 75 % of the
+picture that does not move, of 255; two captures without a model differ by 0.7 to 0.95 there):
+
+| Look | Difference from no model | Dark quarter | Middle | Bright quarter | Chroma | Red − blue | The same frame's input to DLSS: difference · low · high |
+|---|---:|---:|---:|---:|---:|---:|---|
+| No model | 0 | 51.5 | 84.1 | 122.3 | 1.80 | 9.5 | – |
+| Light | 1.36 | 51.1 | 83.7 | 122.8 | 1.77 | 9.7 | 0.85 · 1.01 · 0.26 |
+| Moderate | 2.96 | 50.9 | 83.9 | 124.6 | 1.73 | 9.6 | 2.32 · 2.69 · 0.85 |
+| Reference | 4.97 | 50.3 | 83.4 | 126.5 | 1.71 | 9.5 | 4.36 · 4.99 · 2.07 |
+| Overdrive | 7.44 | 50.2 | 84.5 | 130.1 | 1.68 | 9.6 | 6.15 · 7.01 · 2.97 |
+| Remix | 2.59 | 51.2 | 83.6 | 123.9 | 1.75 | 9.4 | 2.14 · 2.33 · 1.50 |
+| SpatialHub, Rodolfo's own profile | 4.11 | 49.3 | 85.5 | 123.2 | 1.77 | 9.2 | 3.60 · 4.20 · 1.88 |
+| SpatialHub, the plugin's | 4.00 | 49.4 | 85.5 | 123.0 | 1.77 | 9.3 | 3.56 · 4.16 · 1.88 |
+| Fiel | 1.99 | 51.1 | 83.5 | 123.0 | 1.78 | 9.6 | 1.66 · 1.77 · 1.34 |
+| Luz cálida | 6.47 | 62.9 | 90.2 | 126.0 | 1.72 | 14.9 | 5.18 · 6.05 · 1.49 |
+| Intenso | 9.97 | 49.1 | 88.3 | 124.6 | 1.70 | 8.9 | 9.15 · 11.18 · 3.25 |
+| Rendimiento | 5.69 | 48.8 | 87.2 | 125.1 | 1.76 | 9.1 | 4.83 · 5.71 · 1.54 |
+| Neural Forge, Remix + Natural (its nearest to SpatialHub) | 3.89 | 49.8 | 83.9 | 118.6 | 1.73 | 9.2 | – |
+| Neural Forge, Reference | 4.22 | 52.4 | 84.1 | 124.1 | 1.64 | 9.6 | – |
+| Neural Forge, Reference + Natural at 1.3 (its nearest to Intenso) | 10.34 | 49.6 | 80.6 | 109.1 | 1.53 | 7.8 | – |
+
+- **«SpatialHub» has not moved.** Against the reference capture of section 13.6 (another run, the RTX 4090, plugin
+  0.2.0): 1.06 over the still part, where two captures of the same look three minutes apart differ by 0.83, and the
+  same mean luminance (85.87, 85.88); Remix and the picture without a model are 3.6 and 4.1 away from it. And on a kept frame its result is
+  the same file bit for bit as the 0.2.0 build's (`scan/regress/`, SHA-256 `c2d723f5…e527` both).
+- **The stills predict the game**: the last column, taken from the plugin's own dump of one frame in the game, is
+  within a tenth of the scan's row for the same look.
+- **Ours against Neural Forge at the same numbers** (Remix, Natural): both deepen the dark quarter (−2.2 ours, −1.7
+  theirs); ours lifts the middle (+1.4) and keeps the bright quarter (+0.9), theirs leaves the middle and takes the
+  bright quarter down (−3.7). With the Natural style at tone 1 and 1.3 theirs darkens the bright quarter by 13; ours
+  lifts it by 2. Its settings say why as far as they can: `max_ratio = 1` (never brighter than the game drew), a
+  transfer of its own. That is the contrast Rodolfo preferred, in numbers.
+
+### 15.6 How far «Luz cálida» goes towards that picture, honestly
+
+The picture (a JPEG, its two halves measured the same way, not the same pixels): the dark quarter 21 brighter (74 to
+95, +28 %), the middle +2, the bright quarter −5, a fifth less chroma, red minus blue +13. «Luz cálida» in Raji: the
+dark quarter +11.4 (51.5 to 62.9, +22 %), the middle +6, the bright quarter +3.7, 4 % less chroma, red minus blue
++5.4. So the shadows and the warmth are there, in a darker game; the bright end is not pulled down, on purpose (a
+negative contrast would do it; he did not ask for a flatter picture).
+
+What no setting gives: light shafts where the game draws none, and surfaces drawn again (in his picture the tree's
+snow is different snow). That is in the weights. The stock network was never asked for it, and a grade cannot invent
+it. It needs the model that made the picture, which the user would have to bring (sections on models, later): no
+such weights are published that we may fetch (the research notes of that day), and nothing here downloads any.
+
+### 15.7 Sliders: done, and proposed
+
+Done (plugin and SpatialHub 2.7.5's page): «Tono local» and «Estructura local» as sliders, as Neural Forge's page
+has them; «Fuerza» sets the four values together and shows none when one was moved; the folded «TONO Y COLOR» with
+«Sombras», «Contraste», «Saturación», «Calidez» (−1..1 around 0) and «Color del modelo» (0..1); profiles carry every
+value; the plugin's looks in the list.
+
+Proposed, not done:
+1. **A sky mask** (and a dark-zone mask), as lanes per pixel from the depth the hold already has: `mask_sky = 1`,
+   on by default as Neural Forge has it. The lanes are per pixel in the network; ours are constants.
+2. **«Estructura local» up to 1.5 instead of 2**, with a mark at 1: MEASURED, nothing comes above 1. Kept at 2 for
+   now so that the numbers can be compared with Neural Forge's page.
+3. **«Piel»** (0..1, and «como la estructura») and **«Máscara automática»**: to be judged on a game with faces first.
+4. **The game's own exposure** for the proxy where the upscaler is given one, instead of a constant; no slider.
+5. **A look per pass** in the menu (the plugin reads `pass2_preset`, `pass2_style`…).
+6. **The default for a new user**: Reference (NVIDIA's numbers) today. «SpatialHub» is the look that was chosen by
+   eye; making it the default is Rodolfo's to say.
+
+### 15.8 Found on the way: the dump of a hold was written too early
+
+The timestamps that say «the card ran this hold» are reset inside the hold's own command buffer. Until the card gets
+to it, the pool still holds the timestamps of the hold that used that slot 64 holds before, all available, and
+`present` took them for the new hold's: its dump was written while the card was still copying the pictures out.
+MEASURED in Raji with 0.2.0: the «in» file of a dump black in its upper part (a fifth to three quarters of it) and the
+«out» file whole (the files are written one after the other, top down, while the copies land). Fixed: a slot's first timestamp must differ from the one it had when last
+read. The times in the status file had the same flaw (a hold could be given the times of the hold 64 before it);
+their means over many holds should be the same either way (ASSUMED: each hold still gives one reading).
+**This touches section 13.2**: the vectors' units and sign were worked out from dumps of three holds in a row, and
+those «in» files are black in their upper part too (`/var/tmp/spatialhub-neural-m2/motion/`). The conclusion may
+well hold (the lower part was real), but it is NOT VERIFIED until it is measured again with whole files.
+
+Not done here: nothing was looked at in motion (every number above is of a still view), no second game, no game with
+faces, D3D12 or HDR; the menu's new rows were painted on the CPU only (`tools/test_neural_section.sh` in SpatialHub),
+not seen on the real panel.

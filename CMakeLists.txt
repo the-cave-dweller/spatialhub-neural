@@ -67,6 +67,18 @@ add_custom_command(
   DEPENDS ${NR_KERNEL_SOURCES} ${CMAKE_SOURCE_DIR}/tools/build-kernels.sh
   VERBATIM)
 add_custom_target(spatialhub_neural_kernels ALL DEPENDS ${SHN_PLUGIN_FOLDER}/nr/kernels.stamp)
+# the looks that come with the plugin (profiles/*.conf, docs/DESIGN.md section 15): SpatialHub lists them under its general
+# profiles, after the user's own, and cannot overwrite them
+file(GLOB SHN_PROFILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/profiles/*.conf)
+add_custom_command(
+  OUTPUT ${SHN_PLUGIN_FOLDER}/profiles/profiles.stamp
+  COMMAND ${CMAKE_COMMAND} -E rm -rf ${SHN_PLUGIN_FOLDER}/profiles
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SHN_PLUGIN_FOLDER}/profiles
+  COMMAND ${CMAKE_COMMAND} -E copy ${SHN_PROFILES} ${SHN_PLUGIN_FOLDER}/profiles
+  COMMAND ${CMAKE_COMMAND} -E touch ${SHN_PLUGIN_FOLDER}/profiles/profiles.stamp
+  DEPENDS ${SHN_PROFILES}
+  VERBATIM)
+add_custom_target(spatialhub_neural_profiles ALL DEPENDS ${SHN_PLUGIN_FOLDER}/profiles/profiles.stamp)
 install(DIRECTORY ${SHN_PLUGIN_FOLDER}/ DESTINATION lib/spatialhub/plugins/neural USE_SOURCE_PERMISSIONS)
 
 # the hold's own test: a small Vulkan program that does what a game does around a DLSS evaluate (tests/hold_test.cpp)

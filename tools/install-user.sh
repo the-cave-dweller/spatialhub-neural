@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 to=${XDG_DATA_HOME:-$HOME/.local/share}/spatialhub/plugins/neural
 if [ "${1:-}" = "--remove" ]; then
   rm -f -- "$to/plugin.conf" "$to/layer.so"
-  rm -rf -- "$to/nr"
+  rm -rf -- "$to/nr" "$to/profiles"
   rmdir -- "$to" 2>/dev/null || true
   echo "removed from $to"
   "$here/tools/dev-layer.sh" remove   # and the layer copy with the hook, if this user has one
@@ -31,6 +31,15 @@ if [ -d "$from/nr" ]; then
   [ -d "$to/nr" ] && mv -- "$to/nr" "$to/nr.old"
   mv -- "$to/nr.new" "$to/nr"
   rm -rf -- "$to/nr.old"
+fi
+# the looks that come with the plugin: the whole folder is the plugin's own (the user's profiles are in their settings
+# folder, ~/.config/spatialhub/plugins/neural/profiles, and are never touched from here)
+if [ -d "$from/profiles" ]; then
+  rm -rf -- "$to/profiles.new"
+  cp -r -- "$from/profiles" "$to/profiles.new"
+  rm -f -- "$to/profiles.new/profiles.stamp"
+  rm -rf -- "$to/profiles"
+  mv -- "$to/profiles.new" "$to/profiles"
 fi
 echo "installed in $to"
 sed -n 's/^version = /version /p' "$to/plugin.conf"

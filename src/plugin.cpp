@@ -106,7 +106,8 @@ struct Params {
   float intensity, localTone, localStructure, skinStructure;
   float style;
   uint32_t scaled, historyValid;
-  float blendScale, motionScaleX, motionScaleY, reserved0, reserved1;
+  float blendScale, motionScaleX, motionScaleY;
+  float gradeShadows, gradeContrast, gradeSaturation, gradeWarmth;   /* the grade after the style's (nr_post.comp); all zero: none */
 };
 
 /* what one stage works with at one size: made when a frame of that shape first comes, kept while they keep coming */
@@ -230,6 +231,8 @@ struct Plugin {
      line, and a style. In the test pass only the intensity acts, as its strength */
   int strengthPreset = presets::kReference, style = 0;
   float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
+  /* a grade of our own on the network's answer, after the style's and before the intensity (presets.h): each -1..1, 0 none */
+  float gradeShadows = 0.0f, gradeContrast = 0.0f, gradeSaturation = 0.0f, gradeWarmth = 0.0f;
 
   /* each hold's four timestamps (start, before the network, after it, end): when all are there, the card ran it */
   struct Slot {
@@ -237,6 +240,9 @@ struct Plugin {
     uint32_t stage = 0;
     uint64_t hold = 0;
   } slots[kSlots];
+  /* the first timestamp each slot had when it was last read: until the card runs the slot's next hold, the pool still holds
+     that one's, available */
+  uint64_t slotStamp[kSlots] = {};
   uint64_t holds = 0, frame = 0;
   long held[2] = {0, 0}, ran[2] = {0, 0}, lost = 0, refused = 0;
   double gpuSum[2] = {0, 0}, gpuMax[2] = {0, 0};
@@ -716,6 +722,7 @@ void configure(void *self, const char *text) {
   };
   preset(presets::kReference);
   p->style = 0;
+  p->gradeShadows = p->gradeContrast = p->gradeSaturation = p->gradeWarmth = 0.0f;
   const std::string all = text ? text : "";
   const auto number = [](const std::string &v, float lo, float hi) { return std::min(hi, std::max(lo, (float)std::atof(v.c_str()))); };
   const auto yes = [](const std::string &v) { return !(v == "0" || v == "no" || v == "off" || v.empty()); };
@@ -736,6 +743,10 @@ void configure(void *self, const char *text) {
     else if (k == "local_structure") p->localStructure = number(v, 0.0f, 4.0f);
     else if (k == "skin_structure") p->skinStructure = number(v, -1.0f, 4.0f);
     else if (k == "style" && presets::styleNamed(v) >= 0) p->style = presets::styleNamed(v);
+    else if (k == "grade_shadows") p->gradeShadows = number(v, -1.0f, 1.0f);
+    else if (k == "grade_contrast") p->gradeContrast = number(v, -1.0f, 1.0f);
+    else if (k == "grade_saturation") p->gradeSaturation = number(v, -1.0f, 1.0f);
+    else if (k == "grade_warmth") p->gradeWarmth = number(v, -1.0f, 1.0f);
     else if (k == "compare") p->compare = v == "split";
     else if (k == "compare_split") p->split = number(v, 0.0f, 1.0f);
     else if (k == "compare_side") p->editRight = v == "right";
@@ -782,8 +793,13 @@ void configure(void *self, const char *text) {
                   p->history ? "with its history" : p->movingNoise ? "no history, moving noise" : "no history, still noise",
                   p->autoPlacement ? ", before the upscaler where it can be and after it where not" : "");
   else std::snprintf(pass, sizeof pass, "test pass %s", p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint");
-  p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»", p->enabled ? "on" : "off", pass,
-         line, presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure, presets::kStyles[p->style].name);
+  char grade[120] = "";
+  if (p->gradeShadows != 0.0f || p->gradeContrast != 0.0f || p->gradeSaturation != 0.0f || p->gradeWarmth != 0.0f)
+    std::snprintf(grade, sizeof grade, " · grade: shadows %+.2f, contrast %+.2f, saturation %+.2f, warmth %+.2f", p->gradeShadows, p->gradeContrast,
+                  p->gradeSaturation, p->gradeWarmth);
+  p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»%s", p->enabled ? "on" : "off",
+         pass, line, presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure,
+         presets::kStyles[p->style].name, grade);
   p->toldWaiting = false;
 }
 
@@ -1033,6 +1049,10 @@ uint32_t record(void *self, const ShnFrame *f) {
       params.localTone = own(p->passTone[k], p->localTone), params.localStructure = own(p->passStructure[k], p->localStructure);
       params.skinStructure = own(p->passSkin[k], p->skinStructure);
       params.style = (float)(k > 0 && p->passStyle[k] >= 0 ? p->passStyle[k] : p->style);
+      /* the grade goes on the picture once: with the last pass */
+      const bool last = k == passes - 1;
+      params.gradeShadows = last ? p->gradeShadows : 0.0f, params.gradeContrast = last ? p->gradeContrast : 0.0f;
+      params.gradeSaturation = last ? p->gradeSaturation : 0.0f, params.gradeWarmth = last ? p->gradeWarmth : 0.0f;
       params.scaled = e->width != s.extent.width || e->height != s.extent.height ? 1u : 0u;
       params.historyValid = useHistory ? 1u : 0u;
       if (k == 0) (useHistory ? p->historyHolds : p->freshHolds)++;
@@ -1152,7 +1172,11 @@ void present(void *self, uint64_t frame) {
     const VkResult r = p->vk.GetQueryPoolResults(p->dev, p->queries, i * kStamps, kStamps, sizeof v, v, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
     bool all = r == VK_SUCCESS;
     for (uint32_t q = 0; q < kStamps; q++) all = all && v[q * 2 + 1];
-    if (!all) continue;
+    /* the queries are reset inside the hold's own command buffer: before the card gets to it they are still the ones of the
+       hold that had this slot 64 holds ago, all available. Taking those for this hold's wrote its dump before the card had
+       copied the pictures out (MEASURED in Raji: the «in» file black in its upper part) and gave it that hold's times */
+    if (!all || v[0] == p->slotStamp[i]) continue;
+    p->slotStamp[i] = v[0];
     s.pending = false;
     const double ms = (double)(v[(kStamps - 1) * 2] - v[0]) * p->nsPerTick * 1e-6;
     p->ran[s.stage]++;

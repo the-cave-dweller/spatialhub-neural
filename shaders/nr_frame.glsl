@@ -34,8 +34,10 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float blendScale;  /* the model's own cap on how much history is kept */
   float motionScaleX;   /* the game's stored vector times this is where the pixel was, as a part of the picture (y down) */
   float motionScaleY;
-  float reserved0;
-  float reserved1;
+  float gradeShadows;    /* the grade after the style's, each -1..1 and 0 for none (nr_post.comp) */
+  float gradeContrast;
+  float gradeSaturation;
+  float gradeWarmth;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */

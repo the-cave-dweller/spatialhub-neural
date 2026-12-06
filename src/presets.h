@@ -8,7 +8,13 @@
    offsets scaled by the local tone.
 
    Milestone 1 has no network: the values are read, kept and logged, and only the intensity acts (as the test pass's
-   strength, up to 1). */
+   strength, up to 1).
+
+   Two things are NOT here. The grade of our own after the style's (`grade_shadows`, `grade_contrast`,
+   `grade_saturation`, `grade_warmth`: shaders/nr_post.comp, nrGrade) has no table: its four values are settings. And
+   the looks that come with the plugin (the .conf files in profiles/: SpatialHub, Fiel, Luz cálida, Intenso, Rendimiento) are files
+   of settings with every value said, which SpatialHub lists as profiles; they start from a strength preset of this
+   table and say their own values after it. What each was measured to do is in docs/DESIGN.md, section 15. */
 #pragma once
 
 #include <string>
