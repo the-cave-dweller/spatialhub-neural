@@ -1565,6 +1565,23 @@ frames went without history and the change was 0.264 (0.224 in the middle, worst
 
 ### 17.4 Measured
 
+SpatialHub's menu offers the three sizes as three STRENGTHS of the saving (Rodolfo: «Ligero», «Moderado», «Intenso»):
+Ligero is the large area, Moderado the medium one, Intenso the small one, all with the ring at 0.5 and the size
+recommended for the screen as the base (the user's own scale on top). The tables below are per strength.
+
+Summary, 4K, the network at full size in the game and at half size in the viewer (its default):
+
+| Strength | Pixels | Game after DLSS (RTX 4090): network · frames a second | Viewer (RTX 5080): network |
+|---|---|---|---|
+| Off | 100 % | 30.6 ms · 23.8 | 8.11 ms |
+| Ligero (large) | 72 % | 25.0 ms (−18 %) · 27.2 (+14 %) | 6.11 ms (−25 %) |
+| Moderado (medium) | 53 % | 19.5 ms (−36 %) · 32.5 (+37 %) | 4.99 ms (−38 %) |
+| Intenso (small) | 37 % | 15.5 ms (−49 %) · 36.6 (+54 %) | 4.06 ms (−50 %) |
+
+With or without a camera the cost is the same: what steers the area is read on the host (the headshare), or is the
+motion pass of 17.2, whose cost is below what the timestamps tell apart. Face boxes: not built (17.5), so not measured.
+Before DLSS: not measured.
+
 **In a game, after DLSS.** Raji (menu, 3840x2160 output, DLSS from 1920x1080), RTX 4090, 6 Dec 2026, model at full size,
 area in the middle, a 32" 16:9 screen at 60 cm; 20 s per row after 10 s to settle:
 
