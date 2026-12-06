@@ -71,7 +71,7 @@ double now() {
   F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateComputePipelines) F(DestroyPipeline) \
   F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(UpdateDescriptorSets) F(CreateQueryPool) \
   F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdPipelineBarrier) F(CmdCopyImage) F(CmdBlitImage) F(CmdUpdateBuffer) \
-  F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer) \
+  F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer) F(CmdCopyBuffer) \
   F(MapMemory)
 
 struct Vk {
@@ -186,7 +186,9 @@ struct Module {
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline prePipeline = VK_NULL_HANDLE, blendPipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
   VkPipeline cachePipeline = VK_NULL_HANDLE, blendCachePipeline = VK_NULL_HANDLE;   /* (0.3.0) made when the cache is first on */
-  Buffer counters;   /* (0.3.0) per slot: the pixels the cache pass dropped and the ones it saw (host-visible) */
+  /* (0.3.0) per slot: the pixels the cache pass dropped and the ones it saw. Counted on the card (atomics on host-visible memory
+     cross the bus one by one: MEASURED 3.5 ms a pass in Raji) and copied to the host-visible one after the pass */
+  Buffer counters, countersHost;
   bool forceRun = true;
   long cachedFrames = 0, cacheN = 0;
   double cacheSum = 0.0, cacheLast = 0.0, droppedLast = 0.0;
@@ -617,7 +619,7 @@ void destroyModule(Module *m) {
   m->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : m->works) freeWork(m, w.get());
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
-  freeBuffer(m, &m->counters);
+  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost);
   for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
   if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
@@ -804,8 +806,10 @@ uint32_t record(void *self, const ShvFrame *f) {
   /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
   bool caching = s.modelInterval > 1 && m->netTraining != "single-frame";
   if (caching && !m->cachePipeline) {
-    if (!m->counters.buffer && !makeBuffer(m, &m->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
-      freeBuffer(m, &m->counters);
+    if (!m->counters.buffer &&
+        (!makeBuffer(m, &m->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+         !makeBuffer(m, &m->countersHost, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)))
+      freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost);
     m->cachePipeline = makePipeline(m, kNrCacheViewerSpv, sizeof kNrCacheViewerSpv);
     m->blendCachePipeline = makePipeline(m, kNrBlendCacheViewerSpv, sizeof kNrBlendCacheViewerSpv);
     if (m->cachePipeline && m->blendCachePipeline && m->counters.buffer) m->log("the edit cache is made: the network on 1 frame of %d, its edit carried along the flow in between", s.modelInterval);
@@ -930,7 +934,12 @@ uint32_t record(void *self, const ShvFrame *f) {
   transfer(m, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, shape.extent, f->out.image, layoutOf(f->out), f->out.format, shape.extent);
   /* and whatever the viewer records next sees it */
   sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kAll, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-  if (carry) sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  if (carry) {
+    sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy r{slot * 2 * sizeof(uint32_t), slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t)};
+    m->vk.CmdCopyBuffer(cb, m->counters.buffer, m->countersHost.buffer, 1, &r);
+    sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  }
   m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 3);
   return SHV_RECORD_DONE;
 }
@@ -992,7 +1001,7 @@ void tick(void *self, uint64_t presented) {
       if (s.cached) {
         /* (0.3.0) carried, not run: what it took, and how much it dropped. Many dropped pixels and the next frame runs the network */
         m->cacheSum += net, m->cacheN++, m->cacheLast = net, m->allLast = whole;
-        const uint32_t *counted = (const uint32_t *)m->counters.mapped + i * 2;
+        const uint32_t *counted = (const uint32_t *)m->countersHost.mapped + i * 2;
         m->droppedLast = counted[1] ? (double)counted[0] / (double)counted[1] : 0.0;
         if (m->droppedLast > m->settings[m->content].cacheDropLimit) m->forceRun = true;
         continue;

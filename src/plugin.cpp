@@ -75,7 +75,7 @@ double now() {
   F(CreateComputePipelines) F(DestroyPipeline) F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) \
   F(UpdateDescriptorSets) F(CreateQueryPool) F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdPipelineBarrier) \
   F(CmdCopyImage) F(CmdBlitImage) F(CmdCopyImageToBuffer) F(CmdUpdateBuffer) F(CmdBindPipeline) F(CmdBindDescriptorSets) \
-  F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer)
+  F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer) F(CmdCopyBuffer)
 
 struct Vk {
 #define F(name) PFN_vk##name name = nullptr;
@@ -186,7 +186,9 @@ struct Plugin {
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE, prePipeline = VK_NULL_HANDLE, blendPipeline = VK_NULL_HANDLE, postPipeline = VK_NULL_HANDLE;
   VkPipeline cachePipeline = VK_NULL_HANDLE, blendCachePipeline = VK_NULL_HANDLE;   /* (0.3.0) the edit cache's, made when it is first on */
-  Buffer counters;   /* (0.3.0) per slot: the pixels the cache pass dropped and the ones it saw (host-visible) */
+  /* (0.3.0) per slot: the pixels the cache pass dropped and the ones it saw. Counted on the card (atomics on host-visible memory
+     cross the bus one by one: MEASURED 3.5 ms a pass in Raji) and copied to the host-visible one after the pass */
+  Buffer counters, countersHost;
   VkQueryPool queries = VK_NULL_HANDLE;
   std::vector<std::unique_ptr<Work>> works;
 
@@ -722,7 +724,7 @@ void destroyPlugin(void *self) {
   p->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : p->works) freeWork(p, w.get());
   for (Dump &d : p->dumps) freeBuffer(p, &d.in), freeBuffer(p, &d.out), freeBuffer(p, &d.motion);
-  freeBuffer(p, &p->counters);
+  freeBuffer(p, &p->counters), freeBuffer(p, &p->countersHost);
   if (p->queries) p->vk.DestroyQueryPool(p->dev, p->queries, nullptr);
   for (VkPipeline pipeline : {p->pipeline, p->prePipeline, p->blendPipeline, p->postPipeline, p->cachePipeline, p->blendCachePipeline})
     if (pipeline) p->vk.DestroyPipeline(p->dev, pipeline, nullptr);
@@ -1029,8 +1031,10 @@ uint32_t record(void *self, const ShnFrame *f) {
   /* (0.3.0) the edit cache: its passes and its counters are made the first time it is on, never before */
   const bool cacheOn = entry && p->modelInterval > 1 && s.hasMotion;
   if (cacheOn && !p->cachePipeline) {
-    if (!p->counters.buffer && !makeBuffer(p, &p->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
-      freeBuffer(p, &p->counters);
+    if (!p->counters.buffer &&
+        (!makeBuffer(p, &p->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) ||
+         !makeBuffer(p, &p->countersHost, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)))
+      freeBuffer(p, &p->counters), freeBuffer(p, &p->countersHost);
     p->cachePipeline = makePipeline(p, kNrCacheSpv, sizeof kNrCacheSpv);
     p->blendCachePipeline = makePipeline(p, kNrBlendCacheSpv, sizeof kNrBlendCacheSpv);
     if (!p->cachePipeline || !p->blendCachePipeline || !p->counters.buffer) {
@@ -1232,7 +1236,12 @@ uint32_t record(void *self, const ShnFrame *f) {
     runPasses(entries, 0, false, true);
     if (caching) p->forceRun = false;
     /* what the cache pass counted is read on the host once the card has run this */
-    if (p->slots[slot].cached) sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (p->slots[slot].cached) {
+      sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT);
+      const VkBufferCopy r{slot * 2 * sizeof(uint32_t), slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t)};
+      p->vk.CmdCopyBuffer(cb, p->counters.buffer, p->countersHost.buffer, 1, &r);
+      sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    }
     bool againstAll = comparing;
     for (int k = 0; k < passes; k++) againstAll = againstAll && against[k];
     if (againstAll) {
@@ -1348,7 +1357,7 @@ void present(void *self, uint64_t frame) {
          (a cut, a fast turn) and the next hold runs the network */
       const double cached = (double)(v[(1 + kPasses) * 2] - v[2]) * p->nsPerTick * 1e-6;
       p->cacheSum += cached, p->cacheN++, p->cacheLast = cached;
-      const uint32_t *counted = (const uint32_t *)p->counters.mapped + i * 2;
+      const uint32_t *counted = (const uint32_t *)p->countersHost.mapped + i * 2;
       p->droppedLast = counted[1] ? (double)counted[0] / (double)counted[1] : 0.0;
       p->droppedSum += p->droppedLast;
       if (p->droppedLast > p->cacheDropLimit) p->forceRun = true, p->cacheRefused++;

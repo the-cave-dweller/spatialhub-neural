@@ -32,6 +32,7 @@ run() {   # NAME then viewer_test's options
 run "an SDR capture, the compare line in the middle" --size 1280x720 --frames 8
 run "half the picture for the network, no line, as a video" --size 1280x720 --frames 6 --content video --set "model_resolution = 0.5" --split -1
 run "a picture that moves, with the flow that says so" --size 1280x720 --frames 8 --flow shift --split -1
+run "the edit cache: the network on one frame of two, its edit carried along the flow" --size 1280x720 --frames 10 --flow shift --split -1 --set "model_interval = 2"
 run "no flow: the history in place" --size 1280x720 --frames 6 --flow none --set "history = still"
 run "no flow and no history" --size 1280x720 --frames 6 --flow none --set "history = 0" --content game
 run "an HDR capture, through the game's proxy" --size 1280x720 --frames 6 --hdr
