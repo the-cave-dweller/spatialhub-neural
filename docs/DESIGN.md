@@ -374,9 +374,9 @@ What it takes to run it at the hold:
   further; `strength` is the composite's intensity.
 
 Later: **the edit cache** (run the network every second frame and carry its edit along the motion vectors in
-between; needs depth, vectors and jitter, so milestone 4) and **a second GPU** (milestone 5: the frame crosses to the
-other card and the edit comes back one frame late, or the other card presents; SpatialHub measured a 4K crossing at
-2.3–7 ms on this machine, so it pays only where the network costs more than that).
+between; needs depth, vectors and jitter, so milestone 4) and **a second GPU** (milestone 5, detailed under the
+milestones: «Ida y vuelta», where the edit comes back one frame late, and «La muestra ella», where the display card
+runs the model on the finished frame and nothing returns).
 
 ## 9. Settings, the menu, the launch rule
 
@@ -544,9 +544,51 @@ Proton directly, with the same line); `query_device` with a request; a game on a
 3. **Our own NGX recorder** (section 7): exact roles, jitter, vector units, reset, sub-rectangles, the feature. Then
    the network's history, Ray Reconstruction handled, and «after DLSS» placed by NGX's output instead of by counting.
 4. **The edit cache:** the network every second frame while the camera moves.
-5. **A second GPU.**
+5. **A second GPU**, in the two ways Neural Forge has, with its names in the menu («Ida y vuelta», «La muestra ella»)
+   and an automatic choice. Detailed below.
 6. Hardening as games ask for it: layout tracking, image usage for native Vulkan games, the VRAM guard, more
    push-descriptor shapes.
+
+### Milestone 5 in detail: the model on the second card
+
+Rodolfo wants for our renderer the same two ways Neural Forge has, plus an automatic one where it makes sense. It
+comes after the core renderer works (milestones 2 to 4). What is fixed already, by what was measured on his machine:
+
+- **No image goes from one card to the other directly.** Two NVIDIA cards share no image; a crossing is a read-back
+  into ordinary memory on one card's link and an upload on the other's. What worked for Weft's analysis on the other
+  card (SpatialHub, `src/weft_remote.*`, branch `claude/gpu-offload`) is one set of host pages that both devices import
+  with `VK_EXT_external_memory_host`, which spared 0.3 to 0.9 ms against a buffer each and a copy. The layer already
+  turns that extension on in the game's device.
+- **What a crossing costs.** A 3840x2160 frame is 33 MB in 8 bits and 66 MB in halves: measured at about 1.3 ms each
+  way on the RTX 4090's x16 link, about 5 ms on an idle PCIe 4.0 x4 link and 18 to 20 ms on that link when the desktop
+  is crossing it too. Weft's small round trip (1 MB out, 4 MB back) took 3.6 to 3.7 ms. So only render-size data may
+  cross per frame, and the menu keeps SpatialHub's warning for a card on four lanes.
+- **KWin has to composite on the card the monitor hangs from** (`/var/tmp/spatialhub-kwin-gpu/REPORT.md`): otherwise
+  every shown frame crosses once more, whatever this plugin does.
+
+| Mode | What runs where | What crosses | The catch |
+|---|---|---|---|
+| «En la tarjeta del juego» | everything on the game's card | nothing | the model's time comes out of the game's frame |
+| **«Ida y vuelta»** | only the model on the second card; the game's card still shows the frame | out: the held input, depth and vectors at render size (about 8 MB each at 1080p). Back: the model's **edit**, not a picture | the game's command buffer cannot wait for another device, so the edit is one frame late: it is put on the next frame along the motion vectors. That is the edit cache, so milestone 4 comes first |
+| **«La muestra ella»** | the second card shows the frame and runs the model; nothing returns to the game's card and the model never moves back | the finished frame, once | the monitor has to hang from the second card and KWin composite there. In SpatialHub that is the Offload section's «Tarjeta de render» case: the game draws on one card and the viewer, on the display card, already receives its frames. So this mode is the model **in the viewer**, the grey «En el visor» of «Dónde corre», on the finished frame, with the layer's depth and HUD mask (which already reach the viewer) and the viewer's own flow for motion |
+| «Automática» | a trial, as Neural Forge's: the game's card and «Ida y vuelta» measured for about a second each, the faster kept, tried again when the render size changes | | only between those two, which a running game can switch. «La muestra ella» is decided at launch (which card draws), so it is chosen, never tried. The default, as Rodolfo asked for Neural Forge's («que la automática sea la default») |
+
+What it takes:
+
+- **The plugin makes its own second device** on the other card (it has the instance through the interface) and the
+  shared pages between the two. The interface needs no new call for «Ida y vuelta»: what goes out is recorded in
+  `record` like the dump's copies are today, and `present` picks up what came back.
+- **«La muestra ella» is not in the game at all.** It is a pass in SpatialHub's viewer, which needs the network to run
+  outside a game's device: the same network code, another host. That is a second entry point of this library (the
+  layout already has a name for it, `viewer.so`), not a change to the layer.
+- **Settings and menu.** `offload = auto | game | roundtrip | second` and the card, per game, written by the menu with
+  the rows and names SpatialHub already has for Neural Forge's second card (`launchdecision::NfMode`: Automática, la
+  tarjeta del juego, «Ida y vuelta», «La muestra ella») and its notes: the four-lane warning, the desktop composited
+  on the other card, and that the trial may leave the model on the game's card.
+- **To measure before building:** the model's time on each card at the render sizes in use; the round trip of 24 MB
+  out and 12 MB back on the four-lane link with a game filling the display card (Weft's figures were taken without
+  one); whether an edit one frame late is visible with the cache, which Neural Forge reports as trailing in its own
+  offload.
 
 ## 12. Licences
 
