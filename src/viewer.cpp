@@ -725,7 +725,14 @@ void configure(void *self, uint32_t content, const char *text) {
     at = end + 1;
     const size_t eq = line.find('=');
     if (eq == std::string::npos || trim(line)[0] == '#') continue;
-    const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+    /* (0.5.0) a comment after the value, as 0.2.0's README wrote them («placement = both   # before | after | both») */
+    std::string value = line.substr(eq + 1);
+    for (size_t h = value.find('#'); h != std::string::npos; h = value.find('#', h + 1))
+      if (h == 0 || value[h - 1] == ' ' || value[h - 1] == '\t') {
+        value.erase(h);
+        break;
+      }
+    const std::string k = trim(line.substr(0, eq)), v = trim(value);
     if (k == "enabled") s.enabled = yes(v);
     /* a preset sets the four values and the intensity; a line after it changes one of them */
     else if (k == "preset" && presets::strengthNamed(v) >= 0) preset(presets::strengthNamed(v));

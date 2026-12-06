@@ -66,7 +66,7 @@ Measured at 4K with three passes on a moving video (RTX 5080): the step in stren
 ### 🔧 Our own DLSS model extractor
 
 `neural-models extract` and `extract.so` read **your own** `nvngx_dlssnr.dll` and write the official model next to your
-other models, byte for byte the same as Neural Forge's extraction, with no third-party tool. Since SpatialHub 2.9.0 the
+other models, byte for byte the same as Neural Forge's extraction, with no third-party tool. Since SpatialHub 3.0 the
 whole flow is automatic: **leave the DLL in your Downloads folder**, and on the next start SpatialHub hands it to the
 plugin, which checks it, extracts the model into `plugins/neural/model/full` and tells you that you can delete the
 file. A file that is not the DLSS DLL is refused and left alone.
@@ -79,7 +79,7 @@ model instead of none.
 
 ### 🧩 Installed from SpatialHub
 
-SpatialHub 2.9.0 lists this plugin in its **first-run picker** and in **Settings › Plugins**: tick it, and it is
+SpatialHub 3.0 lists this plugin in its **first-run picker** and in **Settings › Plugins**: tick it, and it is
 downloaded and installed for your user, with no terminal. See [Install](#install) for the other ways.
 
 ## What it does
@@ -207,14 +207,14 @@ the first time starts at 0.5, which keeps 60 Hz even when the picture changes ev
 
 Requirements:
 
-- **SpatialHub 2.7.5 or newer**, and **2.9.0** for everything in 0.5.0. Its Vulkan layer carries the plugin hook
+- **SpatialHub 2.7.5 or newer**, and **3.0** for everything in 0.5.0. Its Vulkan layer carries the plugin hook
   (interface version 1). Passes in the viewer need 2.7.7, *Detail where you look* 2.7.9, faces and comparing models
-  2.7.17, per-pass coverage 2.7.23, and the first-run picker and the DLL from Downloads 2.9.0.
+  2.7.17, per-pass coverage 2.7.23, and the first-run picker and the DLL from Downloads 3.0.
 - **An NVIDIA RTX 40 series card or newer.** The network's kernels need `VK_NV_cuda_kernel_launch`, cooperative
   matrices and FP8. On any other card, the plugin leaves frames untouched and says why.
 - **An x86_64 Linux computer** and **a model** (see [Models](#models)).
 
-**From SpatialHub (the easy way).** In SpatialHub 2.9.0 or newer, tick **Neural rendering** in the first-run picker,
+**From SpatialHub (the easy way).** In SpatialHub 3.0 or newer, tick **Neural rendering** in the first-run picker,
 or open **Settings › Plugins** and press **Download** on its row. It is installed for your user, with no root.
 
 **With one command**, for your user only (no root):
@@ -234,6 +234,18 @@ sha256sum -c spatialhub-neural-0.5.0-x86_64.tar.zst.sha256
 tar -xf spatialhub-neural-0.5.0-x86_64.tar.zst
 sh spatialhub-neural-0.5.0/install.sh
 ```
+
+**Direct downloads.** The [latest release](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest)
+has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.0:
+[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.0/spatialhub-neural-0.5.0-x86_64.tar.zst),
+[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.0/spatialhub-neural-0.5.0-x86_64.tar.zst.sha256)).
+The same tarball works on every distribution SpatialHub supports (Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44
+and 45, openSUSE Tumbleweed): it is built against the oldest glibc among them and installs into your home folder.
+SpatialHub itself: [its README](https://github.com/the-cave-dweller/SpatialHub#install).
+
+**Updating from 0.2.0.** Run the installer again. Your `neural.conf`, looks and models are kept; comments after
+a value (as 0.2.0's README wrote them) are read correctly. SpatialHub 3.0 still runs 0.2.0 in games, but the viewer
+pass, faces, comparing models and the DLL from Downloads need 0.5.0.
 
 Then, in SpatialHub, go to **Effects › Neural rendering › Where it runs** and choose **In the game · SpatialHub** (or
 *In the viewer*).
