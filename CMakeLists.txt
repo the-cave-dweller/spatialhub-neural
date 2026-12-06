@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.1.0 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.2.0 LANGUAGES CXX)
 
 # SpatialHub Neural: the plugin SpatialHub's Vulkan layer loads inside a game (include/spatialhub/neural_plugin.h).
 # It is loaded in Steam's container next to whatever C++ library the game brings: its own goes inside it, as in the layer.
@@ -10,26 +10,43 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 find_program(GLSLC glslc REQUIRED)
+find_program(GLSLANG glslangValidator REQUIRED)   # the network's own kernels: glslang 16 or newer (FP8 cooperative matrices)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 set(GEN ${CMAKE_BINARY_DIR}/generated)
 file(MAKE_DIRECTORY ${GEN})
 function(shn_shader name source symbol)
   add_custom_command(
     OUTPUT ${GEN}/${name}_spv.h
-    COMMAND ${GLSLC} -fshader-stage=compute -O ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
+    COMMAND ${GLSLC} -fshader-stage=compute -O -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
     COMMAND ${CMAKE_COMMAND} -DIN=${GEN}/${name}.spv -DOUT=${GEN}/${name}_spv.h -DNAME=${symbol} -P ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
-    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     VERBATIM)
 endfunction()
 shn_shader(test_pass shaders/test_pass.comp kTestPassSpv)
+shn_shader(nr_pre shaders/nr_pre.comp kNrPreSpv)
+shn_shader(nr_post shaders/nr_post.comp kNrPostSpv)
 
-add_library(spatialhub_neural SHARED src/plugin.cpp ${GEN}/test_pass_spv.h)
-target_include_directories(spatialhub_neural PRIVATE include ${GEN} ${Vulkan_INCLUDE_DIRS})
+# The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
+# table of its CPU reference), compiled against src/nr/volk.h, with src/nr/nr_host.cpp as their Vulkan host in place of
+# upstream's vk_context.cpp. Its tool, its bisect and its own host are not built.
+set(NR ${CMAKE_SOURCE_DIR}/third_party/OpenDLSS-NR)
+set(NR_SOURCES ${NR}/src/kernels.cpp ${NR}/src/nr_graph.cpp ${NR}/src/nr_model.cpp ${NR}/src/reference.cpp)
+set_source_files_properties(${NR_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+add_library(spatialhub_neural SHARED src/plugin.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
+            ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_post_spv.h)
+# src/nr first: <volk.h> must be ours
+target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
+target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
 target_compile_options(spatialhub_neural PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
 set_target_properties(spatialhub_neural PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(spatialhub_neural PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 # the C++ runtime inside is nobody else's business: only shn_plugin_entry is exported
-target_link_options(spatialhub_neural PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+target_link_options(spatialhub_neural PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--exclude-libs,ALL
+                    -Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/exports.map)
+set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/cmake/exports.map)
 
 # The plugin as SpatialHub looks for it (its layout for every plugin; this one's id is «neural»): a folder with the
 # manifest and the module the layer opens. build/plugin is that folder, ready to copy:
@@ -40,6 +57,15 @@ configure_file(plugin.conf.in ${SHN_PLUGIN_FOLDER}/plugin.conf @ONLY)
 add_custom_command(TARGET spatialhub_neural POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural> ${SHN_PLUGIN_FOLDER}/layer.so
   VERBATIM)
+# the network's kernels, next to the module: nr/shaders/*.spv and nr/ptx/*.ptx (tools/build-kernels.sh says how they are made)
+file(GLOB NR_KERNEL_SOURCES ${NR}/shaders/* ${NR}/scripts/ptx/*.py)
+add_custom_command(
+  OUTPUT ${SHN_PLUGIN_FOLDER}/nr/kernels.stamp
+  COMMAND ${CMAKE_COMMAND} -E env GLSLANG=${GLSLANG} PYTHON=${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/build-kernels.sh ${SHN_PLUGIN_FOLDER}/nr
+  COMMAND ${CMAKE_COMMAND} -E touch ${SHN_PLUGIN_FOLDER}/nr/kernels.stamp
+  DEPENDS ${NR_KERNEL_SOURCES} ${CMAKE_SOURCE_DIR}/tools/build-kernels.sh
+  VERBATIM)
+add_custom_target(spatialhub_neural_kernels ALL DEPENDS ${SHN_PLUGIN_FOLDER}/nr/kernels.stamp)
 install(DIRECTORY ${SHN_PLUGIN_FOLDER}/ DESTINATION lib/spatialhub/plugins/neural USE_SOURCE_PERMISSIONS)
 
 # the hold's own test: a small Vulkan program that does what a game does around a DLSS evaluate (tests/hold_test.cpp)

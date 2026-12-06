@@ -1,0 +1,5 @@
+/* the module's only export: everything else, the C++ runtime inside it included, stays its own */
+{
+  global: shn_plugin_entry;
+  local: *;
+};

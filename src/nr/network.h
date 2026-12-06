@@ -1,0 +1,100 @@
+/* network.h — the DLSS 5 Neural Rendering network (third_party/OpenDLSS-NR) ready to be played into a game's command
+   buffers: the model and the kernels loaded on a thread of ours, and one graph per render size, recorded once into a tape
+   (nr_host.h).
+
+   Threads. The LOADER thread owns the model, the kernels and the graphs, and is the only one that calls into the
+   network's sources. The game's threads (the layer calls the plugin from one at a time) only look at finished entries,
+   play their tapes and flush the uploads. `busy()` is the hand-over: while the loader builds, the game's side asks for
+   nothing and gets nothing, and the frame goes on untouched. */
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "nr_host.h"
+
+namespace nrnet {
+
+/* one render size, ready */
+struct Entry {
+  uint32_t width = 0, height = 0;           /* the picture the network runs on */
+  uint32_t fullWidth = 0, fullHeight = 0;   /* its padded field */
+  bool chain = false;                       /* asked for: launches linked by device counters, not barriers */
+  bool chained = false;                     /* and built so (a field too tall for the counters gets barriers) */
+  VkBuffer features = VK_NULL_HANDLE;       /* f32 [full][16]: written by the pass before the network */
+  VkBuffer head = VK_NULL_HANDLE;           /* f32 [full][4]: its answer */
+  VkDeviceSize featuresBytes = 0, headBytes = 0;
+  nrhost::Tape *tape = nullptr;
+  nrhost::TapeCount count;
+  uint64_t usedFrame = 0;
+  double usedAt = 0.0, builtIn = 0.0;
+  uint64_t serial = 0;                      /* never reused: what a descriptor set made for this entry is told by */
+  void *graph = nullptr;                    /* the loader's: nr::Graph */
+};
+
+struct Where {
+  std::string kernels;   /* a folder with shaders/ and ptx/ (tools/build-kernels.sh) */
+  std::string model;     /* a folder with manifest.json and model/ (the user's own extraction) */
+};
+
+class Network {
+ public:
+  /* the device's functions are bound here (nrhost::bind); throws std::runtime_error with the reason when it cannot be */
+  Network(const ShnHost *host, VkInstance instance, VkPhysicalDevice physical, VkDevice device, const Where &where);
+  ~Network();   /* the device is idle */
+
+  /* the game's side. The entry for this size if it is ready; else nullptr, and the loader is asked for it */
+  Entry *want(uint32_t width, uint32_t height, bool chain, uint32_t queueFamily);
+  /* into the game's command buffer, in this order with the pass that writes the features between them: what waits to be
+     uploaded (true when something went in), and the network */
+  bool flush(VkCommandBuffer commands);
+  void play(Entry *entry, VkCommandBuffer commands);
+  /* once a frame: frees what no command buffer can still use */
+  void present(uint64_t frame, bool uploadsRan);
+
+  bool busy() const { return state_.load(std::memory_order_acquire) == kLoading; }
+  bool failed() const { return state_.load(std::memory_order_acquire) == kFailed; }
+  std::string failure();           /* why the last build failed; empty when none did */
+  std::string said();              /* one line: what is loaded */
+  float blendScale() const { return blendScale_; }
+  uint32_t chainTimeouts();        /* waits of a chained graph that gave up: that frame was wrong (0 with barriers) */
+
+ private:
+  enum { kIdle = 0, kLoading = 1, kFailed = 2 };
+  void run();
+  void build(uint32_t width, uint32_t height, bool chain);
+  void log(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+  ShnHost host_{};
+  VkInstance instance_;
+  VkPhysicalDevice physical_;
+  VkDevice device_;
+  Where where_;
+  std::atomic<int> state_{kIdle};
+  std::thread loader_;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  bool stop_ = false, asked_ = false;
+  uint32_t askWidth_ = 0, askHeight_ = 0, askFamily_ = 0;
+  bool askChain_ = false;
+  std::string failure_;
+  double failedAt_ = 0.0;
+  uint32_t failedWidth_ = 0, failedHeight_ = 0;
+  bool failedChain_ = false, failedForGood_ = false;
+  std::vector<std::unique_ptr<Entry>> entries_;
+  uint64_t serials_ = 0;
+  float blendScale_ = 1.0f;
+  double modelSeconds_ = 0.0;
+  /* the loader's (opaque here: the network's own types) */
+  struct Core;
+  Core *core_ = nullptr;
+};
+
+/* where the kernels and the model are, as this process sees them. Empty strings when not found; `why` says what was looked at */
+Where find(std::string *why);
+
+}  // namespace nrnet

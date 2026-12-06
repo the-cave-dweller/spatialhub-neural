@@ -30,8 +30,13 @@
 
    Frames are 6 ms apart: the layer does not edit one image twice within 4 ms (see capa/neural_hook.h in SpatialHub).
 
+   `--network` is the same game with a real picture in its colour (`--image FILE`, raw RGBA16F of `--size WxH`; without
+   it, one drawn here) and the plugin's network in the hold: the settings have the compare line in the middle, so the left
+   half must come back changed, with every value finite, and the right half as it was. The network loads on a thread of
+   its own, so the first frames go untouched; `--frames` must outlast that.
+
    Usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none]
-                    [--descriptor-buffer] [--no-present] */
+                    [--descriptor-buffer] [--no-present] [--network [--size WxH] [--image FILE.rgba16f]] */
 #include <vulkan/vulkan.h>
 
 #include <unistd.h>
@@ -56,6 +61,16 @@
     } \
   } while (0)
 
+static uint16_t floatToHalf(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  int e = (int)((x >> 23) & 0xff) - 127 + 15;
+  uint32_t m = x & 0x7fffffu;
+  if (e <= 0) return (uint16_t)sign;
+  if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+  return (uint16_t)(sign | ((uint32_t)e << 10) | (m >> 13));
+}
 static float halfToFloat(uint16_t h) {
   const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
   float v;
@@ -140,7 +155,9 @@ int main(int argc, char **argv) {
   std::string gpu, expect = "both";
   VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
   int frames = 8;
-  bool descriptorBuffer = false, presents = true;
+  bool descriptorBuffer = false, presents = true, network = false;
+  uint32_t W = 320, H = 180;
+  std::string imagePath;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     if (a == "--gpu" && i + 1 < argc) gpu = argv[++i];
@@ -149,8 +166,12 @@ int main(int argc, char **argv) {
     else if (a == "--expect" && i + 1 < argc) expect = argv[++i];
     else if (a == "--descriptor-buffer") descriptorBuffer = true;
     else if (a == "--no-present") presents = false;
+    else if (a == "--network") network = true;
+    else if (a == "--size" && i + 1 < argc && std::sscanf(argv[++i], "%ux%u", &W, &H) == 2 && W >= 64 && H >= 64) {
+    } else if (a == "--image" && i + 1 < argc) imagePath = argv[++i];
     else {
-      std::fprintf(stderr, "usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none] [--descriptor-buffer] [--no-present]\n");
+      std::fprintf(stderr, "usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none] [--descriptor-buffer] [--no-present] "
+                           "[--network [--size WxH] [--image FILE.rgba16f]]\n");
       return 2;
     }
   }
@@ -224,8 +245,8 @@ int main(int argc, char **argv) {
   std::printf("hold_test: %s · colour %s · %d frames · expecting %s%s\n", props.deviceName, colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? "RGBA16F" : "R11G11B10F",
               frames, expect.c_str(), descriptorBuffer ? " · the game binds with descriptor buffers" : "");
 
-  /* the «game's» images: render 320x180, output 640x360 */
-  const uint32_t W = 320, H = 180, OW = 640, OH = 360;
+  /* the «game's» images: render 320x180 and output 640x360, or with the network the size asked for and an output as large */
+  const uint32_t OW = network ? W : W * 2, OH = network ? H : H * 2;
   const VkImageUsageFlags kCopy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   Img color = makeImage(colorFormat, W, H, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   Img depth = makeImage(VK_FORMAT_D32_SFLOAT, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -234,6 +255,47 @@ int main(int argc, char **argv) {
   Img history = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   Img output = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, OW, OH, kCopy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   Img readColor = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, W, H, kCopy, VK_IMAGE_ASPECT_COLOR_BIT);
+  /* with the network: the picture the «game» draws each frame, kept here as halves */
+  Img source = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, network ? W : 8, network ? H : 8, kCopy, VK_IMAGE_ASPECT_COLOR_BIT);
+  std::vector<uint16_t> picture;
+  if (network) {
+    picture.resize((size_t)W * H * 4);
+    bool read = false;
+    if (!imagePath.empty()) {
+      std::ifstream in(imagePath, std::ios::binary);
+      in.read((char *)picture.data(), (std::streamsize)(picture.size() * 2));
+      read = (size_t)in.gcount() == picture.size() * 2;
+      if (!read) std::fprintf(stderr, "hold_test: %s is not %ux%u of RGBA16F: drawing a picture instead\n", imagePath.c_str(), W, H);
+    }
+    if (!read) {
+      /* a scene of sorts, in scene-linear values: a sky's gradient, a ground with a grid, three lit balls */
+      for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) {
+          const float u = ((float)x + 0.5f) / (float)W, v = ((float)y + 0.5f) / (float)H;
+          float c[3];
+          if (v < 0.55f) {
+            const float t = v / 0.55f;
+            c[0] = 0.25f + 0.45f * t, c[1] = 0.45f + 0.35f * t, c[2] = 0.85f - 0.1f * t;
+          } else {
+            const float d = (v - 0.55f) / 0.45f, gx = std::fabs(std::fmod(u * 12.0f / (0.3f + d), 1.0f) - 0.5f), gy = std::fabs(std::fmod(8.0f / (0.25f + d), 1.0f) - 0.5f);
+            const float line = (gx < 0.04f || gy < 0.06f) ? 0.5f : 1.0f;
+            c[0] = 0.32f * line * (0.5f + d * 0.5f), c[1] = 0.26f * line * (0.5f + d * 0.5f), c[2] = 0.18f * line * (0.5f + d * 0.5f);
+          }
+          const float balls[3][5] = {{0.25f, 0.62f, 0.10f, 0.9f, 0.25f}, {0.52f, 0.55f, 0.14f, 0.2f, 0.7f}, {0.80f, 0.66f, 0.08f, 0.9f, 0.8f}};
+          for (const auto &b : balls) {
+            const float dx = (u - b[0]) * (float)W / (float)H, dy = v - b[1], r2 = dx * dx + dy * dy;
+            if (r2 < b[2] * b[2]) {
+              const float nz = std::sqrt(1.0f - r2 / (b[2] * b[2])), light = std::fmax(0.0f, 0.5f * nz - 0.5f * dy / b[2] - 0.3f * dx / b[2]) + 0.08f;
+              const float spec = std::pow(std::fmax(0.0f, nz * 0.8f - dy / b[2] * 0.5f - dx / b[2] * 0.3f), 40.0f) * 3.0f;
+              c[0] = b[3] * light + spec, c[1] = b[4] * light + spec, c[2] = (1.2f - b[3]) * 0.6f * light + spec;
+            }
+          }
+          uint16_t *px = &picture[((size_t)y * W + x) * 4];
+          for (int k = 0; k < 3; k++) px[k] = floatToHalf(c[k]);
+          px[3] = floatToHalf(1.0f);
+        }
+    }
+  }
   VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
   sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -365,6 +427,23 @@ int main(int argc, char **argv) {
   VkCommandBuffer cb;
   CHECK(vkAllocateCommandBuffers(g_dev, &cai, &cb));
 
+  if (network) {
+    Buf stage = makeBuffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(stage.mapped, picture.data(), picture.size() * 2);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cb, &bi));
+    toGeneral(cb, source, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {W, H, 1};
+    vkCmdCopyBufferToImage(cb, stage.buffer, source.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    CHECK(vkEndCommandBuffer(cb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1, si.pCommandBuffers = &cb;
+    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(queue));
+  }
+
   /* what a launch looks like through DXVK and vkd3d-proton: CUDA's parameter buffer in the «extras» list, extraCount 1 */
   struct KernelParams {
     uint64_t a, b, c, d;
@@ -402,7 +481,14 @@ int main(int argc, char **argv) {
     const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, wholeDepth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     const VkClearColorValue cc{{base[0], base[1], base[2], 1.0f}}, cm{{0.5f, -0.5f, 0.0f, 0.0f}}, zero{{0, 0, 0, 0}};
     const VkClearDepthStencilValue cd{0.25f, 0};
-    vkCmdClearColorImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &whole);
+    if (network) {
+      VkImageBlit draw{};
+      draw.srcSubresource = draw.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      draw.srcOffsets[1] = draw.dstOffsets[1] = {(int32_t)W, (int32_t)H, 1};
+      vkCmdBlitImage(cb, source.image, VK_IMAGE_LAYOUT_GENERAL, color.image, VK_IMAGE_LAYOUT_GENERAL, 1, &draw, VK_FILTER_NEAREST);
+    } else {
+      vkCmdClearColorImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &whole);
+    }
     vkCmdClearColorImage(cb, motion.image, VK_IMAGE_LAYOUT_GENERAL, &cm, 1, &whole);
     vkCmdClearColorImage(cb, history.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
     vkCmdClearColorImage(cb, output.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
@@ -462,6 +548,43 @@ int main(int argc, char **argv) {
     CHECK(vkQueueWaitIdle(queue));
 
     const uint32_t *pr = (const uint32_t *)probe.mapped;
+    if (network) {
+      /* the left half against the picture: changed and finite, or (while the network loads) as it was; the right half as it was */
+      const float tolerance = colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0.002f : 0.03f;
+      double leftSum = 0.0, rightMax = 0.0;
+      size_t leftN = 0, bad = 0;
+      const uint16_t *got = (const uint16_t *)outColor.mapped;
+      for (uint32_t y = 0; y < H; y += 3)
+        for (uint32_t x = 0; x < W; x += 3) {
+          const bool isLeft = x + 8 < W / 2, isRight = x > W / 2 + 8;
+          if (!isLeft && !isRight) continue;
+          for (int c = 0; c < 3; c++) {
+            const float a = halfToFloat(got[((size_t)y * W + x) * 4 + c]), b = halfToFloat(picture[((size_t)y * W + x) * 4 + c]);
+            if (!(a == a) || std::fabs(a) > 60000.0f) bad++;
+            const double d = std::fabs((double)a - (double)b) / (1.0 + std::fabs((double)b));
+            if (isLeft) leftSum += d, leftN++;
+            else rightMax = std::fmax(rightMax, d);
+          }
+        }
+      const double leftMean = leftN ? leftSum / (double)leftN : 0.0;
+      const bool edited = leftMean > 2.0 * tolerance, stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u, rightOk = rightMax <= tolerance * 4.0;
+      static int shown = 0;
+      static bool was = false;
+      if (edited) held++;
+      if (frame < 2 || edited != was || !stateOk || !rightOk || bad || shown++ % 100 == 0)
+        std::printf("hold_test: frame %d: left half %s (mean change %.4f) · right half %s (largest change %.4f) · values not finite %zu · game's markers %s\n", frame,
+                    edited ? "EDITED by the network" : "untouched", leftMean, rightOk ? "untouched" : "CHANGED", rightMax, bad, stateOk ? "ok" : "WRONG");
+      was = edited;
+      if (!stateOk || !rightOk || bad) failures++;
+      if (frame == 0 && edited) failures++, std::printf("hold_test:   the first evaluate must go untouched\n");
+      if (frame == frames - 1 && expectBefore && !held) failures++, std::printf("hold_test:   the network never ran in %d frames\n", frames);
+      if (present) {
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        present(queue, &pi);
+      }
+      usleep(6000);
+      continue;
+    }
     float left[3], right[3], outLow[3], outTop[3], outRight[3];
     pixel(outColor, W, W / 4, H * 2 / 3, left), pixel(outColor, W, W * 3 / 4, H * 2 / 3, right);
     /* in the output, clear of the before-pass's badge, which the «upscaler» enlarged with the rest */

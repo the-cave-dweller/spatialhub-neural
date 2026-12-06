@@ -11,7 +11,10 @@
 # 4242) on in a section of its own and every other game off. With MODULE.so, that module is named outright and the
 # settings are a file of plain lines: the two shortcuts SPATIALHUB_NEURAL_PLUGIN and SPATIALHUB_NEURAL_CONFIG.
 # Environment: HOLD_TEST_PLACEMENT=before|after|both|none (default both; none: the layer without the plugin) ·
-# HOLD_TEST_KEEP=1 keeps the folder, makes PNGs of the dumps and says where.
+# HOLD_TEST_KEEP=1 keeps the folder, makes PNGs of the dumps and says where ·
+# HOLD_TEST_NETWORK=1 runs the network in the hold instead of the test pass (pass `-- --network --frames 600 …` too):
+# it needs an RTX 40 or newer and the user's own model, taken from HOLD_TEST_MODEL or from where the user has it
+# (~/.local/share/neural-forge/model/full); HOLD_TEST_SETTINGS adds lines to the game's settings (\n between them).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 layer=${1:?usage: run_hold_test.sh LAYER.so [PLUGIN.so] [-- options]}
@@ -20,6 +23,13 @@ plugin=
 if [ $# -gt 0 ] && [ "$1" != "--" ]; then plugin=$1; shift; fi
 [ "${1:-}" = "--" ] && shift
 placement=${HOLD_TEST_PLACEMENT:-both}
+model=${HOLD_TEST_MODEL:-${SPATIALHUB_NEURAL_MODEL:-${XDG_DATA_HOME:-$HOME/.local/share}/neural-forge/model/full}}
+if [ "${HOLD_TEST_NETWORK:-0}" = 1 ]; then
+  pass='network = full\ncompare = split\ncompare_split = 0.5'
+else
+  pass='network = off\ndebug = tint\ncompare = split\ncompare_split = 0.5'
+fi
+[ -n "${HOLD_TEST_SETTINGS:-}" ] && pass="$pass\n$HOLD_TEST_SETTINGS"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/shn-hold-test.XXXXXX")
 [ "${HOLD_TEST_KEEP:-0}" = 1 ] || trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/home" "$tmp/layers"
@@ -40,12 +50,12 @@ cat > "$tmp/layers/layer.json" <<JSON
 }
 JSON
 if [ -n "$plugin" ]; then
-  printf 'enabled = 1\nplacement = %s\ndebug = tint\n' "$placement" > "$tmp/neural.conf"
+  printf "enabled = 1\nplacement = %s\n$pass\n" "$placement" > "$tmp/neural.conf"
   named="SPATIALHUB_NEURAL_PLUGIN=$plugin SPATIALHUB_NEURAL_CONFIG=$tmp/neural.conf"
 else
   mkdir -p "$tmp/home/.local/share/spatialhub/plugins" "$tmp/home/.config/spatialhub/plugins"
   cp -r "$here/../build/plugin" "$tmp/home/.local/share/spatialhub/plugins/neural"
-  printf '[default]\nenabled = 0\nplacement = %s\ndebug = tint\n\n[4242]\nenabled = 1\n\n[1]\nplacement = nowhere\n' "$placement" \
+  printf "[default]\nenabled = 0\nplacement = %s\n$pass\n\n[4242]\nenabled = 1\n\n[1]\nplacement = nowhere\n" "$placement" \
     > "$tmp/home/.config/spatialhub/plugins/neural.conf"
   named="SteamAppId=4242"
 fi
@@ -55,7 +65,7 @@ neural=1
 # shellcheck disable=SC2086
 env -u ODYSSEYVK_DISABLE -u NEURAL_FORGE_ENABLE -u SPATIALHUB_NEURAL_PLUGIN -u SPATIALHUB_NEURAL_CONFIG -u SteamAppId -u SteamGameId $named HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_DATA_HOME="$tmp/home/.local/share" \
   VK_IMPLICIT_LAYER_PATH="$tmp/layers" ODYSSEYVK=1 ODYSSEYVK_PROFUNDIDAD_SHM="/shn-hold-test-$$" \
-  SPATIALHUB_NEURAL=$neural SPATIALHUB_NEURAL_DUMP_DIR="$tmp" \
+  SPATIALHUB_NEURAL=$neural SPATIALHUB_NEURAL_DUMP_DIR="$tmp" SPATIALHUB_NEURAL_MODEL="$model" \
   SPATIALHUB_NEURAL_DUMP_AT="${HOLD_TEST_DUMP_AT:-1}" \
   "$here/../build/hold_test" --expect "$placement" "$@" &
 pid=$!

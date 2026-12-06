@@ -186,6 +186,7 @@ class Kernels {
     VkDeviceAddress waitBands = 0; uint32_t waitMul = 1, waitGroupRows = 64;   // row-band counters (FFN / projection output), signals per row group, the producer's rows per workgroup
     VkDeviceAddress signal = 0;                                                // counters to increment
     bool chained = false;                                                      // no barrier after this launch
+    Chain() {}   // SpatialHub Neural: GCC and Clang refuse `= Chain()` as a default argument below without it (UPSTREAM.md)
   };
   struct ExpertFfnArgs {
     const Activation* input = nullptr;     // block state, E4 [rows][channels]; also the skip
