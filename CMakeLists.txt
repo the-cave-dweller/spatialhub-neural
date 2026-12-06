@@ -28,10 +28,19 @@ add_library(spatialhub_neural SHARED src/plugin.cpp ${GEN}/test_pass_spv.h)
 target_include_directories(spatialhub_neural PRIVATE include ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_options(spatialhub_neural PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
 set_target_properties(spatialhub_neural PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-target_link_options(spatialhub_neural PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined)
+# the C++ runtime inside is nobody else's business: only shn_plugin_entry is exported
+target_link_options(spatialhub_neural PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--exclude-libs,ALL)
 
-# where SpatialHub's layer looks for it without being told: ~/.local/share/spatialhub/neural (no root needed), or the system's
-install(TARGETS spatialhub_neural LIBRARY DESTINATION lib/spatialhub/neural)
+# The plugin as SpatialHub looks for it (its layout for every plugin; this one's id is «neural»): a folder with the
+# manifest and the module the layer opens. build/plugin is that folder, ready to copy:
+#   ~/.local/share/spatialhub/plugins/neural/    the user's own, no root needed (tools/install-user.sh)
+#   <prefix>/lib/spatialhub/plugins/neural/      the system's (cmake --install)
+set(SHN_PLUGIN_FOLDER ${CMAKE_BINARY_DIR}/plugin)
+configure_file(plugin.conf.in ${SHN_PLUGIN_FOLDER}/plugin.conf @ONLY)
+add_custom_command(TARGET spatialhub_neural POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:spatialhub_neural> ${SHN_PLUGIN_FOLDER}/layer.so
+  VERBATIM)
+install(DIRECTORY ${SHN_PLUGIN_FOLDER}/ DESTINATION lib/spatialhub/plugins/neural USE_SOURCE_PERMISSIONS)
 
 # the hold's own test: a small Vulkan program that does what a game does around a DLSS evaluate (tests/hold_test.cpp)
 option(SHN_BUILD_TESTS "Build the hold test" ON)

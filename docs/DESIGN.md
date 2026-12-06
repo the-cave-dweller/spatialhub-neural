@@ -26,10 +26,28 @@ pass that marks the picture. The network is milestone 2. What is measured and wh
 The layer is small and is meant to stay still: it knows nothing about networks, models or shaders. Everything that will
 change often is on this side.
 
-**Install.** The layer looks for `libspatialhub_neural.so` in, in order: `SPATIALHUB_NEURAL_PLUGIN` (a full path),
-`~/.local/share/spatialhub/neural/`, `/usr/lib/spatialhub/neural/`, `/usr/local/lib/spatialhub/neural/`, and the last
-two again under `/run/host` (where Steam's container shows the system's `/usr`). The user's own folder needs no root
-and is visible inside the container, so it is the default. The library carries its own C++ runtime, as the layer does.
+**Install: SpatialHub's layout for every plugin.** SpatialHub is adopting one layout for all its plugins (its
+architecture audit of 2026-12-06), and this is the first one in it. A plugin is a folder named by its id, here
+`neural`, in one of the plugin roots:
+
+    ~/.local/share/spatialhub/plugins/neural/      the user's own: no root, and visible inside Steam's container
+    /usr/lib/spatialhub/plugins/neural/            the system's (also /usr/local/lib/…, and both under /run/host,
+                                                   where Steam's container shows the system's /usr)
+
+with a manifest and the modules it brings:
+
+    plugin.conf       id = neural · abi = 1 · version = 0.1.0 · layer = layer.so · requires = layer
+    layer.so          the module SpatialHub's Vulkan layer opens
+
+The layer reads `plugin.conf` first and opens nothing unless `id` is `neural` and `abi` is the interface's version.
+**The module's name is `layer.so`**, the family's name for "what the Vulkan layer loads" (next to `panel.so`,
+`viewer.so` in other plugins); `layer =` in the manifest can name another file of the same folder, never a path. The
+build makes that folder ready in `build/plugin/`; `tools/install-user.sh` copies it to the user's root, and
+`cmake --install` to `<prefix>/lib/spatialhub/plugins/neural/`. `SPATIALHUB_NEURAL_PLUGIN=/full/path/module.so` names
+a module outright, without a manifest: for tests. The module carries its own C++ runtime and exports one symbol.
+
+`neural_plugin.h` is also the model for the interfaces of SpatialHub's other plugins: C only, one version constant,
+`struct_size` first in every struct that may grow, and a table of host functions instead of symbols to link.
 
 **On for a game** when both hold: the game's environment has `SPATIALHUB_NEURAL=1`, and the library loads and speaks
 the interface's version. `spatialhub game`, the launcher every SpatialHub launch line already goes through, sets the
@@ -50,7 +68,8 @@ layer alone, the test's frames come out as drawn and the log has no `[neural-plu
 - `create(host, info)` once the device exists: the device, its enabled extensions, the game's Steam id, the settings
   file's path, a folder for dumps. NULL back keeps the plugin out of that device (a game creates several; only NVIDIA
   ones with kernel launches are offered).
-- `configure(text)`: the settings file, whole, at first and whenever it changes. The layer looks once a second.
+- `configure(text)`: the running game's settings lines, at first and whenever the file changes. The layer looks once a
+  second.
 - `record(frame)`: the call that matters. The game's command buffer, the stage, and the frame's images (colour, depth,
   motion vectors, exposure) with format, extent, usage and, when tracked, layout. The plugin records its commands and
   says what it did: nothing, done, done and compute state disturbed.
@@ -322,7 +341,9 @@ other card and the edit comes back one frame late, or the other card presents; S
 
 ## 9. Settings, the menu, the launch rule
 
-`~/.config/spatialhub/neural/<appid>.conf`, or `default.conf` for every other game: lines of `key = value`.
+`~/.config/spatialhub/plugins/neural.conf` (the layout's place for a plugin's settings): lines of `key = value` under
+`[default]`, or before any section, for every game, and under `[<Steam app id>]` for a game's own, which rule over the
+default ones. The layer hands the plugin the lines that hold for the running game, default ones first.
 
 | Key | Values | Read by |
 |---|---|---|
@@ -349,8 +370,9 @@ anticheat; exactly there `NEURAL_FORGE_ENABLE` is taken out of that game's launc
 
 ## 10. Tests and what is measured
 
-`tests/run_hold_test.sh LAYER.so` runs `hold_test` through SpatialHub's real layer with this plugin, in a temporary
-home, with no window: about a second on the card named. It checks pixel values read back from the card, the game's
+`tests/run_hold_test.sh LAYER.so` runs `hold_test` through SpatialHub's real layer with this plugin installed, in a
+temporary home, the way SpatialHub expects it (its folder with the manifest, the settings file with the test's game
+on in a section of its own and every other game off), with no window: about a second on the card named. It checks pixel values read back from the card, the game's
 markers, and that the card ran every hold recorded.
 
 Measured on 2026-12-06 (RTX 4090 and RTX 5080, driver 620.85.02), layer from SpatialHub branch
@@ -363,6 +385,7 @@ Measured on 2026-12-06 (RTX 4090 and RTX 5080, driver 620.85.02), layer from Spa
 | The game binding with descriptor buffers, both cards | Same; markers right. |
 | `placement = before`, `after` | Only that stage; the other picture untouched. |
 | The layer without the plugin; no layer at all | Every frame untouched; no `[neural-plugin]` line. |
+| The plugin found through its manifest, and named outright | Both load; a manifest of another id or interface version, or naming a file outside its folder, is left out (SpatialHub's `tools/test_neural_plugin.cpp`). |
 
 GAME_RESULTS_PLACEHOLDER
 

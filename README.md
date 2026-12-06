@@ -24,19 +24,29 @@ cmake -S . -B build -G Ninja
 ninja -C build
 ```
 
-`build/libspatialhub_neural.so` is the plugin. SpatialHub's layer looks for it in
-`~/.local/share/spatialhub/neural/`, then `/usr/lib/spatialhub/neural/`; `SPATIALHUB_NEURAL_PLUGIN=/full/path` names
-another. It needs a SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for
-now).
+`build/plugin/` is the plugin as SpatialHub looks for it: `plugin.conf` (its manifest) and `layer.so` (the module
+SpatialHub's Vulkan layer opens). Install it for your user, without root:
+
+```sh
+tools/install-user.sh            # copies build/plugin to ~/.local/share/spatialhub/plugins/neural/
+tools/install-user.sh --remove
+```
+
+or system-wide with `cmake --install build --prefix /usr` (to `/usr/lib/spatialhub/plugins/neural/`). It needs a
+SpatialHub whose layer has the hook (`capa/neural_hook.h`: branch `claude/neural-plugin-hook` for now).
 
 ## Try it
 
 With the plugin installed, Efectos › Renderizado neuronal › «Dónde corre» offers «En el juego · SpatialHub». Chosen for
 a game, the next launch of that game through SpatialHub carries it, and Neural Forge stays out of that game. The
-settings are a small text file, `~/.config/spatialhub/neural/<appid>.conf`, read again within a second while the game
-runs:
+settings are a small text file, `~/.config/spatialhub/plugins/neural.conf`, read again within a second while the game
+runs: `[default]` for every game, `[<Steam app id>]` for a game's own.
 
 ```
+[default]
+enabled = 0
+
+[730390]
 enabled = 1
 placement = both        # before | after | both
 strength = 1.0

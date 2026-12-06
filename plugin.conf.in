@@ -1,0 +1,8 @@
+# SpatialHub plugin manifest: what SpatialHub reads before it opens anything of this folder
+# (include/spatialhub/neural_plugin.h says what each line is).
+id = neural
+name = SpatialHub Neural
+version = @PROJECT_VERSION@
+abi = 1
+layer = layer.so
+requires = layer

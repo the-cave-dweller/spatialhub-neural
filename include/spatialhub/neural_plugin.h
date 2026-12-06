@@ -1,5 +1,23 @@
 /* neural_plugin.h — the interface between SpatialHub's Vulkan layer (inside the game) and an optional neural rendering
-   plugin, `libspatialhub_neural.so`. A C ABI, versioned: both sides include this file and neither links the other.
+   plugin. A C ABI, versioned: both sides include this file and neither links the other.
+
+   WHERE THE PLUGIN LIVES (SpatialHub's layout for every plugin; this one's id is «neural»):
+       ~/.local/share/spatialhub/plugins/neural/      the user's own, no root needed; seen inside Steam's container
+       /usr/lib/spatialhub/plugins/neural/            the system's (and /usr/local/lib/…; under /run/host in the container)
+   with, in that folder, a manifest `plugin.conf` of `key = value` lines and the module the layer opens:
+       id = neural           must be this
+       abi = 1               must be SHN_ABI_VERSION: another one is not even opened
+       version = 0.1.0       the plugin's own, for the log
+       layer = layer.so      the module's file in this folder; `layer.so` when the line is missing
+       requires = layer      what it needs of the host, for packages and people; not read here
+   SPATIALHUB_NEURAL_PLUGIN=/full/path/to/module.so names a module directly, without a manifest (for tests).
+
+   ITS SETTINGS: ~/.config/spatialhub/plugins/neural.conf, `key = value` lines under `[default]` (or before any section)
+   and under `[<Steam app id>]` for a game's own, which rule over the default ones. The layer hands the plugin the lines
+   that hold for the running game, default ones first (see `configure`).
+
+   This file is the model for SpatialHub's other plugin interfaces: C only, one version constant, `struct_size` first in
+   every struct that may grow, and a table of host functions instead of symbols to link.
 
    What the layer does for the plugin: it finds the upscaler's evaluate in the game's command buffers (DLSS as CUDA
    kernels, capa/neural_hook.h) and, right before the first kernel that reads the colour input (SHN_STAGE_BEFORE_UPSCALER)
@@ -35,7 +53,9 @@ extern "C" {
 
 #define SHN_ABI_VERSION 1u
 #define SHN_ENTRY_SYMBOL "shn_plugin_entry"
-#define SHN_LIBRARY_NAME "libspatialhub_neural.so"
+#define SHN_PLUGIN_ID "neural"
+#define SHN_MANIFEST_NAME "plugin.conf"
+#define SHN_DEFAULT_MODULE "layer.so"
 
 /* where in the frame the plugin is called; also the bits of the user's choice */
 #define SHN_STAGE_BEFORE_UPSCALER 1u   /* on the upscaler's colour input, render size */
@@ -117,7 +137,7 @@ typedef struct ShnDeviceInfo {
   uint32_t features_added;         /* 1: the request's feature chain went in whole */
   const char *app_id;              /* Steam's, or "" */
   const char *executable;          /* the process's name */
-  const char *config_path;         /* this game's settings file (see `configure`) */
+  const char *config_path;         /* the settings file (see `configure`) */
   const char *state_dir;           /* where the layer keeps its log: dumps go there */
 } ShnDeviceInfo;
 
@@ -132,9 +152,10 @@ typedef struct ShnPlugin {
   void *(*create)(const ShnHost *host, const ShnDeviceInfo *info);
   /* the device is idle and about to be destroyed */
   void (*destroy)(void *self);
-  /* the game's settings file, whole, when it is first read and whenever it changes (looked at once a second):
-     lines of `key = value`. The layer itself reads `enabled` (0, 1) and `placement` (before, after, both);
-     the rest is the plugin's: strength, preset, model_resolution, compare, compare_split, debug... */
+  /* the running game's settings, when the file is first read and whenever it changes (looked at once a second): lines
+     of `key = value`, the default ones first and the game's own after them, so that a later line rules. The layer
+     itself reads `enabled` (0, 1) and `placement` (before, after, both); the rest is the plugin's: strength, preset,
+     model_resolution, compare, compare_split, debug... */
   void (*configure)(void *self, const char *settings);
   /* see the top of this file. Returns SHN_RECORD_* */
   uint32_t (*record)(void *self, const ShnFrame *frame);

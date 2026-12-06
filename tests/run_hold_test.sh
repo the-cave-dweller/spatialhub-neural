@@ -3,16 +3,20 @@
 # a temporary HOME, the layer's manifest in a folder of its own (no other implicit layer is loaded), its shared memory
 # under another name. No window is opened; it runs for about a second on the card named.
 #
-#   tests/run_hold_test.sh LAYER.so [PLUGIN.so] [-- hold_test's options]
+#   tests/run_hold_test.sh LAYER.so [MODULE.so] [-- hold_test's options]
 #
 # LAYER.so is SpatialHub's VkLayer_odysseyvk_capa.so, built from a tree that has capa/neural_hook.h.
+# Without MODULE.so the plugin is installed as SpatialHub expects it, in the temporary home: build/plugin copied to
+# ~/.local/share/spatialhub/plugins/neural, and ~/.config/spatialhub/plugins/neural.conf with the test's «game» (Steam id
+# 4242) on in a section of its own and every other game off. With MODULE.so, that module is named outright and the
+# settings are a file of plain lines: the two shortcuts SPATIALHUB_NEURAL_PLUGIN and SPATIALHUB_NEURAL_CONFIG.
 # Environment: HOLD_TEST_PLACEMENT=before|after|both|none (default both; none: the layer without the plugin) ·
 # HOLD_TEST_KEEP=1 keeps the folder, makes PNGs of the dumps and says where.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 layer=${1:?usage: run_hold_test.sh LAYER.so [PLUGIN.so] [-- options]}
 shift
-plugin=$here/../build/libspatialhub_neural.so
+plugin=
 if [ $# -gt 0 ] && [ "$1" != "--" ]; then plugin=$1; shift; fi
 [ "${1:-}" = "--" ] && shift
 placement=${HOLD_TEST_PLACEMENT:-both}
@@ -35,13 +39,23 @@ cat > "$tmp/layers/layer.json" <<JSON
   }
 }
 JSON
-printf 'enabled = 1\nplacement = %s\ndebug = tint\n' "$placement" > "$tmp/neural.conf"
+if [ -n "$plugin" ]; then
+  printf 'enabled = 1\nplacement = %s\ndebug = tint\n' "$placement" > "$tmp/neural.conf"
+  named="SPATIALHUB_NEURAL_PLUGIN=$plugin SPATIALHUB_NEURAL_CONFIG=$tmp/neural.conf"
+else
+  mkdir -p "$tmp/home/.local/share/spatialhub/plugins" "$tmp/home/.config/spatialhub/plugins"
+  cp -r "$here/../build/plugin" "$tmp/home/.local/share/spatialhub/plugins/neural"
+  printf '[default]\nenabled = 0\nplacement = %s\ndebug = tint\n\n[4242]\nenabled = 1\n\n[1]\nplacement = nowhere\n' "$placement" \
+    > "$tmp/home/.config/spatialhub/plugins/neural.conf"
+  named="SteamAppId=4242"
+fi
 status=0
 neural=1
 [ "$placement" = none ] && neural=0   # the layer alone: every frame must come out as the game drew it
-env -u ODYSSEYVK_DISABLE -u NEURAL_FORGE_ENABLE HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_DATA_HOME="$tmp/home/.local/share" \
+# shellcheck disable=SC2086
+env -u ODYSSEYVK_DISABLE -u NEURAL_FORGE_ENABLE -u SPATIALHUB_NEURAL_PLUGIN -u SPATIALHUB_NEURAL_CONFIG -u SteamAppId -u SteamGameId $named HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_DATA_HOME="$tmp/home/.local/share" \
   VK_IMPLICIT_LAYER_PATH="$tmp/layers" ODYSSEYVK=1 ODYSSEYVK_PROFUNDIDAD_SHM="/shn-hold-test-$$" \
-  SPATIALHUB_NEURAL=$neural SPATIALHUB_NEURAL_PLUGIN="$plugin" SPATIALHUB_NEURAL_CONFIG="$tmp/neural.conf" SPATIALHUB_NEURAL_DUMP_DIR="$tmp" \
+  SPATIALHUB_NEURAL=$neural SPATIALHUB_NEURAL_DUMP_DIR="$tmp" \
   SPATIALHUB_NEURAL_DUMP_AT="${HOLD_TEST_DUMP_AT:-1}" \
   "$here/../build/hold_test" --expect "$placement" "$@" &
 pid=$!
