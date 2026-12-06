@@ -78,7 +78,7 @@ struct Params {
   int32_t size[2];
   int32_t depthSize[2];
   int32_t stage, depthMode, hasMotion, debug;
-  float strength, split, white, pad0;
+  float strength, split, white, side;   /* side: 0 the edit left of the compare line · 1 right of it */
 };
 
 /* what one stage works with at one size: made when a frame of that shape first comes, kept while they keep coming */
@@ -135,6 +135,10 @@ struct Plugin {
   /* settings (configure) */
   bool enabled = true;
   int debug = 1;
+  /* the compare: off, the whole picture is edited; on, only one side of the line at `split` (the left one, unless
+     `compare_side = right`). SpatialHub's panel puts its own preview line here while it is over the game, with the edit
+     on the right: its lines come after the game's own */
+  bool compare = true, editRight = false;
   float split = 0.5f;
   /* what the network will be conditioned with (presets.h): a strength preset, each of its values changeable by its own
      line, and a style. Without a network only the intensity acts, as the test pass's strength */
@@ -456,7 +460,7 @@ std::string trim(const std::string &s) {
 }
 void configure(void *self, const char *text) {
   Plugin *p = (Plugin *)self;
-  p->enabled = true, p->debug = 1, p->split = 0.5f;
+  p->enabled = true, p->debug = 1, p->split = 0.5f, p->compare = true, p->editRight = false;
   const auto preset = [&](int i) {
     const presets::Strength &k = presets::kStrengths[i];
     p->strengthPreset = i, p->intensity = k.intensity, p->localTone = k.localTone, p->localStructure = k.localStructure, p->skinStructure = k.skinStructure;
@@ -481,13 +485,16 @@ void configure(void *self, const char *text) {
     else if (k == "local_structure") p->localStructure = std::min(4.0f, std::max(0.0f, (float)std::atof(v.c_str())));
     else if (k == "skin_structure") p->skinStructure = std::min(4.0f, std::max(-1.0f, (float)std::atof(v.c_str())));
     else if (k == "style" && presets::styleNamed(v) >= 0) p->style = presets::styleNamed(v);
-    else if (k == "compare") p->split = v == "off" ? 1.0f : p->split;
+    else if (k == "compare") p->compare = v != "off";
     else if (k == "compare_split") p->split = std::min(1.0f, std::max(0.0f, (float)std::atof(v.c_str())));
+    else if (k == "compare_side") p->editRight = v == "right";
     else if (k == "debug") p->debug = v == "identity" || v == "off" ? 0 : v == "insets" ? 2 : 1;
   }
-  p->log("settings: %s · test pass %s · compare line at %.2f · for the network: strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin "
+  char line[64] = "compare off";
+  if (p->compare) std::snprintf(line, sizeof line, "compare line at %.2f, the edit %s of it", p->split, p->editRight ? "right" : "left");
+  p->log("settings: %s · test pass %s · %s · for the network: strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin "
          "%.2f), style «%s»",
-         p->enabled ? "on" : "off", p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint", p->split,
+         p->enabled ? "on" : "off", p->debug == 0 ? "identity" : p->debug == 2 ? "tint and insets" : "tint", line,
          presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure, presets::kStyles[p->style].name);
 }
 
@@ -571,7 +578,9 @@ uint32_t record(void *self, const ShnFrame *f) {
   params.size[0] = (int32_t)s.extent.width, params.size[1] = (int32_t)s.extent.height;
   params.depthSize[0] = (int32_t)s.depthExtent.width, params.depthSize[1] = (int32_t)s.depthExtent.height;
   params.stage = (int32_t)f->stage, params.depthMode = s.depthMode, params.hasMotion = s.hasMotion ? 1 : 0, params.debug = p->debug;
-  params.strength = std::min(1.0f, p->intensity), params.split = p->split;
+  params.strength = std::min(1.0f, p->intensity);
+  /* compare off: the line at the right edge with the edit on its left, which is the whole picture */
+  params.split = p->compare ? p->split : 1.0f, params.side = p->compare && p->editRight ? 1.0f : 0.0f;
   params.white = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 2.0f : 1.0f;
   p->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
   sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);

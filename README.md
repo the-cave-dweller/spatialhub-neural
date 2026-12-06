@@ -58,8 +58,9 @@ placement = both        # before | after | both
 preset = reference      # light | moderate | reference | overdrive | remix: Neural Forge's names and numbers
 intensity = 1.0         # 0..2, over the preset's own
 style = default         # default | natural | cinematic
-compare = split         # the edit only left of the line
+compare = split         # the edit only on one side of the line
 compare_split = 0.5
+compare_side = left     # left | right: the side the edit is on
 debug = tint            # tint | insets (adds the held depth and motion vectors) | identity
 ```
 

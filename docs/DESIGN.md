@@ -391,12 +391,26 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `preset` | `light`, `moderate`, `reference`, `overdrive`, `remix` | plugin (below) |
 | `intensity`, `local_tone`, `local_structure`, `skin_structure` | one value of the preset changed on its own | plugin |
 | `style` | `default`, `natural`, `cinematic` | plugin |
-| `compare`, `compare_split` | `off` / `split`, 0..1: the edit only left of the line | plugin |
+| `compare`, `compare_split`, `compare_side` | `off` / `split`, 0..1, `left` / `right`: the edit only on that side of the line | plugin |
 | `debug` | `tint`, `insets`, `identity` | plugin (the test pass) |
 | `model_resolution`, `network` | reserved for milestone 2 | plugin |
 
 Everything but the choice itself reaches a running game within a second. The comparison is drawn in the game's own
 picture, so in 3D both eyes see the same split.
+
+**One line for everything (SpatialHub 2.7.0).** Rodolfo: «el modo de pantalla dividida con los gatillos sirve bien para
+los efectos del programa, pero para Neural Forge o nuestro modelo no funciona». With SpatialHub's panel over the game,
+the viewer paints the game without its shader effects left of the preview's line (the controller's triggers move it)
+and with them to its right. The same line divides this plugin's edit: while it is in sight the panel writes where it
+is to `/tmp/odysseyvk-capa-<uid>/neural-line` (one number, 0..1 of the picture's width), when it moves and once a
+second; the layer looks ten times a second and hands the plugin `compare = split`, `compare_split = <that>` and
+`compare_side = right` AFTER the game's own lines, so they rule. The picture as it was is then left of the line and the
+edit right of it, as the viewer's effects are. A file not written again for 2.5 s (the panel closed, or died) stops
+counting and the game's own compare is back. The settings file is never written for it. `neural_compare_line = no` in
+SpatialHub's `serve.conf` (the tab's «COMPARAR») leaves the line to the shader effects alone.
+Neural Forge cannot follow that line where it holds DLSS's input or output: MEASURED on 6 Dec 2026 in Raji, its
+`compare_mode` 1 and 2 reach its channel and change nothing in either hold (it paints its compare where it pastes its
+edit over the presented frame). The edit on one side of a line inside the hold is this plugin's own.
 
 **Presets and styles: Neural Forge's names and numbers.** Rodolfo wants to compare the two renderers side by side, so
 ours take the same names and the same values. What Neural Forge has was read from its user guide, its
