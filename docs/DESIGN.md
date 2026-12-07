@@ -665,16 +665,16 @@ What it takes:
 
 ## 12. Licences
 
-- **Our code** (this repository outside `third_party/`, and SpatialHub's side): CC BY-NC-SA 4.0, the same as
-  SpatialHub (`LICENSE`). No reason was found for the plugin to differ: it is loaded only by SpatialHub's layer,
+- **Our code** (this repository outside `third_party/`, and SpatialHub's side): PolyForm Noncommercial 1.0.0
+  (from 0.5.7; CC BY-NC-SA 4.0 before), the same as SpatialHub (`LICENSE`). No reason was found for the plugin to differ: it is loaded only by SpatialHub's layer,
   through an interface file both carry.
 - **OpenDLSS-NR**: MIT, under `third_party/OpenDLSS-NR` with its `LICENSE` and `NOTICE` unchanged and
-  `UPSTREAM.md` naming the commit and what was left out. MIT code may be kept inside a CC BY-NC-SA project; its
+  `UPSTREAM.md` naming the commit and what was left out. MIT code may be kept inside a noncommercial-licensed project; its
   notice stays with it.
 - **FoveatedDLSS5** (0.4.0, section 17): MIT. Its foveation's algorithm is ported, none of its code;
   `third_party/FoveatedDLSS5/NOTICE.md` keeps its notice and says what came from it.
 - **Neural Forge**: AGPL-3.0-or-later. Read for understanding only. No code, shader, table or file format of it is
-  here. Its AGPL layer could not be combined with CC BY-NC-SA code in one library, which is one reason this is a
+  here. Its AGPL layer could not be combined with code under our license in one library, which is one reason this is a
   separate implementation and not a fork.
 - **NVIDIA's weights** are not part of this project. Nothing ships, downloads or extracts them; the user points the
   plugin at a model directory made from their own files. NVIDIA's licences (RTX SDKs License §1(c), §4; NGX EULA

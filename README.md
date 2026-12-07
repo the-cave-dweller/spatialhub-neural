@@ -431,7 +431,7 @@ the same interface files. The design, with what is measured and what isn't teste
 
 | Part | Licence |
 |---|---|
-| This project's own code | [CC BY-NC-SA 4.0](LICENSE), like SpatialHub |
+| This project's own code | [PolyForm Noncommercial 1.0.0](LICENSE) (free for noncommercial use; the author keeps commercial use, so ask first), like SpatialHub. Versions before 0.5.7 stay under CC BY-NC-SA 4.0. See [LICENSES/README](LICENSES/README) |
 | [OpenDLSS-NR](third_party/OpenDLSS-NR), the network's code, in `third_party/` | MIT, Copyright (c) 2026 maan. Its `LICENSE` and `NOTICE` are unchanged; the one changed line is listed in `UPSTREAM.md` |
 | The foveation algorithm, ported from [FoveatedDLSS5](https://github.com/maximedgoulet/FoveatedDLSS5) | MIT, Copyright (c) 2025 Carlos Lopez Jr. No code was copied; its notice is kept in [third_party/FoveatedDLSS5/NOTICE.md](third_party/FoveatedDLSS5/NOTICE.md) and in the release package |
 | NVIDIA's weights | **Not part of this project.** See the warning under [Models](#models) |
