@@ -15,7 +15,8 @@ written except where marked. Since 0.3.0 the plugin has a second module, `viewer
 SpatialHub's viewer on the finished frame: the desktop, videos and any game. Section 14 is that. Also in 0.3.0: the
 edit cache, models of the user's own and what each costs against Neural Forge (section 16, docs/MODELS.md). Since
 0.4.0, foveation: the network whole where the viewer looks and lighter towards the sides, steered by the head or by what
-moves (section 17).
+moves (section 17). Since 0.5.0, the network on the other card: the round trip, the other card showing the frame, and an
+automatic choice between them (section 20).
 
 ## 1. The two halves
 
@@ -1817,3 +1818,165 @@ second on `area` and on `whole`): held and edited, no failures. Not measured: Ra
 The RTX 4090 at the same time drove Rodolfo's Full 3D session at about 90 % of its time, so its figures are the session's
 as much as ours: three passes before 23.6 and 48.6 ms a frame in two rounds, after 67.8 and 68.9, all whole 153.8 and
 181.8 (`runs/G1-*`, `runs/G2-*`). Read them as an order (area < whole), not as costs.
+
+
+## 20. Plugin 0.5.0: the network on the other card (6 Dec 2026)
+
+Milestone 5 of section 11, built. Rodolfo wants it the way Neural Forge offloads, with its four choices, and tuned for the
+PCIe x8 link his second card will have. Everything here was measured on the development machine on 6 Dec 2026: RTX 4090 on
+PCIe 4.0 x16 (the game's card, which also ran Rodolfo's Full 3D session on the Odyssey the whole time), RTX 5080 on PCIe 4.0
+x4 (its card can do 5.0 x16, its slot gives 4.0 x4), driver 620.85.02. Evidence in `/var/tmp/spatialhub-offload/` there
+(`bench-1.txt`, `runs/`, `panel/`). Code: `src/offload.h` (modes, arithmetic, Automatic), `src/remote.{h,cpp}` (the other
+card), `shaders/nr_choose.comp`, `nr_fetch.comp`, `nr_send.comp`, `nr_cache.comp` with `SHN_OFFLOAD`, `nr_pre.comp` and
+`nr_blend.comp` with `SHN_REMOTE`, `tests/offload_bench.cpp`.
+
+### 20.1 The links, measured (`tests/offload_bench`)
+
+**No way across but the computer's memory.** `nvidia-smi topo -p2p r` and `w`: NS (not supported) both ways. Vulkan: three
+device groups of one card each. A dma-buf exported from the RTX 4090's own memory is refused by the RTX 5080 (no memory type
+takes it). So, as section 11 had it, a crossing is a write into pages of the computer's memory over one card's link and a
+read from them over the other's. Those pages are imported into both devices with `VK_EXT_external_memory_host` (no copy on
+the host) and copied with `vkCmdCopyBuffer`, timed by each card's own timestamps:
+
+| Card, link | 4 to 25 MB, device → host | host → device | 33 MB | 66 MB |
+|---|---|---|---|---|
+| RTX 4090, 4.0 x16 | 26.3 GB/s (83 % of 31.5) | 26.4 to 26.8 | 21.0 / 23.6 | 20.7 / 16.8 |
+| RTX 5080, 4.0 x4 | 6.8 GB/s (86 % of 7.9) | 6.4 (81 %) | 6.8 / 6.4 | 6.8 / 6.4 |
+
+Both at once, as the round trip has them (33 MB each): the 4090 writing at 23.3 GB/s while the 5080 reads at 6.4, and the
+other way 23.8 and 6.8: the two links do not slow each other. The 4090's larger copies were slower with its Full 3D session
+on. `offload.h` takes 84 % down and 81 % up of PCIe's raw rate for a link not yet timed; once a card's copies run, their own
+rate replaces it.
+
+**x8, EMULATED (computed from these rates, not measured: no x8 slot here).** At the measured shares: PCIe 4.0 x8 is 13.2 GB/s
+down and 12.8 up; 5.0 x8 (the RTX 5080 on a 5.0 board) 26.5 and 25.5. The RTX 4090 is a 4.0 card: on x8 it halves.
+
+### 20.2 What crosses, and the pipeline
+
+The design of section 11 held, with one change: the history moved to the card that shows the frame, so the other card holds
+no state at all.
+
+- **Out, 12 bytes a pixel of the network's field** (`nr_send.comp`): the display proxy, three halves, exactly what the
+  network's lanes 4 to 6 are made from; and the previous answer carried to this frame (three halves; its red below zero when
+  there is none), which is lanes 7 to 9 and the blend's history. Never the picture: the field is the network's own size
+  (`model_resolution`, and with foveation the squeezed grid, about a third of the pixels at the medium size).
+- **Back, 4 bytes a pixel** (`packEdit`): the answer minus the proxy, -1..1, 11/11/10 bits (steps of 0.001 and 0.002 of the
+  code range, a quarter of an 8-bit step and less).
+- **The ring** (`remote.h`): four slots of each, in pages both devices import, each slot with a head. The card that shows the
+  frame writes a slot's `begin` = the hold's number, its input, then `end`; the other card takes the newest slot whose two
+  numbers agree and checks `begin` again after copying it (written over meanwhile: «torn», dropped; none seen). Answers carry
+  the hold they answer, written last.
+- **On the card that shows the frame, every hold** (all in the game's command buffer, nothing waits): `nr_choose` (one
+  invocation decides which answer lands: the newest of an earlier hold of this size, at most `offload_lag` = 2 holds old,
+  not landed yet), `nr_fetch` (it lands: its edit on the proxy this card kept from that hold), the carry (`nr_cache` with
+  `SHN_OFFLOAD`: from the landed answer, or from the last hold's carried one, along this frame's motion vectors, with the
+  edit cache's own test fading what moved), `nr_post` as always, and the send. The send writes into a buffer of the card's
+  own and a copy takes it into the ring: written from a shader straight into the computer's memory it crossed at 0.3 GB/s
+  (79 ms a hold at 1920x1080), the copy at the link's rate. The send goes after the barrier the upscaler waits on.
+- **On the other card** (`remote.cpp`): a device of the module's own, made through NVIDIA's driver directly
+  (`vk_icdGetInstanceProcAddr` of the `libGLX_nvidia.so.0` the game's loader already has; the loader is the fallback), so
+  no layer of the game's (SpatialHub's, gamescope's, Neural Forge's, an overlay) wraps it; made on a thread of its own the
+  first time a mode may want it. A transfer queue copies an input in while the compute queue runs the network on the one
+  before (two buffers each, timeline semaphores between the queues); `nr_pre` and `nr_blend` with `SHN_REMOTE` read what
+  came instead of the picture, and the edit goes back with the hold's number last. The worker polls the ring's heads every
+  0.12 ms when idle. The game's command buffer cannot signal a semaphore of ours (its submits are the game's), so the heads
+  are the signal.
+- **One device at a time** (`nr_host.h`): the network is on the game's card or on the other, never both. A move retires the
+  game's card's network until every hold that used it has run, then starts the other card's (the model reads in 0.08 s
+  from its cache; a few frames go untouched); back, the other card's stops idle first.
+
+What the round trip does not carry: a second or third pass, the compare line's second model, faces' tiles (the field is
+the first pass's grid). Forced, it says why and stays on the game's card; Automatic never offers it then.
+
+### 20.3 Measured: the hold test (`tests/run_hold_test.sh`, SpatialHub's layer, network mode)
+
+`hold_test` runs at about six frames a second here (it checks every frame), so only the per-hold costs mean something; its
+4K round trip landed nothing, because its frames are further apart than the plugin's continuity rule (0.25 s).
+
+| Field 1920x1080 | the network | the game's card's hold |
+|---|---|---|
+| on the RTX 4090 (Full 3D on it too) | 15.8 ms | 15.8 ms |
+| on the RTX 5080 | 7.4 ms | 7.5 ms |
+| round trip, game on the 4090 | 7.3 to 8.4 ms on the 5080 | 0.6 landing and carry + 1.6 send; answers in 13.1 to 14.5 ms, 100 % landed one hold late |
+| 3840x2160: on the 4090 / on the 5080 / round trip | 38.9 / 25.3 / 24.5 ms | 39.1 / 25.3 / 0.5 + 7.0 ms; answers in 47 ms (in 16.8, out 5.0) |
+
+### 20.4 Measured: Raji (in-game, the hold before and after DLSS)
+
+Raji: An Ancient Epic, `GE-Proton11-12-NeuralForge`, gamescope, DLSS 1920x1080 → 3840x2160, the title screen; the RTX 4090
+also driving the Full 3D session. Each line the plugin's own status, a few seconds after the change (`runs/raji-*.txt`).
+
+| | frames a second | network | the 4090's part | answers | landed |
+|---|---|---|---|---|---|
+| no model | 80.3 | | | | |
+| 1920x1080 field (before DLSS), the game's card | 47.8 | 9.2 ms on the 4090 | 9.8 ms | | |
+| the same, round trip | **67.6** | 6.7 ms on the 5080 | 0.9 + 1.8 ms | in 4.3, out 1.5; 13.2 ms after the send | 87 %: 13 % one hold late, 73 % two |
+| the same, Automatic | **67.4** | | | | kept the round trip: «69.4 frames a second against 47.3» |
+| 3840x2160 field (after DLSS), the game's card | 25.1 | 27.7 ms | 28.3 ms | | |
+| the same, round trip | 50.8 | 24.0 ms on the 5080 | 0.9 + 6.1 ms | in 16.1, out 5.5; 60 ms | **0 %**: always over two holds late, so nothing was edited |
+
+Automatic's estimate for the 1080p field before it tried (`offload_estimate`): 24.9 MB out, 8.3 back, 1.6 ms on the game's
+card, answers in 13.1 ms; measured 13.4. Added latency: the frame is never shown later; the EDIT on it is one or two frames
+old (13 to 27 ms at these rates), carried along the motion. At 4K through an x4 link the answers cannot come back in time:
+Automatic's rule (answers within two holds, under 70 % of either link) refuses it there. The 4K Automatic run itself could not
+be read: with the Full 3D session, Raji and a 4K field the RTX 4090's 24 GB were full and the game slowed to a crawl.
+
+**At x8 (EMULATED from 20.1, `offload::estimate`):** the 1080p field costs the RTX 4090 about 2.9 ms instead of 1.6 (its link
+halves) and comes back in about 11 ms instead of 13 (the 5080's doubles); at 60 frames a second it lands one hold late. A 4K
+field (99.5 MB out, 33 back): the 4090's part 11.3 ms, answers in about 42 ms with the 5080 at 4.0 x8 and 37 ms at 5.0 x8:
+three holds at 60, so 4K stays on the game's card, or goes to «la muestra ella». What fits at x8, both cards on 4.0 x8, with
+the network's time on the RTX 5080 (6.7 and 24 ms measured at 1080p and 4K; 11.5 and 19 ms estimated in between), the rule
+being answers within two holds and under 70 % of the busier link:
+
+| Field | out + back | 4090's part | answers | 60 fps | 120 fps |
+|---|---|---|---|---|---|
+| 1920x1080 | 24.9 + 8.3 MB | 2.9 ms | 11 ms | fits (1 hold, 16 % of a link) | fits (2 holds, 31 %) |
+| 2560x1440 | 44.2 + 14.7 MB | 5.1 ms | 20 ms | fits (2 holds, 28 %) | no (3 holds) |
+| 5120x1440 (the Odyssey's ultrawide, native) | 88.5 + 29.5 MB | 10.1 ms | 35 ms | no (3 holds) | no |
+| 3840x2160 | 99.5 + 33.2 MB | 11.3 ms | 42 ms (37 at 5.0 x8) | no (3 holds) | no |
+
+So at x8 the round trip is for network fields up to about 1440p at 60 and 1080p at 120 (DLSS inputs, or a smaller
+`model_resolution`), and for larger ones with foveation (about a third of the pixels).
+
+### 20.5 Automatic, and when it picks what
+
+- **The game drawn on one card and shown by the other** («Tarjeta de render»; SpatialHub's launcher names the monitor's card
+  in `SPATIALHUB_DISPLAY_PCI`, only where its viewer has this plugin's module): «la muestra ella» at once. The game's hold
+  stands aside (`offload_now = second`) and SpatialHub's viewer on that card runs the network on the finished frame with the
+  game's own look (its `neural_stage.cpp`): the frame crosses to that card anyway, and nothing comes back.
+- **Otherwise:** the game's card first, for three seconds and 30 timed holds; then `offload::decide`: another card that can
+  (an RTX 40 or newer), motion vectors, one pass, no compare line, answers within `offload_lag` holds at the game's frame
+  rate, under 70 % of either link, and the game's card saving at least 1 ms and a quarter of the network's time. Then a trial
+  of the round trip: kept unless the frames a second fall more than 3 % below the game's card's or under half the holds get
+  an answer. Decided again when the render size or the settings change. In Raji: 1080p field, the round trip; 4K field
+  through x4, the game's card.
+
+### 20.6 The viewer's module
+
+In the viewer the question is which card runs the network when the viewer runs on one card and the capture comes from the
+other. The capture crosses to the viewer's card in any case (two NVIDIA cards share no image: through the computer's memory,
+33 MB at 4K: 6.4 ms with the 5080 on x4, about 5.1 ms with both on 4.0 x8 and 3.8 with the 5080 on 5.0 x8; 14.7 MB at 1440p:
+2.9, 2.3 ms), so the network runs where the viewer is: «la muestra ella» is the viewer on the second card (the monitor hangs
+from it, or ShaderBeam's offload opens the viewer there). Measured with `viewer_test`, 40 frames, the network at the full
+picture: 1920x1080 8.5 ms on the RTX 4090 (Full 3D on it) and 6.6 on the RTX 5080; 3840x2160 28.8 and 20.7 ms. NOT BUILT: a
+round trip from the viewer to the other card (the viewer's device sending to a remote one); `remote.cpp` is compiled into
+`viewer.so` for it, unused.
+
+### 20.7 Settings and status
+
+`offload = auto | game | roundtrip | second` (Automatic when absent), `offload_card = <PCI address>` (the first other NVIDIA
+card when absent), `offload_lag = 1..3` (2). SpatialHub writes `offload` per monitor in `[default@KEY]` (Ajustes › Offload)
+and per game in `[<appid>@KEY]` (the game's page). The status file adds `offload`, `offload_now` (game, roundtrip, second,
+opening, moving), `offload_reason`, `offload_auto` (measuring, trying, kept-game, kept-other), the cards and their PCI
+addresses, `offload_links` (each card's generation, lanes, bytes a second down and up, measured or not), `offload_estimate`,
+`offload_measured` (the landing and carry, the send, the other card's in, network and out, the answers' time),
+`offload_answers` and `offload_landed` (the share that landed, and per mille by age).
+
+### 20.8 Not done
+
+- A live test of «la muestra ella» with a game drawn on one card and shown by the other: the installed SpatialHub (2.7.19)
+  has no viewer hand-over, and moving Raji to the other card needs its Steam line rewritten with Steam closed. The hand-over
+  is built in SpatialHub's branch `claude/neural-offload` and not run against a game.
+- The round trip from the viewer's module; several passes and the compare line on the other card; the faces' tiles.
+- Pipelining deeper than one input copied while one runs: at 1080p the other card's in + network + out is 12.5 ms, so it
+  keeps up to about 80 frames a second; beyond, it answers every other hold.
+- Measured at x8: no x8 slot here. The figures above are computed from the measured rates.

@@ -54,6 +54,8 @@
 #include "fovea.h"                  /* (0.4.0) foveation steered by the head */
 #include "passes.h"                 /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
+#include "offload.h"   /* (0.5.0) the network on the other card */
+#include "remote.h"
 #include "nr_blend_viewer_spv.h"   /* generated from shaders/nr_blend.comp with SHN_VIEWER */
 #include "nr_blend_cache_viewer_spv.h"   /* the same with SHN_CACHE */
 #include "nr_cache_viewer_spv.h"   /* generated from shaders/nr_cache.comp with SHN_VIEWER */
@@ -122,6 +124,7 @@ struct Params {
   uint32_t cacheSlot;
   float cropLo, cropSpan;                 /* (0.4.2) the compare's crop of the grid (src/compare.h); 0 and 1: all of it */
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
+  remote::Params remote;                  /* (0.5.0) the offload to the other card (src/remote.h) */
 };
 
 enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };

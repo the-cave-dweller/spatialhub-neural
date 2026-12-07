@@ -1,0 +1,27 @@
+#version 460
+/* nr_fetch.comp — (0.5.0) the offload, on the card that shows the frame: the other card's answer lands. When
+   nr_choose.comp found one, its edit (one word a pixel, in the computer's memory) goes on the proxy this card kept from that
+   hold, and the two become the history and the proxy the carry reads now (nr_cache.comp with SHN_OFFLOAD): the edit is
+   then carried to this frame along its motion, as the edit cache carries its own. When none landed it does nothing, and the
+   carry goes on from the last hold's. */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#define SHN_OFFLOAD 1
+#include "nr_frame.glsl"
+layout(std430, set = 0, binding = 15) readonly buffer Ring { uint ring[]; };
+layout(std430, set = 0, binding = 17) readonly buffer Proxies { uint proxies[]; };   /* per ring slot, two words a pixel */
+layout(set = 0, binding = 18, rgba16f) uniform writeonly image2D uHistoryLanded;
+layout(set = 0, binding = 19, rgba16f) uniform writeonly image2D uProxyLanded;
+
+void main() {
+  if (st.fresh == 0u) return;
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= int(p.validWidth) || q.y >= int(p.validHeight)) return;
+  uint idx = uint(q.y) * p.validWidth + uint(q.x);
+  uint pa = st.landedSlot * p.remoteProxyStride + idx * 2u;
+  vec3 proxy = vec3(unpackHalf2x16(proxies[pa]), unpackHalf2x16(proxies[pa + 1u]).x);
+  vec3 edit = unpackEdit(ring[p.remoteResult + st.landedSlot * p.remoteResultStride + idx]);
+  vec3 answer = clamp(proxy + edit, vec3(0.0), vec3(1.0));
+  imageStore(uHistoryLanded, q, vec4(truncateHalf(answer.r), truncateHalf(answer.g), truncateHalf(answer.b), 1.0));
+  imageStore(uProxyLanded, q, vec4(proxy, 1.0));
+}

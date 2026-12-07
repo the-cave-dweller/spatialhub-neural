@@ -37,6 +37,14 @@ shn_shader(nr_cache shaders/nr_cache.comp kNrCacheSpv)
 shn_shader(nr_blend_cache shaders/nr_blend.comp kNrBlendCacheSpv -DSHN_CACHE=1)
 # (0.4.0) where the picture moves, for the foveation without a head (src/fovea.h)
 shn_shader(fov_saliency shaders/fov_saliency.comp kFovSaliencySpv)
+# (0.5.0) the offload to the other card (src/remote.h): on the card that shows the frame, which answer lands, its landing, the
+# carry and what is sent; on the other card, the two passes around the network with what was sent instead of the picture
+shn_shader(nr_choose shaders/nr_choose.comp kNrChooseSpv)
+shn_shader(nr_fetch shaders/nr_fetch.comp kNrFetchSpv)
+shn_shader(nr_send shaders/nr_send.comp kNrSendSpv)
+shn_shader(nr_cache_offload shaders/nr_cache.comp kNrCacheOffloadSpv -DSHN_OFFLOAD=1)
+shn_shader(nr_pre_remote shaders/nr_pre.comp kNrPreRemoteSpv -DSHN_REMOTE=1)
+shn_shader(nr_blend_remote shaders/nr_blend.comp kNrBlendRemoteSpv -DSHN_REMOTE=1)
 # the same three passes for the viewer's module: a captured frame instead of a game's (SHN_VIEWER in shaders/nr_frame.glsl)
 function(shn_viewer_shader name source symbol)
   add_custom_command(
@@ -52,6 +60,12 @@ shn_viewer_shader(nr_post_viewer shaders/nr_post.comp kNrPostViewerSpv)
 shn_viewer_shader(nr_cache_viewer shaders/nr_cache.comp kNrCacheViewerSpv)
 shn_viewer_shader(nr_blend_cache_viewer shaders/nr_blend.comp kNrBlendCacheViewerSpv -DSHN_CACHE=1)
 shn_viewer_shader(fov_saliency_viewer shaders/fov_saliency.comp kFovSaliencyViewerSpv)
+shn_viewer_shader(nr_send_viewer shaders/nr_send.comp kNrSendViewerSpv)
+shn_viewer_shader(nr_cache_offload_viewer shaders/nr_cache.comp kNrCacheOffloadViewerSpv -DSHN_OFFLOAD=1)
+shn_viewer_shader(nr_pre_remote_viewer shaders/nr_pre.comp kNrPreRemoteViewerSpv -DSHN_REMOTE=1)
+shn_viewer_shader(nr_blend_remote_viewer shaders/nr_blend.comp kNrBlendRemoteViewerSpv -DSHN_REMOTE=1)
+shn_viewer_shader(nr_choose_viewer shaders/nr_choose.comp kNrChooseViewerSpv)
+shn_viewer_shader(nr_fetch_viewer shaders/nr_fetch.comp kNrFetchViewerSpv)
 
 # The network: third_party/OpenDLSS-NR's sources as they are (its graph, kernels' wrappers, model loading and the SiLU
 # table of its CPU reference), compiled against src/nr/volk.h, with src/nr/nr_host.cpp as their Vulkan host in place of
@@ -59,9 +73,11 @@ shn_viewer_shader(fov_saliency_viewer shaders/fov_saliency.comp kFovSaliencyView
 set(NR ${CMAKE_SOURCE_DIR}/third_party/OpenDLSS-NR)
 set(NR_SOURCES ${NR}/src/kernels.cpp ${NR}/src/nr_graph.cpp ${NR}/src/nr_model.cpp ${NR}/src/reference.cpp)
 set_source_files_properties(${NR_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
-add_library(spatialhub_neural SHARED src/plugin.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
+add_library(spatialhub_neural SHARED src/plugin.cpp src/remote.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
             ${GEN}/test_pass_spv.h ${GEN}/nr_pre_spv.h ${GEN}/nr_blend_spv.h ${GEN}/nr_post_spv.h
-            ${GEN}/nr_cache_spv.h ${GEN}/nr_blend_cache_spv.h ${GEN}/fov_saliency_spv.h)
+            ${GEN}/nr_cache_spv.h ${GEN}/nr_blend_cache_spv.h ${GEN}/fov_saliency_spv.h
+            ${GEN}/nr_choose_spv.h ${GEN}/nr_fetch_spv.h ${GEN}/nr_send_spv.h ${GEN}/nr_cache_offload_spv.h
+            ${GEN}/nr_pre_remote_spv.h ${GEN}/nr_blend_remote_spv.h)
 # src/nr first: <volk.h> must be ours
 target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
@@ -75,9 +91,11 @@ set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURC
 
 # The viewer's module: the same network sources and the same host under them (src/nr/nr_host.h says why one host serves
 # both), with src/viewer.cpp in place of src/plugin.cpp. Its own copy of everything: the two modules never share a process.
-add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
+add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/remote.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
             ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h
-            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h ${GEN}/fov_saliency_viewer_spv.h)
+            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h ${GEN}/fov_saliency_viewer_spv.h
+            ${GEN}/nr_send_viewer_spv.h ${GEN}/nr_cache_offload_viewer_spv.h ${GEN}/nr_pre_remote_viewer_spv.h
+            ${GEN}/nr_blend_remote_viewer_spv.h ${GEN}/nr_choose_viewer_spv.h ${GEN}/nr_fetch_viewer_spv.h)
 target_include_directories(spatialhub_neural_viewer PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
 target_compile_definitions(spatialhub_neural_viewer PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
 target_compile_options(spatialhub_neural_viewer PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
@@ -160,6 +178,10 @@ if(SHN_BUILD_TESTS)
   target_include_directories(viewer_test PRIVATE include ${Vulkan_INCLUDE_DIRS})
   target_compile_definitions(viewer_test PRIVATE VK_ENABLE_BETA_EXTENSIONS)
   target_link_libraries(viewer_test PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+  # (0.5.0) what each card's link really carries, for the offload (tests/offload_bench.cpp; docs/DESIGN.md, section 20)
+  add_executable(offload_bench tests/offload_bench.cpp)
+  target_include_directories(offload_bench PRIVATE ${Vulkan_INCLUDE_DIRS})
+  target_link_libraries(offload_bench PRIVATE Vulkan::Vulkan Threads::Threads)
   # (0.4.3) extract.so as SpatialHub calls it, by dlopen (tests/run_extract_test.sh runs it; no GPU)
   add_executable(extract_test tests/extract_test.cpp)
   target_include_directories(extract_test PRIVATE include)

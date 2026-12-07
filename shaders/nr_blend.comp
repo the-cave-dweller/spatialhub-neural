@@ -14,29 +14,38 @@ layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D uHistoryNext;
 /* with the edit cache on (nr_cache.comp): the proxy this answer was made on, for the next frame to carry the edit from */
 layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
 #endif
+#ifdef SHN_REMOTE
+/* (0.5.0) on the other card: the answer goes back as its edit on the proxy, one word a pixel (packEdit) */
+layout(std430, set = 0, binding = 15) writeonly buffer Back { uint back[]; };
+#endif
 
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
   if (q.x >= int(p.validWidth) || q.y >= int(p.validHeight)) return;
-  vec3 proxyCode = proxyOf(sceneAt(q));
+  vec3 proxyCode = proxyAtField(q);
   uint at = (uint(q.y) * p.fullWidth + uint(q.x)) * 4u;
   vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
   vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
-  vec2 was = previousUv(q);
+  vec3 before;
+  bool hasBefore = historyAtField(q, before);
 #ifdef SHN_VIEWER
   /* an answer that is not a finite number (FP8 out of range) is no answer: the proxy, and no history that would carry it on */
   bool finite = !any(isnan(h)) && !any(isinf(h)) && !isnan(head[at + 3u]) && !isinf(head[at + 3u]);
   if (!finite) neural = proxyCode;
-  if (finite && hasHistory(was)) {
+  if (finite && hasBefore) {
 #else
-  if (hasHistory(was)) {
+  if (hasBefore) {
 #endif
     float scale = clamp(p.blendScale, 0.0, 1.0);
     float weight = clamp((1.0 / (1.0 + exp2(head[at + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
-    neural = fma(vec3(weight), historySample(was) - neural, neural);
+    neural = fma(vec3(weight), before - neural, neural);
   }
   /* kept on the half grid by truncation, as the network's own runtime keeps it: the next frame's lanes depend on it */
+#ifdef SHN_REMOTE
+  back[uint(q.y) * p.validWidth + uint(q.x)] = packEdit(vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b)) - proxyCode);
+#else
   imageStore(uHistoryNext, q, vec4(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b), 1.0));
+#endif
 #ifdef SHN_CACHE
   imageStore(uProxyNext, q, vec4(proxyCode, 1.0));
 #endif

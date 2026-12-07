@@ -78,8 +78,67 @@ layout(set = 0, binding = 2, std140) uniform Params {
   float face0Rx, face0Ry, face0Rw, face0Rh, face0Bx, face0By, face0Bw, face0Bh, face0Alpha, face0PrevOn, face0Px, face0Py, face0Pw, face0Ph;
   float face1Rx, face1Ry, face1Rw, face1Rh, face1Bx, face1By, face1Bw, face1Bh, face1Alpha, face1PrevOn, face1Px, face1Py, face1Pw, face1Ph;
   float face2Rx, face2Ry, face2Rw, face2Rh, face2Bx, face2By, face2Bw, face2Bh, face2Alpha, face2PrevOn, face2Px, face2Py, face2Pw, face2Ph;
+  /* (0.5.0) the offload to the other card (src/remote.h, docs/DESIGN.md section 20). All in 32-bit words of the shared ring:
+     this hold's number and its slot, how many holds old an answer may be when it is put on, the ring's slots, where the
+     inputs and the answers start and how far apart their slots are, where the answers' heads are, and the stride of the
+     proxies kept on this card for the answers to land on */
+  uint remoteSeq;
+  uint remoteSlot;
+  uint remoteLag;
+  uint remoteRing;
+  uint remoteInput;
+  uint remoteInputStride;
+  uint remoteResult;
+  uint remoteResultStride;
+  uint remoteResultHeads;
+  uint remoteProxyStride;
+  uint remotePad0;
+  uint remotePad1;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
+#ifdef SHN_OFFLOAD
+/* (0.5.0) the offload's choice for this hold (shaders/nr_choose.comp writes it, on the card that shows the frame): whether an
+   answer of the other card lands now, and the warp and the history the carried edit is read with. Host-visible: the module
+   reads its counts once a second */
+layout(std430, set = 0, binding = 16) buffer OffloadState {
+  uint applied;        /* the newest hold whose answer has landed */
+  uint fresh;          /* 1: an answer lands in this hold */
+  uint landedSeq;      /* which hold's */
+  uint landedSlot;
+  uint prevOn;         /* the warp the history read now was written with (the landed answer's hold's, or the last hold's) */
+  float prev[8];
+  uint historyValid;
+  uint lagCounts[6];   /* holds by the age of what landed: 0 none, 1..4 holds old, 5 older (not used) */
+  uint pad[2];
+  float zones[8 * 9];  /* per ring slot: that hold's warp (on, cx, cy, ax, ay, tx, ty, bx, by) */
+} st;
+#define FOV_PREV_ON st.prevOn
+#define FOV_PREV_CX st.prev[0]
+#define FOV_PREV_CY st.prev[1]
+#define FOV_PREV_AX st.prev[2]
+#define FOV_PREV_AY st.prev[3]
+#define FOV_PREV_TX st.prev[4]
+#define FOV_PREV_TY st.prev[5]
+#define FOV_PREV_BX st.prev[6]
+#define FOV_PREV_BY st.prev[7]
+#define HISTORY_VALID st.historyValid
+#else
+#define FOV_PREV_ON p.fovPrevOn
+#define FOV_PREV_CX p.fovPrevCx
+#define FOV_PREV_CY p.fovPrevCy
+#define FOV_PREV_AX p.fovPrevAx
+#define FOV_PREV_AY p.fovPrevAy
+#define FOV_PREV_TX p.fovPrevTx
+#define FOV_PREV_TY p.fovPrevTy
+#define FOV_PREV_BX p.fovPrevBx
+#define FOV_PREV_BY p.fovPrevBy
+#define HISTORY_VALID p.historyValid
+#endif
+#ifdef SHN_REMOTE
+/* (0.5.0) on the OTHER card: what the card that shows the frame sent, three words a pixel of the network's field
+   (shaders/nr_send.comp): the display proxy as halves, and the previous answer carried to here (its red below zero: none) */
+layout(std430, set = 0, binding = 14) readonly buffer Sent { uint sent[]; };
+#endif
 layout(set = 0, binding = 6) uniform sampler2D uColorLinear;    /* the same image through a linear sampler */
 layout(set = 0, binding = 7) uniform sampler2D uHistory;        /* the network's answers kept from frame to frame, at its own size (linear) */
 #ifdef SHN_VIEWER
@@ -201,10 +260,10 @@ vec2 pictureToGrid(vec2 s) {
    (where the network did not run then) it falls outside 0..1, and hasHistory says no */
 vec2 pictureToPreviousGrid(vec2 s) {
   /* (0.4.2) the crop the history was written with is this frame's (a crop that moves starts its history again) */
-  if (p.fovPrevOn == 0u) return vec2(wholeToCrop(s.x), s.y);
-  vec2 g = vec2(fovToGrid(s.x, p.fovPrevCx, p.fovPrevAx, p.fovPrevTx, p.fovPrevBx, p.fovRatio),
-                fovToGrid(s.y, p.fovPrevCy, p.fovPrevAy, p.fovPrevTy, p.fovPrevBy, p.fovRatio));
-  if (abs(s.x - p.fovPrevCx) > p.fovPrevBx || abs(s.y - p.fovPrevCy) > p.fovPrevBy) return vec2(-1.0);
+  if (FOV_PREV_ON == 0u) return vec2(wholeToCrop(s.x), s.y);
+  vec2 g = vec2(fovToGrid(s.x, FOV_PREV_CX, FOV_PREV_AX, FOV_PREV_TX, FOV_PREV_BX, p.fovRatio),
+                fovToGrid(s.y, FOV_PREV_CY, FOV_PREV_AY, FOV_PREV_TY, FOV_PREV_BY, p.fovRatio));
+  if (abs(s.x - FOV_PREV_CX) > FOV_PREV_BX || abs(s.y - FOV_PREV_CY) > FOV_PREV_BY) return vec2(-1.0);
   return vec2(wholeToCrop(g.x), g.y);
 }
 /* how much of the network's edit a pixel of the picture keeps: 1 in the full zone, then down to 0 at the contour's outer edge
@@ -318,7 +377,7 @@ vec2 previousUv(ivec2 q) {
   if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);
   return pictureToPreviousField(uv + stored * vec2(p.motionScaleX, p.motionScaleY), r);
 }
-bool hasHistory(vec2 uv) { return p.historyValid != 0u && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
+bool hasHistory(vec2 uv) { return HISTORY_VALID != 0u && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
 /* five-tap Catmull-Rom (the four axis taps and the centre, with the bilinear-weight trick): a box or bilinear filter here
    softens the picture frame over frame, because the history goes back into the network */
 vec3 historySample(vec2 uv) {
@@ -352,4 +411,41 @@ vec3 historySample(vec2 uv) {
   value = fma(bottom, vec3(d), value);
   value = fma(right, vec3(e), value);
   return clamp(value * (1.0 / (e + (d + (c + (a + b))))), vec3(0.0), vec3(1.0));
+}
+
+/* ---- (0.5.0) what the two passes around the network read, on either card ----
+   On the card that shows the frame: the proxy of the held colour, and the previous answer where this pixel was. On the
+   other card (SHN_REMOTE) both come in what was sent: the card that shows the frame carried the answer along its motion
+   already (shaders/nr_send.comp). The same values either way, but for the history's filter (a half there, a float here) */
+#ifdef SHN_REMOTE
+vec3 proxyAtField(ivec2 q) {
+  uint at = (uint(q.y) * p.validWidth + uint(q.x)) * 3u;
+  vec2 rg = unpackHalf2x16(sent[at]), bh = unpackHalf2x16(sent[at + 1u]);
+  return vec3(rg, bh.x);
+}
+bool historyAtField(ivec2 q, out vec3 h) {
+  uint at = (uint(q.y) * p.validWidth + uint(q.x)) * 3u;
+  vec2 bh = unpackHalf2x16(sent[at + 1u]), gb = unpackHalf2x16(sent[at + 2u]);
+  h = vec3(bh.y, gb);
+  return p.historyValid != 0u && bh.y >= 0.0;
+}
+#else
+vec3 proxyAtField(ivec2 q) { return proxyOf(sceneAt(q)); }
+bool historyAtField(ivec2 q, out vec3 h) {
+  vec2 was = previousUv(q);
+  h = vec3(0.0);
+  if (!hasHistory(was)) return false;
+  h = historySample(was);
+  return true;
+}
+#endif
+
+/* the edit the other card sends back, one word a pixel: answer minus proxy, -1..1, eleven bits for red and green and ten for
+   blue (steps of 0.001 and 0.002 of the code range, a quarter of an 8-bit step and less) */
+uint packEdit(vec3 e) {
+  e = clamp(e * 0.5 + 0.5, vec3(0.0), vec3(1.0));
+  return uint(round(e.r * 2047.0)) | (uint(round(e.g * 2047.0)) << 11u) | (uint(round(e.b * 1023.0)) << 22u);
+}
+vec3 unpackEdit(uint v) {
+  return vec3(float(v & 2047u) / 2047.0, float((v >> 11u) & 2047u) / 2047.0, float(v >> 22u) / 1023.0) * 2.0 - 1.0;
 }

@@ -39,7 +39,7 @@ void main() {
   int rx = id.x < p.validWidth ? int(id.x) : 2 * int(p.validWidth) - int(id.x) - 2;
   int ry = id.y < p.validHeight ? int(id.y) : 2 * int(p.validHeight) - int(id.y) - 2;
   ivec2 q = ivec2(clamp(rx, 0, int(p.validWidth) - 1), clamp(ry, 0, int(p.validHeight) - 1));
-  vec3 proxy = proxyOf(sceneAt(q));
+  vec3 proxy = proxyAtField(q);
   vec3 centered = vec3(roundF16(roundF16(roundF16(proxy.r) - 0.5) * 0.125), roundF16(roundF16(roundF16(proxy.g) - 0.5) * 0.125),
                        roundF16(roundF16(roundF16(proxy.b) - 0.5) * 0.125));
   /* (0.4.2) a compare's crop draws the noise the whole grid would have there: the same pixel gets the same noise either way */
@@ -50,9 +50,8 @@ void main() {
   /* lanes 7-9: the previous answer where this pixel was, centred like the proxy; without one (the first frame, a pixel that
      came in from outside the picture) the proxy stands in */
   vec3 history = centered;
-  vec2 was = previousUv(q);
-  if (hasHistory(was)) {
-    vec3 h = historySample(was);
+  vec3 h;
+  if (historyAtField(q, h)) {
     history = vec3(roundF16(roundF16(roundF16(h.r) - 0.5) * 0.125), roundF16(roundF16(roundF16(h.g) - 0.5) * 0.125), roundF16(roundF16(roundF16(h.b) - 0.5) * 0.125));
   }
   features[base + 1u] = vec4(centered, history.r);
