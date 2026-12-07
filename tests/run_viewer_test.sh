@@ -7,6 +7,7 @@
 #   tests/run_viewer_test.sh [GPU] [BUILD]     GPU: an index or a part of the card's name (the first NVIDIA card by default)
 #
 # VIEWER_TEST_REFUSAL=<index or name of a card that cannot> also checks the refusal there (an AMD or Intel card, an RTX 30).
+# VIEWER_TEST_SECOND_MODEL=<a model of the user's own> also changes the model with frames held on the card.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 gpu=${1:-}
@@ -82,6 +83,16 @@ grep -q "network = failed" "$tmp"/neural-viewer-status-* && grep -q "reason = a 
 unset SHN_TEST_FAIL_BUILD
 run "a model that is not installed" --size 640x360 --frames 3 --set "model = not-there" --expect nothing
 grep -q "the model «not-there» is not installed" "$tmp"/neural-viewer-status-* || { echo "FAILED  the status file does not say why the model is missing"; failed=1; }
+# (0.5.6) frames held on the card as the viewer's ring holds them, `tick` after each submit: nothing counted as run or freed
+# before the card has run it. With VIEWER_TEST_SECOND_MODEL (a model of the user's own), the model switch of 7 Dec 2026 too
+run "three frames held on the card at a time" --size 1280x720 --frames 40 --content video --split -1 --flow shift --late 3
+if [ -n "${VIEWER_TEST_SECOND_MODEL:-}" ]; then
+  run "the model changed with frames held on the card, the compare on" --size 1280x720 --frames 60 --content video --split 0.5 --flow shift --late 3 \
+    --set "compare_model = $VIEWER_TEST_SECOND_MODEL" --then 24 "model = $VIEWER_TEST_SECOND_MODEL" --then 24 "compare_model = official" \
+    --expect-model "$VIEWER_TEST_SECOND_MODEL"
+  run "and back, with no compare" --size 1280x720 --frames 60 --content video --split -1 --flow shift --late 3 \
+    --then 20 "model = $VIEWER_TEST_SECOND_MODEL" --then 40 "model = official" --expect-model official
+fi
 if [ -n "${VIEWER_TEST_REFUSAL:-}" ]; then
   gpu=$VIEWER_TEST_REFUSAL
   run "a card that cannot" --size 640x360 --frames 3 --expect refusal

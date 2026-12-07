@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -68,6 +69,12 @@ struct Upload {
   VkBuffer target = VK_NULL_HANDLE;
   VkDeviceSize targetOffset = 0, size = 0;
 };
+/* (0.5.6) one build's uploads, handed over whole (publishUploads) */
+struct Batch {
+  uint64_t ticket = 0;
+  std::vector<Staging> staging;
+  std::deque<Upload> pending;
+};
 
 struct State {
   bool bound = false;
@@ -79,16 +86,22 @@ struct State {
   PFN_vkGetPhysicalDeviceProperties2 properties2 = nullptr;
   PFN_vkGetPhysicalDeviceMemoryProperties memoryProperties = nullptr;
 
-  std::mutex mutex;                 /* the three lists below: the loader thread adds, the game's thread flushes */
-  std::vector<Staging> staging;     /* being filled */
-  std::vector<Upload> pending;
+  std::mutex mutex;                 /* the lists below: the loader thread adds, the game's thread flushes */
+  std::vector<Staging> staging;     /* being filled by the build in progress: the loader's alone until it publishes */
+  std::vector<Upload> pending;      /* the same build's copies and fills */
+  std::deque<Batch> batches;        /* (0.5.6) published, oldest first: what a flush takes */
+  uint64_t published = 0;           /* the last ticket handed out */
   std::vector<Staging> flushed;     /* named by copies in a command buffer that may not have run yet */
+  bool inFlight = false;            /* (0.5.6) something was flushed and releaseStaging has not been called since */
 
   /* the kernels' parameter blocks, one slot each, never rewritten */
   VkBuffer params = VK_NULL_HANDLE;
   VkDeviceMemory paramsMemory = VK_NULL_HANDLE;
   uint8_t *paramsMapped = nullptr;
   VkDeviceSize paramStride = 256, paramsUsed = 0;
+  /* (0.5.6) slots of tapes that were freed, to be taken again: the viewer keeps one network for every model it changes to,
+     so the 4096 slots would run out after some 170 graphs (each new size or model is one). Under `mutex` */
+  std::vector<uint32_t> paramsFree;
   VkDescriptorSetLayout paramLayout = VK_NULL_HANDLE;
   VkDescriptorPool paramPool = VK_NULL_HANDLE;
   VkDescriptorSet paramSet = VK_NULL_HANDLE;
@@ -226,6 +239,7 @@ bool bind(const Owner &owner, VkInstance instance, VkPhysicalDevice physical, Vk
   g.fn = fn;
   g.host = *host, g.instance = instance, g.physical = physical, g.device = device;
   g.paramsUsed = 0, g.setsLeft = 0, g.deviceBytes = 0;
+  g.paramsFree.clear();
   g.bound = true;
   return true;
 }
@@ -235,6 +249,8 @@ void unbind() {
   {
     std::lock_guard<std::mutex> lock(g.mutex);
     freeStaging(g.staging), freeStaging(g.flushed);
+    for (Batch &b : g.batches) freeStaging(b.staging);
+    g.batches.clear();
     g.pending.clear();
   }
   g.moduleText.clear(), g.signatures.clear();
@@ -245,7 +261,16 @@ bool bound() { return g.bound; }
 uint64_t deviceBytes() { return g.deviceBytes.load(); }
 
 Tape *newTape() { return new Tape; }
-void freeTape(Tape *tape) { delete tape; }
+/* a tape goes once no command buffer can still play it: its parameter slots may be written again */
+void freeTape(Tape *tape) {
+  if (!tape) return;
+  {
+    std::lock_guard<std::mutex> lock(g.mutex);
+    for (const Op &op : tape->ops)
+      if (op.kind == kParams) g.paramsFree.push_back(op.a);
+  }
+  delete tape;
+}
 VkCommandBuffer handleOf(Tape *tape) { return reinterpret_cast<VkCommandBuffer>(tape); }
 
 TapeCount count(const Tape *tape) {
@@ -318,34 +343,51 @@ void play(const Tape *tape, VkCommandBuffer cb) {
 
 bool uploadsPending() {
   std::lock_guard<std::mutex> lock(g.mutex);
-  return !g.pending.empty();
+  return !g.batches.empty();
 }
 
-uint64_t flushUploads(VkCommandBuffer cb) {
-  std::vector<Upload> pending;
-  {
-    std::lock_guard<std::mutex> lock(g.mutex);
-    pending.swap(g.pending);
-    for (Staging &s : g.staging) g.flushed.push_back(s);
-    g.staging.clear();
-  }
-  if (pending.empty()) return 0;
-  uint64_t bytes = 0;
-  /* in the order asked: a zero fill of a buffer comes before an upload into it */
-  for (const Upload &u : pending) {
-    if (u.source == VK_NULL_HANDLE) g.fn.CmdFillBuffer(cb, u.target, 0, VK_WHOLE_SIZE, 0);
-    else {
-      const VkBufferCopy region{u.sourceOffset, u.targetOffset, u.size};
+/* (0.5.6) Until 0.5.4 the flush took whatever the loader had queued, a build in progress included: half a build that could
+   still fail (its buffers then destroyed under a copy already recorded), and the staging chunk the loader was still
+   writing into. Now only published batches go, in order, and as much of them as the budget lets through */
+uint64_t flushUploads(VkCommandBuffer cb, uint64_t maxBytes, uint64_t throughTicket) {
+  std::lock_guard<std::mutex> lock(g.mutex);
+  if (g.batches.empty()) return 0;
+  uint64_t bytes = 0, budgeted = 0;
+  bool any = false;
+  while (!g.batches.empty()) {
+    Batch &b = g.batches.front();
+    const bool must = b.ticket <= throughTicket;
+    /* in the order asked: a zero fill of a buffer comes before an upload into it */
+    while (!b.pending.empty()) {
+      Upload &u = b.pending.front();
+      if (u.source == VK_NULL_HANDLE) {
+        g.fn.CmdFillBuffer(cb, u.target, 0, VK_WHOLE_SIZE, 0);
+        any = true;
+        b.pending.pop_front();
+        continue;
+      }
+      if (!must && budgeted >= maxBytes) break;
+      const VkDeviceSize part = must ? u.size : std::min<VkDeviceSize>(u.size, maxBytes - budgeted);
+      const VkBufferCopy region{u.sourceOffset, u.targetOffset, part};
       g.fn.CmdCopyBuffer(cb, u.source, u.target, 1, &region);
-      bytes += u.size;
+      bytes += part, any = true;
+      if (!must) budgeted += part;
+      if (part == u.size) b.pending.pop_front();
+      else u.sourceOffset += part, u.targetOffset += part, u.size -= part;
     }
+    if (!b.pending.empty()) break;
+    /* the whole batch is in command buffers: its staging goes once the last of them has run (releaseStaging) */
+    for (Staging &s : b.staging) g.flushed.push_back(s);
+    g.batches.pop_front();
   }
+  if (!any) return 0;
+  g.inFlight = true;
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   g.fn.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
                           nullptr);
-  return bytes;
+  return std::max<uint64_t>(bytes, 1);   /* something went in: the caller waits for this command buffer before releaseStaging */
 }
 
 void releaseStaging() {
@@ -353,8 +395,41 @@ void releaseStaging() {
   {
     std::lock_guard<std::mutex> lock(g.mutex);
     done.swap(g.flushed);
+    g.inFlight = false;
   }
   freeStaging(done);
+}
+
+uint64_t publishUploads() {
+  std::lock_guard<std::mutex> lock(g.mutex);
+  const uint64_t ticket = ++g.published;
+  if (g.pending.empty()) {
+    freeStaging(g.staging);   /* nothing names it */
+    return ticket;
+  }
+  Batch b;
+  b.ticket = ticket;
+  b.staging.swap(g.staging);
+  b.pending.assign(g.pending.begin(), g.pending.end());
+  g.pending.clear();
+  g.batches.push_back(std::move(b));
+  return ticket;
+}
+
+void discardUploads() {
+  std::lock_guard<std::mutex> lock(g.mutex);
+  freeStaging(g.staging);
+  g.pending.clear();
+}
+
+uint64_t flushedTicket() {
+  std::lock_guard<std::mutex> lock(g.mutex);
+  return g.batches.empty() ? g.published : g.batches.front().ticket - 1;
+}
+
+bool uploadsSettled() {
+  std::lock_guard<std::mutex> lock(g.mutex);
+  return g.batches.empty() && g.flushed.empty() && !g.inFlight;
 }
 
 }  // namespace nrhost
@@ -377,12 +452,22 @@ void vkCmdBindDescriptorSets(VkCommandBuffer tape, VkPipelineBindPoint, VkPipeli
 }
 void vkCmdPushConstants(VkCommandBuffer tape, VkPipelineLayout, VkShaderStageFlags, uint32_t offset, uint32_t size, const void *values) {
   if (offset != 0 || size > vk::kPushConstantBytes) nrhost::fail("a kernel's parameter block is not one block of at most 128 bytes");
-  if (g.paramsUsed + g.paramStride > nrhost::kParamSlots * g.paramStride) nrhost::fail("out of kernel parameter slots");
-  std::memset(g.paramsMapped + g.paramsUsed, 0, vk::kPushConstantBytes);
-  std::memcpy(g.paramsMapped + g.paramsUsed, values, size);
+  uint32_t at = 0;
+  {
+    std::lock_guard<std::mutex> lock(g.mutex);
+    if (!g.paramsFree.empty()) {
+      at = g.paramsFree.back();
+      g.paramsFree.pop_back();
+    } else {
+      if (g.paramsUsed + g.paramStride > nrhost::kParamSlots * g.paramStride) nrhost::fail("out of kernel parameter slots");
+      at = (uint32_t)g.paramsUsed;
+      g.paramsUsed += g.paramStride;
+    }
+  }
+  std::memset(g.paramsMapped + at, 0, vk::kPushConstantBytes);
+  std::memcpy(g.paramsMapped + at, values, size);
   Op op{nrhost::kParams};
-  op.a = (uint32_t)g.paramsUsed;
-  g.paramsUsed += g.paramStride;
+  op.a = at;
   nrhost::put(tape, op);
 }
 void vkCmdDispatch(VkCommandBuffer tape, uint32_t x, uint32_t y, uint32_t z) {
@@ -546,8 +631,9 @@ void Context::destroyBuffer(Buffer &buffer) {
        failed is destroyed before its uploads were flushed, and the next frame would record them into a dead handle (the
        viewer froze so, 0.3.0 on a 4K video: its fence never signalled) */
     std::lock_guard<std::mutex> lock(g.mutex);
-    g.pending.erase(std::remove_if(g.pending.begin(), g.pending.end(), [&](const nrhost::Upload &u) { return u.target == buffer.buffer; }),
-                    g.pending.end());
+    const auto names = [&](const nrhost::Upload &u) { return u.target == buffer.buffer; };
+    g.pending.erase(std::remove_if(g.pending.begin(), g.pending.end(), names), g.pending.end());
+    for (nrhost::Batch &b : g.batches) b.pending.erase(std::remove_if(b.pending.begin(), b.pending.end(), names), b.pending.end());
   }
   if (buffer.buffer) g.fn.DestroyBuffer(device_, buffer.buffer, nullptr);
   if (buffer.memory) g.fn.FreeMemory(device_, buffer.memory, nullptr);   /* unmaps it */

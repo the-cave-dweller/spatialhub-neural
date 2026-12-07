@@ -45,10 +45,21 @@ struct TapeCount {
 TapeCount count(const Tape *tape);
 
 /* ---- uploads: there is no queue of ours, so what the model and the graph upload waits here and goes into the next
-   hold's command buffer, in front of the network. Staging memory is freed some frames after that buffer ran ---- */
+   hold's command buffer, in front of the network. Staging memory is freed some frames after that buffer ran ----
+
+   (0.5.6) What a build uploads stays the build's own until it hands it over (publishUploads): a flush never takes half of a
+   build that may still fail, and never a staging chunk the loader is still filling. Each hand-over is a batch with a
+   ticket, flushed in order; something built may run once flushedTicket() has reached the ticket it got */
 bool uploadsPending();
-uint64_t flushUploads(VkCommandBuffer commands);       /* returns the bytes copied */
+/* the bytes copied (1 when only zero fills went in). Every batch up to `throughTicket` whole, then at most `maxBytes` of
+   copies more (a copy is split where the budget ends); zero fills do not count */
+uint64_t flushUploads(VkCommandBuffer commands, uint64_t maxBytes = UINT64_MAX, uint64_t throughTicket = 0);
 void releaseStaging();                                 /* the flushed copies have run: free their staging */
+uint64_t publishUploads();                             /* the loader's: what the build uploaded so far goes; its ticket */
+void discardUploads();                                 /* the loader's: a build that failed, its uploads never flushed */
+uint64_t flushedTicket();                              /* every batch up to this ticket is in a command buffer */
+/* nothing waits to be flushed and every flushed copy has run (releaseStaging was called after the last one) */
+bool uploadsSettled();
 
 /* memory made through vk::Context since bind(), in bytes */
 uint64_t deviceBytes();

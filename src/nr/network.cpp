@@ -287,6 +287,7 @@ Entry *Network::want(uint32_t width, uint32_t height, int chain, uint32_t queueF
   const std::string &model = modelAsked.empty() ? model_ : modelAsked;
   const int state = state_.load(std::memory_order_acquire);
   if (state == kLoading) return nullptr;
+  std::unique_lock<std::mutex> entriesLock(mutex_);
   for (auto &e : entries_)
     if (e->width == width && e->height == height && e->chain == chain && e->model == model) {
       /* a size that runs: the failure was another size's (or model's), and the menu should not say it any more. When that
@@ -295,7 +296,7 @@ Entry *Network::want(uint32_t width, uint32_t height, int chain, uint32_t queueF
       return e.get();
     }
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(std::move(entriesLock));
     if (failedAt_ > 0.0) {
       /* the same thing is not tried again at once (even after another size ran in between); another size, model, or the
          settings changed (retry), is */
@@ -309,21 +310,54 @@ Entry *Network::want(uint32_t width, uint32_t height, int chain, uint32_t queueF
   return nullptr;
 }
 
-bool Network::flush(VkCommandBuffer commands) {
-  const uint64_t bytes = nrhost::flushUploads(commands);
-  if (bytes) log("the network's weights go to the card with this frame: %llu MiB copied in its command buffer", (unsigned long long)(bytes >> 20));
+bool Network::flush(VkCommandBuffer commands, uint64_t maxBytes, uint64_t throughTicket) {
+  const uint64_t bytes = nrhost::flushUploads(commands, maxBytes, throughTicket);
+  if (bytes >= (1u << 20))
+    log("the network's weights go to the card with this frame: %llu MiB copied in its command buffer%s", (unsigned long long)(bytes >> 20),
+        nrhost::uploadsPending() ? ", more with the next ones" : "");
   return bytes > 0;
+}
+
+Entry *Network::ready(uint32_t width, uint32_t height, int chain, const std::string &model) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto &e : entries_)
+    if (e->width == width && e->height == height && e->chain == chain && e->model == model) return e.get();
+  return nullptr;
+}
+
+void Network::setModel(const std::string &model) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  model_ = model;
+}
+
+void Network::retire(const std::string &model, double seconds) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto &e : entries_)
+    if (e->model == model) e->linger = std::min(e->linger, seconds);
+}
+
+bool Network::alive(uint64_t serial) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto &e : entries_)
+    if (e->serial == serial) return true;
+  return false;
 }
 void Network::play(Entry *entry, VkCommandBuffer commands) { nrhost::play(entry->tape, commands); }
 
-void Network::present(uint64_t frame, bool uploadsRan) {
+void Network::present(uint64_t frame, bool uploadsRan, uint64_t doneRecord) {
   if (uploadsRan) nrhost::releaseStaging();
   if (busy()) return;
-  /* a size no frame has used for a long while goes (never one a command buffer may still use) */
+  std::lock_guard<std::mutex> lock(mutex_);   /* (0.5.6) the viewer looks entries up while the loader builds (ready) */
+  /* a size no frame has used for a long while goes (never one a command buffer may still use: (0.5.6) with the records
+     counted, only once the card has run the last one that used it) */
   const double t = now();
   for (size_t i = 0; i < entries_.size();) {
     Entry *e = entries_[i].get();
-    if (e->usedFrame && frame > e->usedFrame + (e->linger < 5.0 ? 30 : 600) && t - e->usedAt > e->linger && (entries_.size() > 1 || e->model != model_)) {
+    /* (0.5.6) a graph of another model than the one picked that no frame ever used (the user changed the model, then changed
+       it back before this one was ready) goes too */
+    const bool neverUsed = !e->usedFrame && e->model != model_ && t - e->readyAt > 10.0 && nrhost::uploadsSettled();
+    if (((e->usedFrame && frame > e->usedFrame + (e->linger < 5.0 ? 30 : 600) && t - e->usedAt > e->linger) || neverUsed) && e->usedRecord <= doneRecord &&
+        (entries_.size() > 1 || e->model != model_)) {
       log("the network's %ux%u graph was not used for a while: freed", e->width, e->height);
       delete (nr::Graph *)e->graph;
       nrhost::freeTape(e->tape);
@@ -332,7 +366,10 @@ void Network::present(uint64_t frame, bool uploadsRan) {
       i++;
     }
   }
-  /* (0.3.0) a model no graph uses any more goes too: its weights leave the card (it is read again if it is asked for again) */
+  /* (0.3.0) a model no graph uses any more goes too: its weights leave the card (it is read again if it is asked for again).
+     (0.5.6) Never while a copy into its weights may not have run: a model whose graph failed to build has had its weights
+     flushed all the same */
+  if (!nrhost::uploadsSettled()) return;
   for (auto it = core_->models.begin(); it != core_->models.end();) {
     bool used = false;
     for (auto &e : entries_) used = used || e->model == it->first;
@@ -367,9 +404,11 @@ void Network::run() {
     try {
       build(width, height, chain, model);
     } catch (const std::exception &e) {
+      nrhost::discardUploads();   /* (0.5.6) what the failed graph queued never reaches a command buffer */
       why = e.what();
       forGood = why.find(": -4") != std::string::npos;   /* VK_ERROR_DEVICE_LOST: the game is going */
     } catch (...) {
+      nrhost::discardUploads();
       why = "an error without a name";
     }
     if (why.empty()) {
@@ -390,15 +429,21 @@ void Network::run() {
 void Network::build(uint32_t width, uint32_t height, int chain, const std::string &modelName) {
   const double t0 = now();
   Core &c = *core_;
+  std::string defaultModel;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    defaultModel = model_;   /* (0.5.6) the viewer may change it (setModel) */
+  }
   if (!c.context) {
     c.context = std::make_unique<vk::Context>(instance_, physical_, device_, askFamily_, 0);
     c.kernels = std::make_unique<nr::Kernels>(*c.context, where_.kernels + "/shaders");
     c.kernels->setSiluTable(ref::siluTable());
+    nrhost::publishUploads();   /* (0.5.6) kept whatever comes after: they go out on their own */
   }
   auto loaded = c.models.find(modelName);
   if (loaded == c.models.end()) {
     Where where = where_;
-    if (modelName != model_) {
+    if (modelName != where_.name) {
       std::string why;
       where = find(&why, modelName);
       if (where.model.empty()) throw std::runtime_error(why);
@@ -408,10 +453,11 @@ void Network::build(uint32_t width, uint32_t height, int chain, const std::strin
     l.model = std::make_unique<nr::Model>(*c.context, where.model, false);
     const nr::Tensor &blend = l.model->tensor(70, 0, "blend_scale");
     l.blendScale = blend.byteLength >= 2 ? num::f16ToF32((uint16_t)(blend.bytes[0] | (blend.bytes[1] << 8))) : 1.0f;
-    if (modelName == model_) blendScale_ = l.blendScale, modelSeconds_ = now() - t0;
+    if (modelName == defaultModel) blendScale_ = l.blendScale, modelSeconds_ = now() - t0;
     log("the network's model «%s» is read (%s, %u blocks, %.2f s) on %s, %u SMs", modelName.c_str(), where.model.c_str(), l.model->blockCount(), now() - t0,
         c.context->deviceName().c_str(), c.context->smCount());
     loaded = c.models.emplace(modelName, std::move(l)).first;
+    nrhost::publishUploads();   /* (0.5.6) the weights: kept whatever the graph does, so they go out now, a part each frame */
   }
   nr::Model &model = *loaded->second.model;
   nr::Kernels::setChainEnabled(chain == 1);
@@ -440,13 +486,15 @@ void Network::build(uint32_t width, uint32_t height, int chain, const std::strin
      network's freed buffers: MEASURED in NINJA GAIDEN 2 on 6 Dec 2026, Xid 13 «MMU Fault» on the game's card right after the
      network came back from the RTX 5080, and the game hung on its next fence */
   static std::atomic<uint64_t> serials{0};
-  e->builtIn = now() - t0, e->serial = ++serials;
+  e->builtIn = now() - t0, e->serial = ++serials, e->readyAt = now();
   e->model = modelName, e->blendScale = loaded->second.blendScale;
+  e->ticket = nrhost::publishUploads();   /* (0.5.6) before anyone can see the entry */
   e->graph = graph.release();
   log("the network is ready for %ux%u (field %ux%u): %u kernel launches and %u dispatches, %s, built in %.2f s · %llu MiB on the card", width, height,
       geometry.fullWidth, geometry.fullHeight, e->count.launches, e->count.dispatches, e->chained ? "chained by device counters" : "a barrier between launches",
       e->builtIn, (unsigned long long)(nrhost::deviceBytes() >> 20));
   if (chain == 1 && !e->chained) log("chaining was asked for and this size cannot have it: barriers");
+  std::lock_guard<std::mutex> lock(mutex_);
   entries_.push_back(std::move(e));
 }
 

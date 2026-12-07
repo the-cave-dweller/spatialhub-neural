@@ -38,6 +38,11 @@ struct Entry {
   std::string model;                        /* (0.3.0) the model's name it was built with («official» or one of the user's) */
   float blendScale = 1.0f;                  /* that model's own cap on the history */
   double linger = 5.0;                      /* (0.4.2) seconds unused before it goes; less for a compare's crop (src/compare.h) */
+  /* (0.5.6) the uploads it needs went out with this ticket (nrhost::publishUploads): it may run once nrhost::flushedTicket()
+     has reached it. And the last record that used it, as its owner counts them (0: none said) */
+  uint64_t ticket = 0;
+  uint64_t usedRecord = 0;
+  double readyAt = 0.0;                     /* (0.5.6) when it was built: one of another model never used goes after a while */
 };
 
 struct Where {
@@ -60,12 +65,22 @@ class Network {
      its name (nrnet::find), empty for the one this network was made with. (0.3.0) Several models may be loaded at once on one
      network (the compare line puts one against another); they share the kernels, and each has its own weights on the card */
   Entry *want(uint32_t width, uint32_t height, int chain, uint32_t queueFamily, const std::string &model = std::string());
+  /* (0.5.6) the entry for this size and model if it is built, even while the loader builds another; nothing is asked for.
+     The viewer keeps showing the model it had while another one is made ready */
+  Entry *ready(uint32_t width, uint32_t height, int chain, const std::string &model);
+  /* (0.5.6) the model whose last graph is kept however long it goes unused (the one the user picked); and a model left
+     behind, whose graphs go `seconds` after their last use once the card has run it */
+  void setModel(const std::string &model);
+  void retire(const std::string &model, double seconds);
+  bool alive(uint64_t serial);     /* (0.5.6) an entry with this serial is still there */
   /* into the game's command buffer, in this order with the pass that writes the features between them: what waits to be
      uploaded (true when something went in), and the network */
-  bool flush(VkCommandBuffer commands);
+  /* (0.5.6) every batch up to `throughTicket`, then at most maxBytes of copies more (nrhost::flushUploads) */
+  bool flush(VkCommandBuffer commands, uint64_t maxBytes = UINT64_MAX, uint64_t throughTicket = 0);
   void play(Entry *entry, VkCommandBuffer commands);
-  /* once a frame: frees what no command buffer can still use */
-  void present(uint64_t frame, bool uploadsRan);
+  /* once a frame: frees what no command buffer can still use. (0.5.6) `doneRecord`: every record up to it has run on the
+     card (an entry's usedRecord); the layer, which does not count so, leaves it out */
+  void present(uint64_t frame, bool uploadsRan, uint64_t doneRecord = UINT64_MAX);
 
   bool busy() const { return state_.load(std::memory_order_acquire) == kLoading; }
   bool failed() const { return state_.load(std::memory_order_acquire) == kFailed; }

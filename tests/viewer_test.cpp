@@ -37,7 +37,12 @@
    faceshare of the test's (never the user's): still two faces, one left and high, one right and low, both outside the
    area's full zone; move the left one crossing the picture over 160 frames; blink both there for 30 frames and gone for
    30; file:PATH the boxes in PATH, one a line, «x y w h score» in parts of the picture (as YuNet gives them), still. With
-   --shimmer it also says the change frame to frame inside the still right face's box. */
+   --shimmer it also says the change frame to frame inside the still right face's box.
+   (0.5.6) --expect-model NAME: the status file names that model at the end (with --late). --late N keeps up to N frames on the card as the viewer does (its ring of command buffers), and holds each one back
+   until N frames more have been offered: each submit waits on a timeline semaphore that the test signals later, and `tick`
+   comes after every submit, not after the frame ran. The module must never count a frame as run, nor free anything a held
+   frame names, before the card has run it. A frame counted early is said and the run ends there, with the held frames never
+   let go (so nothing freed is ever read). With --then N "model = NAME" this is the model switch of 7 Dec 2026. */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -221,6 +226,8 @@ int main(int argc, char **argv) {
   float split = 0.5f;
   bool hdr = false, every = false, shimmer = false;
   std::string headMode, facesMode;
+  int late = 0;   /* (0.5.6) --late */
+  std::string expectModel;   /* (0.5.6) --expect-model: the model the status file names at the end */
   std::vector<std::pair<int, std::string>> later;   /* --then */
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -244,6 +251,8 @@ int main(int argc, char **argv) {
     else if (a == "--shimmer-map") shimmer = true, shimmerMapPath = next();
     else if (a == "--head") headMode = next();
     else if (a == "--faces") facesMode = next();
+    else if (a == "--late") late = std::max(1, std::min(8, std::atoi(next())));
+    else if (a == "--expect-model") expectModel = next();
     else if (a == "--then") {
       const int at = std::atoi(next());
       later.emplace_back(at, std::string(next()) + "\n");
@@ -542,6 +551,135 @@ int main(int argc, char **argv) {
     im.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     return im;
   };
+  /* (0.5.6) --late: frames held on the card, `tick` after each submit (see the head of this file) */
+  if (late > 0) {
+    VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    sti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, sti.initialValue = 0;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    sci.pNext = &sti;
+    VkSemaphore gate = VK_NULL_HANDLE;
+    CHECK(vkCreateSemaphore(g_device, &sci, nullptr, &gate));
+    const int ring = late + 1;
+    std::vector<VkCommandBuffer> cbs((size_t)ring);
+    cai.commandBufferCount = (uint32_t)ring;
+    CHECK(vkAllocateCommandBuffers(g_device, &cai, cbs.data()));
+    std::vector<VkFence> fences((size_t)ring);
+    std::vector<int> edits((size_t)ring, 0);   /* 1: that ring slot's frame was edited by the module */
+    for (VkFence &f : fences) CHECK(vkCreateFence(g_device, &fci, nullptr, &f));
+    std::vector<bool> used((size_t)ring, false);
+    long ranDone = 0;   /* edited frames the card has run */
+    uint64_t released = 0;
+    int lateEdited = 0, lateOffered = 0, worstSkipRun = 0, skipRun = 0;
+    int failed = 0;
+    const auto ranSaid = [&]() -> long {
+      char said[1800] = "";
+      if (plugin->status) plugin->status(self, said, sizeof said);
+      const char *at = std::strstr(said, " · ");
+      return at ? std::atol(at + std::strlen(" · ")) : -1;
+    };
+    const auto release = [&](uint64_t upTo) {
+      if (upTo <= released) return;
+      VkSemaphoreSignalInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+      si.semaphore = gate, si.value = upTo;
+      CHECK(vkSignalSemaphore(g_device, &si));
+      released = upTo;
+    };
+    const auto settle = [&](int i) {
+      if (!used[(size_t)i]) return;
+      if (vkWaitForFences(g_device, 1, &fences[(size_t)i], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+        std::printf("viewer_test: FAILED: a frame did not come back from the card in 5 s: the video would freeze\n");
+        std::fflush(stdout);
+        _exit(1);
+      }
+      CHECK(vkResetFences(g_device, 1, &fences[(size_t)i]));
+      ranDone += edits[(size_t)i];
+      used[(size_t)i] = false;
+    };
+    const double lateStarted = now();
+    std::string modelNow;   /* as the status file says it */
+    const auto readModel = [&] {
+      const std::string path = stateDir + "/neural-viewer-status-" + std::to_string((int)getpid());
+      if (FILE *sf = std::fopen(path.c_str(), "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, sf))
+          if (std::strncmp(line, "model = ", 8) == 0) modelNow = std::string(line + 8, std::strcspn(line + 8, "\n"));
+        std::fclose(sf);
+      }
+    };
+    /* with --expect-model, on until the frames run with it (the switch waits for the new model to be on the card) */
+    while ((lateEdited < frames || (!expectModel.empty() && modelNow != expectModel)) && now() - lateStarted < 180.0) {
+      const int i = lateOffered % ring;
+      /* the ring slot comes round again: its frame is let go and waited for, as the viewer waits for its fence */
+      release((uint64_t)lateOffered + 1 > (uint64_t)late ? (uint64_t)(lateOffered + 1 - late) : 0);
+      settle(i);
+      const VkCommandBuffer c = cbs[(size_t)i];
+      CHECK(vkResetCommandBuffer(c, 0));
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      CHECK(vkBeginCommandBuffer(c, &bi));
+      ShvFrame frame{};
+      frame.struct_size = sizeof frame, frame.content = content, frame.frame = (uint64_t)++lateOffered, frame.command_buffer = c;
+      frame.color = image(colour), frame.out = image(out);
+      if (flowMode != "none") {
+        frame.flow = image(flow), frame.flow_scale[0] = 1.0f / (float)flowW, frame.flow_scale[1] = 1.0f / (float)flowH, frame.flow_lanes = 1;
+        if (lateOffered > 1) frame.flags |= SHV_FRAME_FLOW;
+      }
+      frame.depth = image(depth);
+      if (hdr) frame.flags |= SHV_FRAME_HDR, frame.paper_white = 1.0f;
+      frame.compare_split = split;
+      const uint32_t did = plugin->record(self, &frame);
+      CHECK(vkEndCommandBuffer(c));
+      edits[(size_t)i] = did == SHV_RECORD_DONE ? 1 : 0;
+      if (did == SHV_RECORD_DONE) lateEdited++, skipRun = 0;
+      else if (lateEdited > 0) worstSkipRun = std::max(worstSkipRun, ++skipRun);
+      /* held until the frame N later is offered */
+      const uint64_t waitValue = (uint64_t)lateOffered;
+      const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+      ti.waitSemaphoreValueCount = 1, ti.pWaitSemaphoreValues = &waitValue;
+      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      si.pNext = &ti, si.waitSemaphoreCount = 1, si.pWaitSemaphores = &gate, si.pWaitDstStageMask = &waitStage;
+      si.commandBufferCount = 1, si.pCommandBuffers = &c;
+      CHECK(vkQueueSubmit(queue, 1, &si, fences[(size_t)i]));
+      used[(size_t)i] = true;
+      plugin->tick(self, (uint64_t)lateOffered);
+      for (const auto &[at, line] : later)
+        if (at == lateOffered) {
+          settings += line;
+          plugin->configure(self, content, settings.c_str());
+        }
+      readModel();
+      /* the check: frames counted as run never more than the card has run */
+      const long ran = ranSaid();
+      if (ran > ranDone) {
+        std::printf("viewer_test: FAILED: the module counts %ld frames as run and the card has run %ld (frame %d offered, %d held): it would free what the "
+                    "held frames still use\n", ran, ranDone, lateOffered, late);
+        std::fflush(stdout);
+        failed = 1;
+        break;
+      }
+    }
+    if (failed) _exit(1);   /* the held frames are never let go: nothing freed is read */
+    release((uint64_t)lateOffered);
+    for (int i = 0; i < ring; i++) settle(i);
+    char said[1800] = "";
+    if (plugin->status) plugin->status(self, said, sizeof said);
+    std::printf("viewer_test: %s\n", said);
+    int status = 0;
+    plugin->tick(self, (uint64_t)lateOffered + 1);
+    readModel();
+    if (lateEdited < frames) std::printf("viewer_test: FAILED: %d of %d frames edited with %d held (%d offered)\n", lateEdited, frames, late, lateOffered), status = 1;
+    else if (!expectModel.empty() && modelNow != expectModel)
+      std::printf("viewer_test: FAILED: the frames ended with the model «%s», not «%s»\n", modelNow.c_str(), expectModel.c_str()), status = 1;
+    else
+      std::printf("viewer_test: OK: %d frames edited (%d offered, up to %d held on the card, at most %d in a row shown as they came once it ran, model «%s» at the end)\n",
+                  lateEdited, lateOffered, late, worstSkipRun, modelNow.c_str());
+    vkDeviceWaitIdle(g_device);
+    plugin->destroy(self);
+    for (VkFence f : fences) vkDestroyFence(g_device, f, nullptr);
+    vkDestroySemaphore(g_device, gate, nullptr);
+    return status;
+  }
   int edited = 0, offered = 0;
   double sum = 0.0, lowest = 1e9, highest = 0.0;
   std::vector<double> times;

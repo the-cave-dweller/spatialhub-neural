@@ -33,7 +33,20 @@
    The decision is the viewer's (it sees the game's status); this file obeys it and says it in its status file.
 
    The status file, for SpatialHub's menu: <state>/neural-viewer-status-<pid>, `key = value` lines, written once a second
-   and whenever what it says changes. */
+   and whenever what it says changes.
+
+   (0.5.6) WHEN A RECORD HAS RUN. The viewer submits the command buffer and never says when it ran, so the record ends with
+   a small fill of its own number into host-visible memory (`marks`); `tick` reads it. Until 0.5.4 the timestamps' availability
+   said it, and that was wrong: a slot's stamps from sixteen records before were still there, available, until the card got
+   to the new record's reset. A record was taken as run right after it was recorded, and what it used was freed under it:
+   MEASURED on 7 Dec 2026, a video with the compare on, the model changed in the panel twice: at 07:48:32 the weights' staging
+   freed 5 ms after the frame that copies from it was handed over (Xid 31, a copy engine reading an unmapped page), at
+   07:49:35 the old model's buffers freed while a frame still used them (Xid 13, MMU faults on every SM). Both lost the device.
+
+   CHANGING THE MODEL. One network holds every model (the compare already had two): the one asked for is read and built on
+   the loader's thread while the frames go on with the model they had, its weights go out a part with each frame, and the
+   frames change to it once it is all on the card. The model left behind goes once the card has run the last frame that used
+   it. Nothing waits on the viewer's queue and nothing is freed under a frame. */
 #include "spatialhub/neural_viewer.h"
 
 #include <sys/stat.h>
@@ -65,7 +78,7 @@
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
-#define SHN_VERSION_TEXT "0.5.4"
+#define SHN_VERSION_TEXT "0.5.6"
 #endif
 
 namespace {
@@ -156,6 +169,7 @@ struct Settings {
   int passStyle[kPasses] = {-1, -1, -1};
   passes::Options later;   /* (0.4.7) where each pass runs while the area is on (src/passes.h) */
   std::string model = "official";
+  std::string training, modelOff;   /* (0.5.6) how that model was trained (nrnet::Where), and why it cannot run (empty: it can) */
   /* (0.4.2) two models or two looks on the preview's line (compare.h): the other side's model, its look's `vs.` lines, the name
      SpatialHub gives it, the sides swapped; how that model was trained, and why it cannot run (empty: it can) */
   std::string compareModel, compareLook, compareTraining, compareOff;
@@ -178,6 +192,7 @@ struct Shape {
 };
 struct NetSets {
   uint64_t serial = 0;   /* nrnet::Entry::serial */
+  uint64_t lastRecord = 0;   /* (0.5.6) the last record that used these sets: they go with their entry once it has run */
   int pass = 0;          /* (0.3.1) which of the frame's passes: each has a history of its own, even at the same size */
   VkDescriptorPool pool = VK_NULL_HANDLE;
   Image history[2];      /* the network's answers kept from frame to frame: one is read while the other is written, by turns */
@@ -203,6 +218,7 @@ struct Work {
 };
 
 constexpr uint32_t kSlots = 16;   /* records whose timestamps may be pending at once */
+constexpr uint64_t kUploadBudget = 48ull << 20;   /* (0.5.6) bytes of uploads a frame carries beyond what it needs itself */
 constexpr uint32_t kStamps = 2 + kPasses + 1;   /* start, before the network, after each pass (written for every pass, run or not), end */
 
 struct Module {
@@ -233,11 +249,11 @@ struct Module {
 
   /* the network: made at the first frame that wants it */
   std::unique_ptr<nrnet::Network> net;
-  std::string netModel, netTraining;   /* the model it was made with, and how that model was trained */
+  std::string netModel, netTraining;   /* (0.5.6) the model the frames run with now, and how it was trained (empty: none yet) */
   std::string netTriedModel;           /* the model whose making failed: not tried again until another is asked for */
+  std::string heldFor;                 /* (0.5.6) the model being made ready while the frames go on with netModel (said once) */
   std::string netOff;                  /* why there is no network on this device; empty while there may be one */
   std::string netSaid, cannot;         /* the last reason logged · why this card cannot run it at all (query_device's) */
-  bool retiring = false;               /* another model was asked for: nothing is recorded until the old one's work has run */
   uint64_t uploadRecord = 0;
   bool uploadRan = false, toldWaiting = false, toldShape = false, toldFormat = false;
   uint32_t netSize[2] = {0, 0}, sourceSize[2] = {0, 0};
@@ -254,7 +270,10 @@ struct Module {
     uint64_t record = 0;
     bool cached = false;
     int passes = 1;
+    double at = 0.0;   /* (0.5.6) when it was recorded */
   } slots[kSlots];
+  Buffer marks;        /* (0.5.6) per slot, the number of the last record of it the card has run (host-visible) */
+  double lateWorst = 0.0, lateLast = 0.0;   /* (0.5.6) the longest a record waited to have run, since the start and in the last status */
   uint64_t records = 0, ticks = 0;
   long ran = 0, skipped = 0, lost = 0, asideFrames = 0;
   double netSum = 0, netMax = 0, netMin = 1e9, netLast = 0, allLast = 0, netAllSum = 0;
@@ -665,8 +684,9 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
     m->postPipeline = makePipeline(m.get(), kNrPostViewerSpv, sizeof kNrPostViewerSpv);
     m->saliencyPipeline = makePipeline(m.get(), kFovSaliencyViewerSpv, sizeof kFovSaliencyViewerSpv);
     ok = m->prePipeline && m->blendPipeline && m->postPipeline && m->saliencyPipeline &&
-         makeBuffer(m.get(), &m->saliency, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-    if (ok) std::memset(m->saliency.mapped, 0, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell));
+         makeBuffer(m.get(), &m->saliency, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
+         makeBuffer(m.get(), &m->marks, kSlots * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if (ok) std::memset(m->saliency.mapped, 0, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell)), std::memset(m->marks.mapped, 0, kSlots * sizeof(uint32_t));
   }
   if (!ok) {
     m->log("could not make the passes on %s: staying out", m->deviceName.c_str());
@@ -683,7 +703,7 @@ void destroyModule(Module *m) {
   m->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : m->works) freeWork(m, w.get());
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
-  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency);
+  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency), freeBuffer(m, &m->marks);
   for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline, m->saliencyPipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
   if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
@@ -695,8 +715,9 @@ void destroyModule(Module *m) {
 
 void destroy(void *self) {
   Module *m = (Module *)self;
-  m->log("closing: the network ran on %ld frames, mean %.2f ms on the card · %ld shown as they came while it was not ready · %ld left to a renderer in the game",
-         m->ran, m->netAllN ? m->netAllSum / (double)m->netAllN : 0.0, m->skipped, m->asideFrames);
+  m->log("closing: the network ran on %ld frames, mean %.2f ms on the card · %ld shown as they came while it was not ready · %ld left to a renderer in the game · "
+         "the slowest record ran %.0f ms after it was recorded",
+         m->ran, m->netAllN ? m->netAllSum / (double)m->netAllN : 0.0, m->skipped, m->asideFrames, m->lateWorst * 1000.0);
   writeStatus(m, true);
   destroyModule(m);
 }
@@ -791,6 +812,13 @@ void configure(void *self, uint32_t content, const char *text) {
     }
   }
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
+  /* (0.5.6) the page's model: how it was trained, or why it cannot run. Read here, not at a frame */
+  {
+    std::string why;
+    const nrnet::Where where = nrnet::find(&why, s.model);
+    s.training = where.training;
+    if (where.model.empty() || where.kernels.empty()) s.modelOff = why.empty() ? "the model «" + s.model + "» cannot be found" : why;
+  }
   /* (0.4.2) a look and no other model: the page's model with that look. A model that is not there leaves the line as it was */
   if (!s.vsLines.empty() && s.compareModel.empty()) s.compareModel = s.model;
   if (!s.compareModel.empty()) {
@@ -830,25 +858,20 @@ bool pendingSlots(const Module *m) {
   return false;
 }
 
-/* the network for the model `name`. nullptr: there is none (yet), and m->netOff says why when it is for good */
-nrnet::Network *networkOf(Module *m, const std::string &name) {
+/* the network: made once, at the first frame that wants it, with the model that frame asks for. (0.5.6) Never made again
+   for another model: one network holds every model (record), so nothing has to be freed under a frame to change one.
+   nullptr: there is none, and m->netOff says why */
+nrnet::Network *networkOf(Module *m, const Settings &s) {
   if (!m->cannot.empty()) return nullptr;
-  if (m->net && m->netModel == name) return m->net.get();
-  if (m->net) {
-    /* another model: the one loaded goes once nothing recorded can still use it. Every command buffer it was recorded
-       into has its timestamps when it has run */
-    if (!m->retiring) m->retiring = true, m->log("the model changes from «%s» to «%s»: the frames are shown as they came until the old one's work has run", m->netModel.c_str(), name.c_str());
-    if (pendingSlots(m) || now() - m->lastRecordedAt < 0.25) return nullptr;
-    for (auto &w : m->works) freeWork(m, w.get());
-    m->works.clear();
-    m->net.reset();
-    m->netOff.clear(), m->netTriedModel.clear();
+  if (m->net) return m->net.get();
+  if (!s.modelOff.empty()) {
+    m->netOff = s.modelOff;
+    return nullptr;
   }
-  m->retiring = false;
-  if (m->netTriedModel == name) return nullptr;
-  m->netTriedModel = name;
+  if (m->netTriedModel == s.model) return nullptr;
+  m->netTriedModel = s.model;
   std::string why;
-  const nrnet::Where where = nrnet::find(&why, name);
+  const nrnet::Where where = nrnet::find(&why, s.model);
   if (where.kernels.empty() || where.model.empty()) {
     m->netOff = why;
     return nullptr;
@@ -862,10 +885,18 @@ nrnet::Network *networkOf(Module *m, const std::string &name) {
     m->netOff = e.what();
     return nullptr;
   }
-  m->netModel = name, m->netTraining = where.training, m->netOff.clear();
-  m->log("the network: kernels from %s, the model «%s» from %s (%s; the user's own files, nothing of it is in this plugin)", where.kernels.c_str(), name.c_str(),
+  m->netOff.clear();
+  m->log("the network: kernels from %s, the model «%s» from %s (%s; the user's own files, nothing of it is in this plugin)", where.kernels.c_str(), s.model.c_str(),
          where.model.c_str(), where.training.c_str());
   return m->net.get();
+}
+
+/* (0.5.6) every record up to this one has run on the card (or was never handed to it: a slot taken again while pending) */
+uint64_t doneThrough(const Module *m) {
+  uint64_t lo = m->records;
+  for (const Module::Slot &s : m->slots)
+    if (s.pending && s.record > 0) lo = std::min(lo, s.record - 1);
+  return lo;
 }
 
 /* (0.4.2) a page's look as compare.h has it, and put over a copy of its settings (the other side's run) */
@@ -907,9 +938,10 @@ uint32_t record(void *self, const ShvFrame *f) {
     return SHV_RECORD_NOTHING;
   }
 
-  nrnet::Network *net = networkOf(m, s.model);
-  if (!net) {
-    if (!m->retiring) sayNetwork(m, m->netOff);
+  nrnet::Network *net = networkOf(m, s);
+  if (!net || !s.modelOff.empty()) {
+    if (net) m->netOff = s.modelOff;   /* (0.5.6) a model asked for that is not there: the frames as they came, and why */
+    sayNetwork(m, m->netOff);
     m->skipped++;
     return SHV_RECORD_NOTHING;
   }
@@ -929,7 +961,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   const int mineSide = s.compareSwap ? 0 : 1;
   nrnet::Entry *against[kPasses] = {};
   cmp::Crop crops[2][kPasses] = {};
-  uint32_t grids[kPasses] = {};
+  uint32_t grids[kPasses] = {}, heights[kPasses] = {};
   /* (0.4.0) foveation: this frame's zones, and whether they save enough to be worth it (5 % of the pixels at least) */
   bool fovNow = false;
   if (s.fov.on) {
@@ -966,29 +998,75 @@ uint32_t record(void *self, const ShvFrame *f) {
       if (k == 0) m->sides.update(std::min(1.0f, f->compare_split), now());
       crops[0][k] = cmp::cropOf(vw, m->sides.span[mineSide], mineSide), crops[1][k] = cmp::cropOf(vw, m->sides.span[1 - mineSide], 1 - mineSide);
     }
-    entries[k] = net->want(crops[0][k].width, vh, s.chain ? 1 : 0, m->queueFamily);
-    if (entries[k] && comparing) {
-      against[k] = net->want(crops[1][k].width, vh, s.chain ? 1 : 0, m->queueFamily, s.compareModel);
-      /* the other model cannot be had: the line goes on against the picture as it came. Else both sides ready, or neither */
-      if (!against[k] && (net->busy() || !net->failedFor(s.compareModel))) entries[k] = nullptr;
+    heights[k] = vh;
+  }
+  /* every pass's entry for a model, and the other side's when comparing: asking the loader for what is missing (`ask`), or
+     only taking what is built. The other model cannot be had: the line goes on against the picture as it came. Else both
+     sides ready, or neither */
+  const int chain = s.chain ? 1 : 0;
+  const auto pick = [&](const std::string &name, bool ask, nrnet::Entry **page, nrnet::Entry **other) {
+    for (int k = 0; k < passes; k++) {
+      page[k] = ask ? net->want(crops[0][k].width, heights[k], chain, m->queueFamily, name) : nullptr;
+      if (!page[k]) page[k] = net->ready(crops[0][k].width, heights[k], chain, name);
+      other[k] = nullptr;
+      if (page[k] && comparing) {
+        other[k] = ask ? net->want(crops[1][k].width, heights[k], chain, m->queueFamily, s.compareModel) : nullptr;
+        if (!other[k]) other[k] = net->ready(crops[1][k].width, heights[k], chain, s.compareModel);
+        if (!other[k] && (net->busy() || !net->failedFor(s.compareModel))) page[k] = nullptr;
+      }
+      if (!page[k]) return false;
     }
-    if (entries[k] && crops[0][k].width != vw) entries[k]->linger = cmp::kLinger;
-    if (against[k] && crops[1][k].width != vw) against[k]->linger = cmp::kLinger;
-    if (!entries[k]) {
-      if (net->failed()) sayNetwork(m, net->failure());
-      else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", vw, vh);
-      m->skipped++;
-      return SHV_RECORD_NOTHING;
+    return true;
+  };
+  /* on the card: whatever each needs has gone out in a command buffer before this one (nrhost::flushedTicket) */
+  const auto onCard = [&](nrnet::Entry *const *page, nrnet::Entry *const *other) {
+    const uint64_t through = nrhost::flushedTicket();
+    for (int k = 0; k < passes; k++)
+      if (page[k]->ticket > through || (other[k] && other[k]->ticket > through)) return false;
+    return true;
+  };
+  /* (0.5.6) another model asked for: the frames go on with the one they had until the new one is built and all on the card */
+  bool have = pick(s.model, true, entries, against), holding = false;
+  if (!m->netModel.empty() && m->netModel != s.model && (!have || !onCard(entries, against))) {
+    nrnet::Entry *had[kPasses] = {}, *hadOther[kPasses] = {};
+    if (pick(m->netModel, false, had, hadOther)) {
+      for (int k = 0; k < passes; k++) entries[k] = had[k], against[k] = hadOther[k];
+      have = holding = true;
+      if (m->heldFor != s.model) m->heldFor = s.model, m->log("the model «%s» is being made ready: the frames go on with «%s» until it is on the card", s.model.c_str(), m->netModel.c_str());
+      if (net->failed() && net->failedFor(s.model) && m->netSaid != net->failure())
+        m->netSaid = net->failure(), m->log("the model «%s» could not be made ready (%s): the frames go on with «%s»", s.model.c_str(), m->netSaid.c_str(), m->netModel.c_str());
     }
+  }
+  if (!have) {
+    if (net->failed()) sayNetwork(m, net->failure());
+    else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", grids[0], heights[0]);
+    m->skipped++;
+    return SHV_RECORD_NOTHING;
+  }
+  for (int k = 0; k < passes; k++) {
+    if (crops[0][k].width != grids[k]) entries[k]->linger = cmp::kLinger;
+    if (against[k] && crops[1][k].width != grids[k]) against[k]->linger = cmp::kLinger;
+  }
+  const std::string training = holding ? m->netTraining : s.training;
+  if (!holding && m->netModel != s.model) {
+    /* the frames change model with this one; the one left goes once the card has run the last frame that used it */
+    if (!m->netModel.empty()) {
+      m->log("the model «%s» runs from this frame on; «%s» leaves the card once its last frame has run", s.model.c_str(), m->netModel.c_str());
+      if (m->netModel != s.compareModel) net->retire(m->netModel, 0.5);
+    }
+    m->netModel = s.model, m->netTraining = training, m->heldFor.clear();
+    net->setModel(s.model);
+    m->forceRun = true, m->toldShape = false;
   }
   nrnet::Entry *e = entries[0];
   m->fovActive = fovNow;
   m->facesActive = fovNow && s.later.area[0] && s.fov.faces;
   if (m->facesActive) m->faces.update(false, "", m->fovZone, m->faceLayout);
   if (!fovNow || !s.later.area[0]) m->fovShare = 1.0f;
-  m->netSaid.clear(), m->toldWaiting = false;
+  if (!holding) m->netSaid.clear();
+  m->toldWaiting = false;
   /* (0.3.0) the edit cache, with the flow as the motion: its passes and counters are made the first time it is on */
-  bool caching = s.modelInterval > 1 && m->netTraining != "single-frame";
+  bool caching = s.modelInterval > 1 && training != "single-frame";
   if (caching && !m->cachePipeline) {
     if (!m->counters.buffer &&
         (!makeBuffer(m, &m->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
@@ -1013,7 +1091,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   m->compareWidths[0] = againstAll ? crops[0][0].width : 0, m->compareWidths[1] = againstAll ? crops[1][0].width : 0;
 
   /* the history: what kind each pass can have. A single-frame model was trained without one */
-  const bool temporal = m->netTraining != "single-frame";
+  const bool temporal = training != "single-frame";
   int history[kPasses] = {kNoHistory, kNoHistory, kNoHistory};
   for (int k = 0; k < passes; k++) {
     const bool follows = !sets[k]->fresh && f->frame > sets[k]->lastFrame && !(f->flags & SHV_FRAME_RESET) && sets[k]->lastCrop == crops[0][k].offset;
@@ -1042,8 +1120,8 @@ uint32_t record(void *self, const ShvFrame *f) {
                                 passes > 1 ? ", then again on its own answer" : "", flowGiven ? "given" : "none", depthGiven ? "given" : "none");
   w->usedTick = m->ticks + 1, w->usedAt = t;
   for (int k = 0; k < passes; k++) {
-    entries[k]->usedFrame = m->ticks + 1, entries[k]->usedAt = t;
-    if (againstAll) against[k]->usedFrame = m->ticks + 1, against[k]->usedAt = t;
+    entries[k]->usedFrame = m->ticks + 1, entries[k]->usedAt = t, entries[k]->usedRecord = m->records + 1;
+    if (againstAll) against[k]->usedFrame = m->ticks + 1, against[k]->usedAt = t, against[k]->usedRecord = m->records + 1;
   }
   m->sourceSize[0] = shape.extent.width, m->sourceSize[1] = shape.extent.height, m->netSize[0] = e->width, m->netSize[1] = e->height;
   m->historyNow = history[0];
@@ -1051,7 +1129,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   const uint64_t rec = ++m->records;
   const uint32_t slot = (uint32_t)(rec % kSlots);
   if (m->slots[slot].pending) m->lost++;
-  m->slots[slot] = {true, rec, false, passes};
+  m->slots[slot] = {true, rec, false, passes, t};
   /* (0.3.0) carried, not run: only along a flow (or in place), with a history to carry from, while the interval allows it.
      (0.3.1) for the whole chain or not at all: every pass must have its history, and they run and carry together */
   bool carry = caching && !m->forceRun;
@@ -1073,7 +1151,11 @@ uint32_t record(void *self, const ShvFrame *f) {
     transfer(m, cb, f->depth.image, layoutOf(f->depth), f->depth.format, f->depth.extent, w->depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM,
              shape.depthExtent);
   /* the weights, the first time (and whatever a new size made): copies in this same command buffer, before anything reads them */
-  if (net->flush(cb)) m->uploadRecord = rec, m->uploadRan = false;
+  /* (0.5.6) what this frame's entries need, whole; then a part of whatever else waits (the next model's weights while the
+     frames go on with the one they had), so that no frame carries much more than the network's own work */
+  uint64_t needed = 0;
+  for (int k = 0; k < passes; k++) needed = std::max(needed, std::max(entries[k]->ticket, againstAll ? against[k]->ticket : 0));
+  if (net->flush(cb, kUploadBudget, needed)) m->uploadRecord = rec, m->uploadRan = false;
 
   Params params{};
   params.size[0] = (int32_t)shape.extent.width, params.size[1] = (int32_t)shape.extent.height;
@@ -1205,7 +1287,7 @@ uint32_t record(void *self, const ShvFrame *f) {
       m->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
       sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     }
-    n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t, n->lastCrop = crop.offset;
+    n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t, n->lastCrop = crop.offset, n->lastRecord = rec;
     if (!run) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
   }
   /* the passes that did not run have their stamps too, all of them right after the last that did */
@@ -1224,6 +1306,10 @@ uint32_t record(void *self, const ShvFrame *f) {
     sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   }
   m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + kStamps - 1);
+  /* (0.5.6) and last, this record's number where tick() reads it: the card has run all of it once it is there */
+  sync(m, cb, kAll, VK_ACCESS_MEMORY_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT);
+  m->vk.CmdFillBuffer(cb, m->marks.buffer, slot * sizeof(uint32_t), sizeof(uint32_t), (uint32_t)rec);
+  sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   return SHV_RECORD_DONE;
 }
 
@@ -1257,7 +1343,7 @@ void writeStatus(Module *m, bool closing) {
                          "network_size = %ux%u\nnetwork_ms = %.3f\npass_ms = %.3f\npasses = %d\npass_each_ms = %s\nhistory = %s\nmodel_resolution = %.3f\n",
                          (int)getpid(), m->deviceName.c_str(), closing ? 1 : 0, m->cannot.empty() ? 1 : 0, kContentNames[m->content], s.enabled ? 1 : 0,
                          m->settings[SHV_CONTENT_DESKTOP].enabled ? 1 : 0, m->settings[SHV_CONTENT_VIDEO].enabled ? 1 : 0, m->settings[SHV_CONTENT_GAME].enabled ? 1 : 0,
-                         s.aside.c_str(), net.c_str(), why.c_str(), m->net ? m->netModel.c_str() : s.model.c_str(), m->net ? m->netTraining.c_str() : "",
+                         s.aside.c_str(), net.c_str(), why.c_str(), !m->netModel.empty() ? m->netModel.c_str() : s.model.c_str(), m->netTraining.c_str(),
                          m->sourceSize[0], m->sourceSize[1], m->netSize[0], m->netSize[1], m->netLast, m->allLast, s.passes, each,
                          m->historyNow == kFlowHistory ? "flow" : m->historyNow == kStillHistory ? "still" : "off", (double)s.modelResolution);
   if (n <= 0) return;
@@ -1294,12 +1380,15 @@ void tick(void *self, uint64_t presented) {
     for (uint32_t i = 0; i < kSlots; i++) {
       Module::Slot &s = m->slots[i];
       if (!s.pending) continue;
+      /* (0.5.6) run only once its own number is in the marks: the stamps' availability alone may be a record's sixteen before */
+      if (((const volatile uint32_t *)m->marks.mapped)[i] != (uint32_t)s.record) continue;
       uint64_t v[kStamps * 2] = {};
       const VkResult r = m->vk.GetQueryPoolResults(m->dev, m->queries, i * kStamps, kStamps, sizeof v, v, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
       bool all = r == VK_SUCCESS;
       for (uint32_t q = 0; q < kStamps; q++) all = all && v[q * 2 + 1];
       if (!all) continue;
       s.pending = false;
+      m->lateLast = std::max(m->lateLast, t - s.at), m->lateWorst = std::max(m->lateWorst, t - s.at);
       /* (0.3.1) the whole record · every pass from the first's start to the last's end (the stamps of passes that did not
          run are right after the last that did) */
       const double whole = (double)(v[(kStamps - 1) * 2] - v[0]) * m->nsPerTick * 1e-6,
@@ -1320,9 +1409,23 @@ void tick(void *self, uint64_t presented) {
       if (s.record != m->uploadRecord) m->netAllSum += net, m->netAllN++;
       if (m->uploadRecord && s.record == m->uploadRecord) m->uploadRan = true, m->uploadRecord = 0;
     }
+  const uint64_t done = doneThrough(m);
   if (m->net) {
-    m->net->present(presented, m->uploadRan);
+    m->net->present(presented, m->uploadRan, done);
     m->uploadRan = false;
+    /* (0.5.6) the sets of an entry that went, once the card has run the last record that used them */
+    for (auto &w : m->works)
+      for (size_t i = 0; i < w->netSets.size();) {
+        NetSets &n = w->netSets[i];
+        if (n.lastRecord <= done && !m->net->alive(n.serial)) {
+          if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
+          freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
+          freeImage(m, &n.proxy[0]), freeImage(m, &n.proxy[1]);
+          w->netSets.erase(w->netSets.begin() + (long)i);
+        } else {
+          i++;
+        }
+      }
     if (const uint32_t waits = m->net->chainTimeouts(); waits)
       for (Settings &s : m->settings)
         if (s.chain) s.chain = false, m->log("%u chained wait(s) of the network timed out: that frame was wrong · back to a barrier between launches", waits);
@@ -1351,9 +1454,10 @@ int status(void *self, char *out, size_t size) {
   else
     snprintf(net, sizeof net, "network: %s · ran on %ld frames, on the GPU mean %.2f ms, min %.2f, max %.2f · with a history %ld, without %ld", m->net->said().c_str(),
              m->netN, m->netN ? m->netSum / (double)m->netN : 0.0, m->netN ? m->netMin : 0.0, m->netMax, m->withHistory, m->withoutHistory);
-  const int n = snprintf(out, size, "viewer module: %s · %ld frames edited, %ld shown as they came while not ready, %ld left to a renderer in the game, %ld lost · %s",
-                         kContentNames[m->content], m->ran, m->skipped, m->asideFrames, m->lost, net);
-  m->netSum = 0.0, m->netN = 0, m->netMax = 0.0, m->netMin = 1e9, m->withHistory = m->withoutHistory = 0;
+  const int n = snprintf(out, size, "viewer module: %s · %ld frames edited, %ld shown as they came while not ready, %ld left to a renderer in the game, %ld lost · %s · "
+                         "the slowest record ran %.0f ms after it was recorded",
+                         kContentNames[m->content], m->ran, m->skipped, m->asideFrames, m->lost, net, m->lateLast * 1000.0);
+  m->netSum = 0.0, m->netN = 0, m->netMax = 0.0, m->netMin = 1e9, m->withHistory = m->withoutHistory = 0, m->lateLast = 0.0;
   return n;
 }
 

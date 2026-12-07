@@ -16,9 +16,25 @@ before DLSS. Left of the line: DLSS only. Right: DLSS + SpatialHub Neural. HUD f
 
 ---
 
-[New in 0.5.4](#new-in-054-no-more-hangs-when-the-network-changes-card) · [New in 0.5.2](#new-in-052-it-updates-itself) · [New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
+[New in 0.5.6](#new-in-056-changing-the-model-in-the-viewer-no-longer-crashes-it) · [New in 0.5.4](#new-in-054-no-more-hangs-when-the-network-changes-card) · [New in 0.5.2](#new-in-052-it-updates-itself) · [New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
 [Models](#models) · [Settings](#settings) · [Build and test](#build-and-test-developers) · [Licences](#licences) ·
 [Credits](#credits)
+
+## New in 0.5.6: changing the model in the viewer no longer crashes it
+
+- **Fixed a viewer crash when the model changed.** Changing the model in SpatialHub's panel while the viewer showed a
+  video (most often with *Compare* on) could lose the GPU and end the 3D session. The viewer module decided that a frame had
+  run on the card by looking at its timestamps, but a slot's timestamps from sixteen frames earlier were still there, so a
+  frame counted as run as soon as it was recorded. The old model's buffers, or the staging memory of the new model's
+  weights, were then freed while the card still had to use them. This was measured on 7 December 2026: the kernel logged
+  an MMU fault on the RTX 4090 (Xid 31 from a copy, then Xid 13 on every SM) and the viewer lost its device. Each frame now
+  writes its own number at its end, and nothing is freed until the card has written it.
+- **The frames keep their edit while the new model loads.** The new model is read and built on the plugin's own thread, as
+  before, but the frames go on with the model they had instead of showing the picture as it came. Its weights go to the
+  card a part with each frame (about 48 MiB), so no frame carries the whole 286 MiB copy. The frames change to the new
+  model once all of it is on the card, and the old model leaves the card after the last frame that used it has run.
+- **Graphs can be built as often as needed.** Each graph took slots for its kernels' parameters that were never given back,
+  which would have stopped the network after about 170 graphs (new sizes or models). Freed graphs now give them back.
 
 ## New in 0.5.4: no more hangs when the network changes card
 
