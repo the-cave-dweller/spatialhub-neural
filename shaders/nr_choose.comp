@@ -1,0 +1,43 @@
+#version 460
+/* nr_choose.comp — (0.5.0) the offload, on the card that shows the frame: which of the other card's answers lands in this
+   hold. One invocation. It reads the answers' heads in the shared ring (the other card writes them into the computer's
+   memory whenever it is done) and takes the newest that answers an earlier hold of this size, is not older than
+   `remoteLag` holds and has not landed yet. It decides once, before every pixel: the heads may change while a pass runs.
+
+   What it decides goes in the offload's state (binding 16): whether an answer lands, which, and the warp and the history the
+   carried edit is read with (that answer's hold's, or the last hold's when nothing lands). src/remote.h says the rest. */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 1) in;
+#define SHN_OFFLOAD 1
+#include "nr_frame.glsl"
+layout(std430, set = 0, binding = 15) coherent volatile readonly buffer Ring { uint ring[]; };
+
+void main() {
+  uint h = p.remoteSeq, best = 0u;
+  int slot = -1;
+  for (uint s = 0u; s < p.remoteRing; s++) {
+    uint at = p.remoteResultHeads + s * 4u;
+    uint seq = ring[at], w = ring[at + 1u], hh = ring[at + 2u];
+    if (seq == 0u || seq >= h || seq <= st.applied || seq + p.remoteLag < h || seq % p.remoteRing != s) continue;
+    if (w != p.validWidth || hh != p.validHeight) continue;
+    if (seq > best) best = seq, slot = int(s);
+  }
+  /* a reset (or a hold that does not follow the last) drops whatever is there: it is never put on later either */
+  bool fresh = slot >= 0 && p.historyValid != 0u;
+  if (slot >= 0) st.applied = best;
+  st.fresh = fresh ? 1u : 0u;
+  if (fresh) {
+    st.landedSeq = best, st.landedSlot = uint(slot);
+    uint z = uint(slot) * 9u;
+    st.prevOn = st.zones[z] > 0.5 ? 1u : 0u;
+    for (uint i = 0u; i < 8u; i++) st.prev[i] = st.zones[z + 1u + i];
+    st.historyValid = 1u;
+    st.lagCounts[min(h - best, 5u)]++;
+  } else {
+    st.prevOn = p.fovPrevOn;
+    st.prev[0] = p.fovPrevCx, st.prev[1] = p.fovPrevCy, st.prev[2] = p.fovPrevAx, st.prev[3] = p.fovPrevAy;
+    st.prev[4] = p.fovPrevTx, st.prev[5] = p.fovPrevTy, st.prev[6] = p.fovPrevBx, st.prev[7] = p.fovPrevBy;
+    st.historyValid = p.historyValid;
+    st.lagCounts[0]++;
+  }
+}

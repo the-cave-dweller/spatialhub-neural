@@ -46,16 +46,26 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <thread>
 
 #include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"         /* (0.4.0) foveation steered by the head */
 #include "passes.h"        /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
+#include "offload.h"   /* (0.5.0) the network on the other card */
+#include "remote.h"
 #include "nr_blend_spv.h"    /* generated from shaders/nr_blend.comp */
 #include "nr_blend_cache_spv.h"   /* the same with SHN_CACHE: it keeps the proxy too */
 #include "nr_cache_spv.h"    /* generated from shaders/nr_cache.comp */
 #include "nr_post_spv.h"     /* generated from shaders/nr_post.comp */
 #include "nr_pre_spv.h"      /* generated from shaders/nr_pre.comp */
+#include "nr_choose_spv.h"   /* (0.5.0) the offload's passes on this card (src/remote.h) */
+#include "nr_fetch_spv.h"
+#include "nr_send_spv.h"
+#include "nr_cache_offload_spv.h"
+#include "nr_pre_remote_spv.h"     /* and the other card's two (SHN_REMOTE) */
+#include "nr_blend_remote_spv.h"
 #include "presets.h"
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
@@ -119,6 +129,7 @@ struct Params {
   uint32_t cacheSlot;
   float cropLo, cropSpan;                 /* (0.4.2) the compare's crop of the grid (src/compare.h); 0 and 1: all of it */
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
+  remote::Params remote;                  /* (0.5.0) the offload to the other card (src/remote.h) */
 };
 
 /* what one stage works with at one size: made when a frame of that shape first comes, kept while they keep coming */
@@ -152,6 +163,28 @@ struct NetSets {
   fovea::Zone lastZone;              /* (0.4.0) the warp the history was written with (off: none) */
   fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
 };
+/* (0.5.0) the round trip's side on this card, for one size of the network's field (src/remote.h): the carried answer and the
+   proxy it stands on (one read while the other is written, by turns), the proxies kept per ring slot for answers to land on,
+   the offload's state, and the shared ring as this device imports it */
+struct Trip {
+  uint32_t width = 0, height = 0;
+  Image history[2], proxy[2];
+  Buffer proxies, state;
+  Buffer sent;   /* this hold's input on this card, before the copy takes it into the ring */
+  std::shared_ptr<remote::Ring> ring;
+  VkBuffer ringBuffer = VK_NULL_HANDLE;
+  VkDeviceMemory ringMemory = VK_NULL_HANDLE;
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  VkDescriptorSet carry[2] = {}, send[2] = {}, post[2] = {};   /* [turn] */
+  uint32_t turn = 0;
+  bool fresh = true;
+  uint64_t lastEvaluate = 0;
+  double lastAt = 0.0;
+  fovea::Zone lastZone;
+  uint32_t lagSeen[6] = {};   /* the state's counts when last read */
+  uint64_t usedFrame = 0;
+  double usedAt = 0.0;
+};
 struct Work {
   Shape shape;
   Image in, out, motion;
@@ -159,6 +192,7 @@ struct Work {
   VkDescriptorPool pool = VK_NULL_HANDLE;
   VkDescriptorSet set = VK_NULL_HANDLE;
   std::vector<NetSets> netSets;
+  std::vector<std::unique_ptr<Trip>> trips;   /* (0.5.0) */
   uint64_t usedFrame = 0;
   double usedAt = 0.0;
 };
@@ -291,12 +325,59 @@ struct Plugin {
   long presents = 0;
   double presentsSince = 0.0, fps = 0.0;   /* the game's frames a second (present) */
 
+  /* (0.5.0) THE NETWORK ON THE OTHER CARD (src/offload.h, src/remote.h, docs/DESIGN.md section 20) */
+  int offloadMode = offload::kAuto;   /* `offload`: auto · game · roundtrip · second */
+  std::string offloadCard;            /* `offload_card`: the other card's PCI address; empty, the first other NVIDIA card */
+  int offloadLag = 2;                 /* `offload_lag`: an answer lands at most this many holds after its own */
+  bool onRemote = false;              /* the network is on the other card now */
+  std::string offloadNow = "game", offloadWhy;   /* what the status file says: where, and why there */
+  bool hostMemory = false;            /* VK_EXT_external_memory_host is on in this device (the layer turns it on) */
+  PFN_vkGetMemoryHostPointerPropertiesEXT hostPointerProps = nullptr;
+  uint8_t uuid[16] = {};
+  std::string pci;
+  std::string displayPci;   /* SPATIALHUB_DISPLAY_PCI: the card the game's monitor hangs from, when SpatialHub's launcher says it */
+  /* the other card, opened on a thread of its own (making a device takes a few hundred milliseconds) */
+  std::unique_ptr<remote::Remote> remote;
+  std::string remoteOff;              /* why there is none */
+  std::thread opener;
+  std::atomic<int> openState{0};      /* 0 not asked · 1 opening · 2 done (remote or remoteOff) */
+  std::unique_ptr<remote::Remote> opened;
+  std::string openedWhy;
+  /* the game's card's network, out of use and waiting for the holds that used it to run before it goes */
+  std::unique_ptr<nrnet::Network> netRetired;
+  double retiredAt = 0.0;
+  /* Automatic: time the network here, decide, try, keep (offload::decide) */
+  enum { kMeasure = 0, kTrial = 1, kKeepGame = 2, kKeepRemote = 3 };
+  int autoPhase = kMeasure;
+  double phaseAt = 0.0, landedAt = 0.0;
+  uint64_t autoKey = 0;
+  double gameFps = 0.0, gameNetSum = 0.0;
+  long gameNetN = 0;
+  long phasePresents = 0;
+  double otherNetMs = 0.0;            /* the network on the other card, last measured */
+  offload::Decision decision;
+  offload::Link homeLink, otherLink;
+  bool linksRead = false;
+  /* measured in the round trip, a second's means */
+  double tripApplySum = 0.0, tripSendSum = 0.0, tripApplyMs = 0.0, tripSendMs = 0.0;
+  long tripN = 0;
+  remote::Numbers remoteNumbers;
+  double landedShare = 0.0;           /* of the holds, the part an answer landed in (last second) */
+  uint32_t lagShare[6] = {};          /* per mille, by age: none, 1..4 holds, older */
+  long tripHolds = 0;
+  uint32_t tripSize[2] = {0, 0};
+  VkDescriptorSetLayout tripSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout tripLayout = VK_NULL_HANDLE;
+  VkPipeline choosePipeline = VK_NULL_HANDLE, fetchPipeline = VK_NULL_HANDLE, carryPipeline = VK_NULL_HANDLE, sendPipeline = VK_NULL_HANDLE;
+
   /* each hold's four timestamps (start, before the network, after it, end): when all are there, the card ran it */
   struct Slot {
     bool pending = false, network = false;
     uint32_t stage = 0;
     uint64_t hold = 0;
     bool cached = false;   /* (0.3.0) its first pass carried the edit; the network did not run */
+    bool trip = false;     /* (0.5.0) a round-trip hold: start, before the landing, after the picture, after the send, end */
+    Trip *tripOf = nullptr;
   } slots[kSlots];
   /* the first timestamp each slot had when it was last read: until the card runs the slot's next hold, the pool still holds
      that one's, available */
@@ -395,6 +476,17 @@ void freeBuffer(Plugin *p, Buffer *b) {
   if (b->memory) p->vk.FreeMemory(p->dev, b->memory, nullptr);   /* unmaps it */
   *b = Buffer{};
 }
+/* (0.5.0) */
+void freeTrip(Plugin *p, Trip *t) {
+  for (int i = 0; i < 2; i++) freeImage(p, &t->history[i]), freeImage(p, &t->proxy[i]);
+  freeBuffer(p, &t->proxies), freeBuffer(p, &t->state), freeBuffer(p, &t->sent);
+  if (t->pool) p->vk.DestroyDescriptorPool(p->dev, t->pool, nullptr);
+  /* this device's import goes before the pages can */
+  if (t->ringBuffer) p->vk.DestroyBuffer(p->dev, t->ringBuffer, nullptr);
+  if (t->ringMemory) p->vk.FreeMemory(p->dev, t->ringMemory, nullptr);
+  t->ring.reset();
+  t->pool = VK_NULL_HANDLE, t->ringBuffer = VK_NULL_HANDLE, t->ringMemory = VK_NULL_HANDLE;
+}
 void freeWork(Plugin *p, Work *w) {
   for (NetSets &n : w->netSets) {
     if (n.pool) p->vk.DestroyDescriptorPool(p->dev, n.pool, nullptr);
@@ -402,6 +494,8 @@ void freeWork(Plugin *p, Work *w) {
     freeImage(p, &n.proxy[0]), freeImage(p, &n.proxy[1]);
   }
   w->netSets.clear();
+  for (auto &t : w->trips) freeTrip(p, t.get());
+  w->trips.clear();
   if (w->pool) p->vk.DestroyDescriptorPool(p->dev, w->pool, nullptr);
   freeImage(p, &w->in), freeImage(p, &w->out), freeImage(p, &w->motion);
   freeBuffer(p, &w->depth), freeBuffer(p, &w->params);
@@ -604,6 +698,115 @@ NetSets *netSetsFor(Plugin *p, Work *w, const nrnet::Entry *e, int pass, bool ca
   return &w->netSets.back();
 }
 
+/* (0.5.0) the round trip's side for a field of this size: made at the first hold of that size, kept with its Work */
+Trip *tripFor(Plugin *p, Work *w, uint32_t width, uint32_t height) {
+  for (auto &t : w->trips)
+    if (t->width == width && t->height == height) return t.get();
+  auto t = std::make_unique<Trip>();
+  t->width = width, t->height = height;
+  const VkExtent2D size{width, height};
+  const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  const uint64_t pixels = (uint64_t)width * height;
+  bool ok = true;
+  for (int i = 0; i < 2 && ok; i++)
+    ok = makeImage(p, &t->history[i], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage) && makeImage(p, &t->proxy[i], VK_FORMAT_R16G16B16A16_SFLOAT, size, usage);
+  ok = ok && makeBuffer(p, &t->proxies, pixels * remote::kProxyWords * 4 * remote::kRing, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false) &&
+       makeBuffer(p, &t->state, sizeof(remote::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
+       makeBuffer(p, &t->sent, pixels * remote::kSentWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+  if (ok) std::memset(t->state.mapped, 0, sizeof(remote::State));
+  if (ok && !p->counters.buffer)
+    ok = makeBuffer(p, &p->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
+         makeBuffer(p, &p->countersHost, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+  /* the ring: pages of the computer's memory, imported here and on the other card */
+  if (ok) t->ring = remote::makeRing(width, height, std::max<uint64_t>(p->remote ? p->remote->hostAlign() : 4096, 65536));
+  ok = ok && t->ring;
+  if (ok) {
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.pNext = &ext, ci.size = t->ring->layout.size;
+    ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    ok = p->vk.CreateBuffer(p->dev, &ci, nullptr, &t->ringBuffer) == VK_SUCCESS;
+    VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkMemoryRequirements mr{};
+    if (ok) p->vk.GetBufferMemoryRequirements(p->dev, t->ringBuffer, &mr);
+    ok = ok && p->hostPointerProps(p->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, t->ring->pages, &hp) == VK_SUCCESS;
+    VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, imp.pHostPointer = t->ring->pages;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &imp, ai.allocationSize = t->ring->layout.size;
+    ai.memoryTypeIndex = ok ? memoryType(p, mr.memoryTypeBits & hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) : UINT32_MAX;
+    ok = ok && ai.memoryTypeIndex != UINT32_MAX && p->vk.AllocateMemory(p->dev, &ai, nullptr, &t->ringMemory) == VK_SUCCESS &&
+         p->vk.BindBufferMemory(p->dev, t->ringBuffer, t->ringMemory, 0) == VK_SUCCESS;
+  }
+  if (ok) {
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * 6},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 * 6},
+                                          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * 6}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 6, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
+    ok = p->vk.CreateDescriptorPool(p->dev, &pi, nullptr, &t->pool) == VK_SUCCESS;
+    const VkDescriptorSetLayout layouts[6] = {p->tripSetLayout, p->tripSetLayout, p->tripSetLayout, p->tripSetLayout, p->setLayout, p->setLayout};
+    VkDescriptorSet sets[6] = {};
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = t->pool, ai.descriptorSetCount = 6, ai.pSetLayouts = layouts;
+    ok = ok && p->vk.AllocateDescriptorSets(p->dev, &ai, sets) == VK_SUCCESS;
+    if (ok) t->carry[0] = sets[0], t->carry[1] = sets[1], t->send[0] = sets[2], t->send[1] = sets[3], t->post[0] = sets[4], t->post[1] = sets[5];
+  }
+  if (!ok) {
+    p->log("the round trip could not be made ready for a %ux%u field (memory, or the computer's memory could not be imported)", width, height);
+    freeTrip(p, t.get());
+    return nullptr;
+  }
+  const VkDescriptorImageInfo in{p->sampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL}, inLinear{p->linearSampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL},
+      motion{p->sampler, w->motion.view, VK_IMAGE_LAYOUT_GENERAL}, out{VK_NULL_HANDLE, w->out.view, VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorBufferInfo params{w->params.buffer, 0, VK_WHOLE_SIZE}, counters{p->counters.buffer, 0, VK_WHOLE_SIZE},
+      ring{t->ringBuffer, 0, VK_WHOLE_SIZE}, state{t->state.buffer, 0, VK_WHOLE_SIZE}, proxies{t->proxies.buffer, 0, VK_WHOLE_SIZE},
+      sent{t->sent.buffer, 0, VK_WHOLE_SIZE};
+  for (int turn = 0; turn < 2; turn++) {
+    const VkDescriptorImageInfo histRead{p->linearSampler, t->history[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        histWrite{VK_NULL_HANDLE, t->history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        histLanded{VK_NULL_HANDLE, t->history[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        proxyRead{p->linearSampler, t->proxy[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        proxyWrite{VK_NULL_HANDLE, t->proxy[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        proxyLanded{VK_NULL_HANDLE, t->proxy[turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        histNow{p->linearSampler, t->history[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL},
+        proxyNow{p->linearSampler, t->proxy[1 - turn].view, VK_IMAGE_LAYOUT_GENERAL};
+    struct W {
+      uint32_t binding;
+      VkDescriptorType type;
+      const VkDescriptorImageInfo *image;
+      const VkDescriptorBufferInfo *buffer;
+    };
+    const auto write = [&](VkDescriptorSet set, std::initializer_list<W> list) {
+      std::vector<VkWriteDescriptorSet> wr;
+      for (const W &x : list) {
+        VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        d.dstSet = set, d.dstBinding = x.binding, d.descriptorCount = 1, d.descriptorType = x.type, d.pImageInfo = x.image, d.pBufferInfo = x.buffer;
+        wr.push_back(d);
+      }
+      p->vk.UpdateDescriptorSets(p->dev, (uint32_t)wr.size(), wr.data(), 0, nullptr);
+    };
+    const VkDescriptorType cis = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, si = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ub = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                           sb = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    /* choose, fetch and the carry */
+    write(t->carry[turn], {{0, cis, &in, nullptr}, {2, ub, nullptr, &params}, {4, cis, &motion, nullptr}, {6, cis, &inLinear, nullptr},
+                           {7, cis, &histRead, nullptr}, {8, si, &histWrite, nullptr}, {10, cis, &proxyRead, nullptr}, {11, si, &proxyWrite, nullptr},
+                           {12, sb, nullptr, &counters}, {15, sb, nullptr, &ring}, {16, sb, nullptr, &state}, {17, sb, nullptr, &proxies},
+                           {18, si, &histLanded, nullptr}, {19, si, &proxyLanded, nullptr}});
+    /* the send: what the carry has just written */
+    write(t->send[turn], {{2, ub, nullptr, &params}, {7, cis, &histNow, nullptr}, {10, cis, &proxyNow, nullptr}, {15, sb, nullptr, &sent},
+                          {16, sb, nullptr, &state}, {17, sb, nullptr, &proxies}});
+    /* back to the picture, as nr_post.comp always does */
+    write(t->post[turn], {{0, cis, &in, nullptr}, {1, si, &out, nullptr}, {2, ub, nullptr, &params}, {6, cis, &inLinear, nullptr}, {7, cis, &histNow, nullptr}});
+  }
+  p->log("the round trip made ready for a %ux%u field: %.1f MB out and %.1f MB back a hold, a ring of %llu MB in the computer's memory", width, height,
+         (double)pixels * offload::kBytesOut / 1e6, (double)pixels * offload::kBytesBack / 1e6, (unsigned long long)(t->ring->layout.size >> 20));
+  w->trips.push_back(std::move(t));
+  return w->trips.back().get();
+}
+
 /* ---------- the interface ---------- */
 void destroyPlugin(void *self);
 
@@ -745,6 +948,52 @@ void *create(const ShnHost *host, const ShnDeviceInfo *info) {
          makeBuffer(p.get(), &p->saliency, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     if (ok) std::memset(p->saliency.mapped, 0, (size_t)p->saliency.size);
   }
+  /* (0.5.0) the round trip's passes on this card, with a layout of their own (src/remote.h): the colour, the parameters,
+     the motion, the carried answer and its proxy read and written, the counters, the ring, the offload's state, the proxies
+     kept per slot, and where an answer lands */
+  if (ok) {
+    const VkDescriptorType cis = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, si = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sb = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    const VkDescriptorSetLayoutBinding tb[] = {{0, cis, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {4, cis, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {6, cis, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {7, cis, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {8, si, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {10, cis, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, {11, si, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {12, sb, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {15, sb, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {16, sb, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {17, sb, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                               {18, si, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  {19, si, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo tl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    tl.bindingCount = (uint32_t)(sizeof tb / sizeof tb[0]), tl.pBindings = tb;
+    VkPipelineLayoutCreateInfo tp{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    if (p->vk.CreateDescriptorSetLayout(p->dev, &tl, nullptr, &p->tripSetLayout) == VK_SUCCESS) {
+      tp.setLayoutCount = 1, tp.pSetLayouts = &p->tripSetLayout;
+      if (p->vk.CreatePipelineLayout(p->dev, &tp, nullptr, &p->tripLayout) != VK_SUCCESS) p->tripLayout = VK_NULL_HANDLE;
+    }
+    if (p->tripLayout) {
+      const VkPipelineLayout mainLayout = p->layout;
+      p->layout = p->tripLayout;   /* makePipeline takes the module's layout */
+      p->choosePipeline = makePipeline(p.get(), kNrChooseSpv, sizeof kNrChooseSpv);
+      p->fetchPipeline = makePipeline(p.get(), kNrFetchSpv, sizeof kNrFetchSpv);
+      p->carryPipeline = makePipeline(p.get(), kNrCacheOffloadSpv, sizeof kNrCacheOffloadSpv);
+      p->sendPipeline = makePipeline(p.get(), kNrSendSpv, sizeof kNrSendSpv);
+      p->layout = mainLayout;
+    }
+    for (uint32_t i = 0; i < info->extension_count; i++)
+      p->hostMemory = p->hostMemory || !std::strcmp(info->extensions[i], VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    p->hostPointerProps = (PFN_vkGetMemoryHostPointerPropertiesEXT)host->device_proc(host->context, "vkGetMemoryHostPointerPropertiesEXT");
+    if (!p->hostPointerProps) p->hostMemory = false;
+    /* this card, as the other one is told apart from it: its UUID and its PCI address */
+    if (auto props2 = (PFN_vkGetPhysicalDeviceProperties2)host->instance_proc(host->context, "vkGetPhysicalDeviceProperties2")) {
+      VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+      VkPhysicalDevicePCIBusInfoPropertiesEXT bus{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+      VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      p2.pNext = &id, id.pNext = &bus;
+      props2(p->pd, &p2);
+      std::memcpy(p->uuid, id.deviceUUID, 16);
+      char t[32];
+      std::snprintf(t, sizeof t, "%04x:%02x:%02x.%x", bus.pciDomain, bus.pciBus, bus.pciDevice, bus.pciFunction);
+      p->pci = t;
+    }
+  }
+  if (const char *e = std::getenv("SPATIALHUB_DISPLAY_PCI")) p->displayPci = e;
   if (const char *e = std::getenv("SPATIALHUB_NEURAL_DUMP_AT")) p->dumpAt = std::atol(e);
   if (const char *e = std::getenv("SPATIALHUB_NEURAL_DUMP_DIR"); e && e[0]) p->dumpDir = e;
   else p->dumpDir = p->stateDir;
@@ -765,12 +1014,20 @@ void destroyPlugin(void *self) {
   Plugin *p = (Plugin *)self;
   if (!p) return;
   p->net.reset();   /* joins its thread; the device is idle */
+  p->netRetired.reset();
+  /* (0.5.0) the other card: its network, its thread and its device */
+  if (p->opener.joinable()) p->opener.join();
+  p->opened.reset();
+  p->remote.reset();
   for (auto &w : p->works) freeWork(p, w.get());
   for (Dump &d : p->dumps) freeBuffer(p, &d.in), freeBuffer(p, &d.out), freeBuffer(p, &d.motion);
   freeBuffer(p, &p->counters), freeBuffer(p, &p->countersHost), freeBuffer(p, &p->saliency);
   if (p->queries) p->vk.DestroyQueryPool(p->dev, p->queries, nullptr);
-  for (VkPipeline pipeline : {p->pipeline, p->prePipeline, p->blendPipeline, p->postPipeline, p->cachePipeline, p->blendCachePipeline, p->saliencyPipeline})
+  for (VkPipeline pipeline : {p->pipeline, p->prePipeline, p->blendPipeline, p->postPipeline, p->cachePipeline, p->blendCachePipeline, p->saliencyPipeline,
+                              p->choosePipeline, p->fetchPipeline, p->carryPipeline, p->sendPipeline})
     if (pipeline) p->vk.DestroyPipeline(p->dev, pipeline, nullptr);
+  if (p->tripLayout) p->vk.DestroyPipelineLayout(p->dev, p->tripLayout, nullptr);
+  if (p->tripSetLayout) p->vk.DestroyDescriptorSetLayout(p->dev, p->tripSetLayout, nullptr);
   if (p->layout) p->vk.DestroyPipelineLayout(p->dev, p->layout, nullptr);
   if (p->setLayout) p->vk.DestroyDescriptorSetLayout(p->dev, p->setLayout, nullptr);
   if (p->sampler) p->vk.DestroySampler(p->dev, p->sampler, nullptr);
@@ -811,6 +1068,9 @@ void configure(void *self, const char *text) {
     p->passScale[k] = 0.0f, p->passIntensity[k] = 1.0f, p->passStyle[k] = -1;
     p->passBase[k] = p->passTone[k] = p->passStructure[k] = p->passSkin[k] = Plugin::kAsFirst;
   }
+  const int offloadBefore = p->offloadMode;
+  const std::string offloadCardBefore = p->offloadCard;
+  p->offloadMode = offload::kAuto, p->offloadCard.clear(), p->offloadLag = 2;
   const bool wasAuto = p->autoPlacement;
   p->autoPlacement = false;
   const auto preset = [&](int i) {
@@ -895,8 +1155,18 @@ void configure(void *self, const char *text) {
     else if (k == "motion_sign") p->motionSign = std::atof(v.c_str()) < 0.0 ? -1.0f : 1.0f;
     /* the layer reads this line too: with `auto` it offers both stages and this plugin takes one */
     else if (k == "placement") p->autoPlacement = v == "auto";
+    /* (0.5.0) which card runs the network (src/offload.h) */
+    else if (k == "offload") p->offloadMode = offload::modeNamed(v);
+    else if (k == "offload_card") p->offloadCard = v == "auto" ? std::string() : v;
+    else if (k == "offload_lag") p->offloadLag = std::max(1, std::min(3, std::atoi(v.c_str())));
   }
   if (p->autoPlacement != wasAuto) p->actingAfter = false, p->beforeMissed = 0, p->beforeOffered = 0;
+  /* (0.5.0) any change of the settings: Automatic looks again (the network may cost something else now) */
+  p->autoKey = 0;
+  if (p->offloadCard != offloadCardBefore && p->openState.load() == 2 && !p->onRemote) {
+    p->remote.reset(), p->remoteOff.clear(), p->openState = 0;   /* another card asked for: opened again when wanted */
+  }
+  if (p->offloadMode != offloadBefore) p->log("offload: %s", offload::kModeNames[p->offloadMode]);
   /* (0.4.2) a look and no other model: the page's model with that look. The swap goes after every line, the panel's own
      line among them (it puts the edit on the right) */
   if (!p->vsLines.empty() && p->compareModel.empty()) p->compareModel = p->model;
@@ -1008,6 +1278,377 @@ void wearLook(Plugin *p, const cmp::Look &l) {
   p->colorStrength = l.colorStrength, p->exposure = l.exposure, p->autoMask = l.autoMask;
 }
 
+/* the stored vector times this is the step to where the pixel was, in parts of the picture */
+void motionScaleOf(const Plugin *p, const ShnFrame *f, const Shape &s, float motionScale[2]) {
+  motionScale[0] = motionScale[1] = 0.0f;
+  if (!s.hasMotion) return;
+  if (f->flags & SHN_FRAME_MOTION_SCALE) {   /* the game's own word: stored times this is render pixels */
+    motionScale[0] = f->motion_scale[0] / (float)std::max(1u, f->render_extent.width ? f->render_extent.width : s.extent.width);
+    motionScale[1] = f->motion_scale[1] / (float)std::max(1u, f->render_extent.height ? f->render_extent.height : s.extent.height);
+  } else if (p->motionUnits == 1) {
+    const VkExtent2D render = f->render_extent.width ? f->render_extent : s.extent;
+    motionScale[0] = 1.0f / (float)render.width, motionScale[1] = 1.0f / (float)render.height;
+  } else if (p->motionUnits == 2) {
+    motionScale[0] = motionScale[1] = 1.0f;
+  } else if (p->motionUnits == 3) {
+    motionScale[0] = 0.5f, motionScale[1] = -0.5f;
+  } else {
+    motionScale[0] = 1.0f / (float)f->motion.extent.width, motionScale[1] = 1.0f / (float)f->motion.extent.height;
+  }
+  motionScale[0] *= p->motionSign, motionScale[1] *= p->motionSign;
+}
+
+/* ---------- (0.5.0) the network on the other card ---------- */
+enum Where { kWhereGame = 0, kWhereRemote = 1, kWhereWait = 2, kWhereAside = 3 };
+
+/* the other card's device, made on a thread of its own the first time a mode may want it */
+void openRemote(Plugin *p) {
+  if (p->openState.load() == 2 && p->opened) p->remote = std::move(p->opened);
+  if (p->openState.load() == 2 && !p->remote && p->remoteOff.empty()) p->remoteOff = p->openedWhy.empty() ? "the other card could not be opened" : p->openedWhy;
+  if (p->openState.load() != 0) return;
+  if (!p->hostMemory) {
+    p->remoteOff = "VK_EXT_external_memory_host is not on in the game's device (SpatialHub's layer turns it on: an older layer?)";
+    p->openState = 2;
+    return;
+  }
+  if (!p->tripLayout || !p->choosePipeline || !p->fetchPipeline || !p->carryPipeline || !p->sendPipeline) {
+    p->remoteOff = "the round trip's passes could not be made on the game's card";
+    p->openState = 2;
+    return;
+  }
+  remote::Options o;
+  o.logContext = p->host.context, o.log = p->host.log;
+  std::memcpy(o.homeUuid, p->uuid, 16);
+  o.wantPci = p->offloadCard;
+  o.preSpv = kNrPreRemoteSpv, o.preBytes = sizeof kNrPreRemoteSpv, o.blendSpv = kNrBlendRemoteSpv, o.blendBytes = sizeof kNrBlendRemoteSpv;
+  o.paramsBytes = sizeof(Params), o.fullWidthAt = offsetof(Params, fullWidth), o.fullHeightAt = offsetof(Params, fullHeight);
+  o.blendScaleAt = offsetof(Params, blendScale);
+  if (p->opener.joinable()) p->opener.join();
+  p->openState = 1;
+  p->opener = std::thread([p, o] {
+    std::string why;
+    auto r = remote::Remote::open(o, &why);
+    p->opened = std::move(r);
+    p->openedWhy = why;
+    p->openState = 2;
+  });
+}
+
+/* where the network runs for this hold, and the moves between the cards. A move never happens inside a hold that may still
+   be using what moves: the game's card's network waits for its holds to run (present() lets it go), the other card's stops
+   idle */
+int steerOffload(Plugin *p, const ShnFrame *f, const Shape &s) {
+  const double t = now();
+  const bool comparing = p->compare && !p->compareModel.empty() && (p->compareModel != p->model || !p->vsLines.empty());
+  const auto goGame = [&](const std::string &why) {
+    if (p->onRemote) {
+      p->remote->stopNetwork();
+      p->onRemote = false, p->netTried = false;
+      p->log("offload: the network goes back to the game's card (%s)", why.c_str());
+    }
+    p->offloadNow = "game", p->offloadWhy = why;
+  };
+  /* Automatic where the game is drawn on one card and its monitor hangs from the other («Tarjeta de render»): the frame crosses
+     to the monitor's card anyway, so the network runs there, in SpatialHub's viewer, on the finished frame. SpatialHub's
+     launcher names the monitor's card only where its viewer has the plugin's module */
+  const bool drawnElsewhere = !p->displayPci.empty() && !p->pci.empty() && p->displayPci != p->pci;
+  if (p->offloadMode == offload::kSecond || (p->offloadMode == offload::kAuto && drawnElsewhere)) {
+    goGame(p->offloadMode == offload::kSecond ? "the other card shows the frame and runs the network in SpatialHub's viewer"
+                                              : "the game is drawn on this card and shown by " + p->displayPci +
+                                                    ": that card runs the network in SpatialHub's viewer (Automatic)");
+    p->offloadNow = "second";
+    return kWhereAside;
+  }
+  if (p->offloadMode == offload::kGame) {
+    goGame("chosen");
+    return kWhereGame;
+  }
+  openRemote(p);
+  bool want = false;
+  std::string why;
+  if (p->onRemote && p->remote) {
+    const std::string state = p->remote->networkState();
+    if (state.rfind("failed", 0) == 0) {
+      p->remoteOff = "the network failed on " + p->remote->name() + ": " + state.substr(8);
+      p->autoPhase = Plugin::kKeepGame;
+    }
+  }
+  const bool usable = p->remote && p->remoteOff.empty();
+  if (p->offloadMode == offload::kRoundTrip) {
+    if (!usable && p->openState.load() != 2) {
+      p->offloadNow = "opening", p->offloadWhy = "opening the other card";
+      return kWhereWait;
+    }
+    if (!usable) why = p->remoteOff;
+    else if (!s.hasMotion || !p->history) why = "the frame has no motion vectors to carry the edit along";
+    else if (p->passes > 1) why = "more than one pass: the round trip carries one";
+    else if (comparing) why = "the compare line runs two models: both stay on the game's card";
+    else want = true;
+  } else {
+    /* Automatic (offload.h, decide): time the network here, decide, try it, keep it */
+    const uint64_t key = ((uint64_t)s.extent.width << 40) ^ ((uint64_t)s.extent.height << 20) ^ (uint64_t)(p->modelResolution * 1000.0f) ^
+                         ((uint64_t)p->passes << 60) ^ (comparing ? 1ull << 62 : 0) ^ (p->fov.on ? 1ull << 63 : 0) ^ 1;
+    if (key != p->autoKey) {
+      p->autoKey = key, p->autoPhase = Plugin::kMeasure, p->phaseAt = t, p->gameNetSum = 0.0, p->gameNetN = 0, p->phasePresents = 0;
+    }
+    switch (p->autoPhase) {
+      case Plugin::kMeasure: {
+        why = "timing the network on the game's card";
+        if (t - p->phaseAt < 3.0 || p->gameNetN < 30 || p->openState.load() == 1) break;
+        if (!p->linksRead) {
+          p->homeLink = remote::readLink(p->pci);
+          if (p->remote) p->otherLink = remote::readLink(p->remote->pci());
+          p->linksRead = true;
+        }
+        offload::Inputs in;
+        in.otherCard = p->remote != nullptr || p->remoteOff.find("no other") == std::string::npos;
+        in.capable = usable;
+        in.motion = s.hasMotion && p->history, in.onePass = p->passes == 1, in.compare = comparing;
+        in.pixels = (double)p->netSize[0] * p->netSize[1];
+        in.gameNetMs = p->gameNetSum / (double)p->gameNetN;
+        in.otherNetMs = p->otherNetMs;
+        in.fps = (double)p->phasePresents / (t - p->phaseAt);
+        in.home = p->homeLink, in.other = p->otherLink, in.maxLag = p->offloadLag;
+        if (!p->remote) in.otherCard = false;
+        p->decision = offload::decide(in);
+        p->log("offload, automatic: the network %.2f ms on the game's card at %.1f frames a second, %ux%u · round trip: %.1f MB out, %.1f MB back, %.2f ms on "
+               "the game's card, answers in %.2f ms (%d hold(s)) · %s: %s",
+               in.gameNetMs, in.fps, p->netSize[0], p->netSize[1], p->decision.est.outMb, p->decision.est.backMb, p->decision.est.homeMs,
+               p->decision.est.latencyMs, p->decision.est.lagHolds, p->decision.roundTrip ? "trying it" : "the game's card", p->decision.why.c_str());
+        if (p->decision.roundTrip) {
+          p->autoPhase = Plugin::kTrial, p->phaseAt = t, p->gameFps = in.fps, p->landedAt = 0.0;
+        } else {
+          p->autoPhase = Plugin::kKeepGame;
+        }
+        why = p->decision.why;
+        break;
+      }
+      case Plugin::kTrial: {
+        want = usable;
+        why = "trying the other card";
+        if (!usable) {
+          p->autoPhase = Plugin::kKeepGame, want = false, why = p->remoteOff;
+          break;
+        }
+        if (p->landedAt <= 0.0) {
+          if (p->landedShare > 0.0) p->landedAt = t, p->phasePresents = 0;
+          else if (t - p->phaseAt > 20.0) p->autoPhase = Plugin::kKeepGame, want = false, why = "tried: the other card gave no answers";
+          break;
+        }
+        if (t - p->landedAt < 3.0) break;
+        const double fps = (double)p->phasePresents / (t - p->landedAt);
+        char line[200];
+        if (fps < p->gameFps * 0.97) {
+          std::snprintf(line, sizeof line, "tried: %.1f frames a second with the round trip against %.1f on the game's card", fps, p->gameFps);
+          p->autoPhase = Plugin::kKeepGame, want = false;
+        } else if (p->landedShare < 0.5) {
+          std::snprintf(line, sizeof line, "tried: answers landed in only %.0f %% of the holds", p->landedShare * 100.0);
+          p->autoPhase = Plugin::kKeepGame, want = false;
+        } else {
+          std::snprintf(line, sizeof line, "tried: %.1f frames a second with the round trip against %.1f on the game's card", fps, p->gameFps);
+          p->autoPhase = Plugin::kKeepRemote;
+        }
+        why = line;
+        p->decision.why = line;
+        p->log("offload, automatic: %s · %s", line, want ? "the other card keeps it" : "back to the game's card");
+        break;
+      }
+      case Plugin::kKeepRemote:
+        want = usable;
+        why = usable ? p->decision.why : p->remoteOff;
+        break;
+      default:
+        why = p->decision.why.empty() ? p->remoteOff : p->decision.why;
+        break;
+    }
+  }
+  if (!want) {
+    goGame(why);
+    return kWhereGame;
+  }
+  if (!p->onRemote) {
+    /* the game's card lets its network go first: its holds may still be running */
+    if (p->net) {
+      p->netRetired = std::move(p->net);
+      p->retiredAt = t, p->netTried = false;
+      p->log("offload: the network moves to %s (%s); the game's card lets its own go once its holds have run", p->remote->name().c_str(), why.c_str());
+    }
+    if (p->netRetired) {
+      p->offloadNow = "moving", p->offloadWhy = why;
+      return kWhereWait;
+    }
+    std::string missing;
+    nrnet::Where where = nrnet::find(&missing, p->model);
+    if (where.model.empty()) where = nrnet::find(&missing);
+    if (where.kernels.empty() || where.model.empty() || !p->remote->startNetwork(where, &missing)) {
+      p->remoteOff = "the network could not start on " + p->remote->name() + ": " + missing;
+      p->autoPhase = Plugin::kKeepGame;
+      goGame(p->remoteOff);
+      return kWhereGame;
+    }
+    p->onRemote = true, p->tripHolds = 0;
+  }
+  (void)f;
+  p->offloadNow = "roundtrip", p->offloadWhy = why;
+  return kWhereRemote;
+}
+
+/* a hold with the network on the other card (src/remote.h): the answer that has come back lands and is carried to this frame,
+   the picture as always, and this hold's input goes */
+uint32_t recordTrip(Plugin *p, const ShnFrame *f, Shape s, uint32_t si) {
+  const VkCommandBuffer cb = f->command_buffer;
+  if (!p->modelOff.empty()) {
+    sayNetwork(p, p->modelOff);
+    p->netSkipped++;
+    return SHN_RECORD_NOTHING;
+  }
+  remote::Remote *r = p->remote.get();
+  const bool apply = r->networkState() == "ready";
+  /* the network's field: the first pass's, with its foveation (no faces' column: their tiles stay on the game's card) */
+  bool fovNow = false;
+  if (p->fov.on) {
+    const bool moving = p->fov.follow != fovea::kMiddle && s.hasMotion;
+    p->fovZone = p->steer.update(p->fov, s.extent.width, s.extent.height, moving ? (const fovea::Cell *)p->saliency.mapped : nullptr);
+    const double share = fovea::span(p->steer.centred.x, p->fov.contour) * fovea::span(p->steer.centred.y, p->fov.contour);
+    fovNow = share < 0.95;
+    p->fovStoodDown = !fovNow;
+  }
+  const float scale = p->modelResolution;
+  uint32_t vw = scale >= 0.999f ? s.extent.width : std::max(64u, (uint32_t)std::lround((double)s.extent.width * scale)),
+           vh = scale >= 0.999f ? s.extent.height : std::max(64u, (uint32_t)std::lround((double)s.extent.height * scale));
+  p->fovUniform[0] = vw, p->fovUniform[1] = vh;
+  fovNow = fovNow && p->later.area[0];
+  if (fovNow) {
+    vw = fovea::gridSize(vw, p->steer.centred.x, p->fov.contour), vh = fovea::gridSize(vh, p->steer.centred.y, p->fov.contour);
+    p->fovShare = (float)((double)vw * vh / ((double)p->fovUniform[0] * p->fovUniform[1]));
+  } else {
+    p->fovShare = 1.0f;
+  }
+  p->fovActive = fovNow, p->facesActive = false;
+  p->netSize[0] = p->tripSize[0] = vw, p->netSize[1] = p->tripSize[1] = vh;
+  Work *w = workFor(p, s);
+  if (!w) return SHN_RECORD_NOTHING;
+  Trip *t = tripFor(p, w, vw, vh);
+  if (!t) {
+    p->remoteOff = "the round trip could not be made ready on the game's card";
+    return SHN_RECORD_NOTHING;
+  }
+  r->attach(t->ring);
+  r->setModel(p->model, p->chain ? 1 : 0);
+  const double now_ = now();
+  w->usedFrame = t->usedFrame = f->frame + 1, w->usedAt = t->usedAt = now_;
+  const uint64_t hold = ++p->holds;
+  const uint32_t slot = (uint32_t)(hold % kSlots);
+  if (p->slots[slot].pending) p->lost++;
+  p->slots[slot] = {true, true, si, hold, false, true, t};
+  p->lastRecordedAt = now_;
+  p->tripHolds++;
+  float motionScale[2];
+  motionScaleOf(p, f, s, motionScale);
+  const bool follows = !t->fresh && f->evaluate > t->lastEvaluate && f->evaluate - t->lastEvaluate <= 4 && now_ - t->lastAt < 0.25;
+  const bool useHistory = p->history && s.hasMotion && follows && !(f->flags & SHN_FRAME_RESET);
+  (useHistory ? p->historyHolds : p->freshHolds)++;
+
+  Params params{};
+  params.size[0] = (int32_t)s.extent.width, params.size[1] = (int32_t)s.extent.height;
+  params.stage = (int32_t)f->stage, params.hasMotion = s.hasMotion ? 1 : 0, params.debug = p->debug;
+  params.strength = std::min(1.0f, p->intensity);
+  params.split = p->compare ? p->split : 1.0f, params.side = p->compare && p->editRight ? 1.0f : 0.0f;
+  params.white = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 2.0f : 1.0f;
+  params.autoMask = p->autoMask ? 1.0f : 0.0f;
+  params.paperWhite = 1.0f / p->exposure, params.colorStrength = p->colorStrength;
+  params.intensity = p->intensity, params.localTone = p->localTone, params.localStructure = p->localStructure, params.skinStructure = p->skinStructure;
+  params.style = (float)p->style;
+  params.gradeShadows = p->gradeShadows, params.gradeContrast = p->gradeContrast, params.gradeSaturation = p->gradeSaturation, params.gradeWarmth = p->gradeWarmth;
+  params.motionScaleX = motionScale[0], params.motionScaleY = motionScale[1];
+  params.cacheLow = p->cacheLow, params.cacheHigh = p->cacheHigh, params.cacheSlot = slot;
+  params.fullWidth = vw, params.fullHeight = vh, params.validWidth = vw, params.validHeight = vh;   /* the other card puts its padded field */
+  params.seed = p->history && s.hasMotion ? (uint32_t)(hold * kPasses) : 0u;
+  params.scaled = vw != s.extent.width || vh != s.extent.height || fovNow ? 1u : 0u;
+  params.historyValid = useHistory ? 1u : 0u;
+  params.blendScale = 1.0f;   /* the other card puts its model's own */
+  params.cropLo = 0.0f, params.cropSpan = 1.0f;
+  if (fovNow) {
+    params.fov.on = 1, params.fov.ratio = p->fov.contour, params.fov.overlay = p->fov.overlay ? 1u : 0u;
+    fovea::pack(p->fovZone, params.fov.now);
+    if (t->lastZone.on) params.fov.prevOn = 1, fovea::pack(t->lastZone, params.fov.prev);
+    (useHistory ? p->fovHistoryKept : p->fovFresh)++;
+  }
+  t->lastZone = fovNow ? p->fovZone : fovea::Zone{};
+  params.remote = remote::paramsFor(t->ring->layout, (uint32_t)hold, (uint32_t)p->offloadLag);
+  r->post((uint32_t)hold, &params, sizeof params);
+
+  const VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kCopy = VK_PIPELINE_STAGE_TRANSFER_BIT, kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  const VkPipelineStageFlagBits kDone = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+  const VkAccessFlags kReadWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  const uint32_t gx = (vw + 7) / 8, gy = (vh + 7) / 8, turn = t->turn;
+  p->vk.CmdResetQueryPool(cb, p->queries, slot * kStamps, kStamps);
+  p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps);
+  sync(p, cb, kAll, VK_ACCESS_MEMORY_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  fresh(p, cb, w->in.image), fresh(p, cb, w->out.image), fresh(p, cb, w->motion.image);
+  if (t->fresh) {
+    for (int i = 0; i < 2; i++) fresh(p, cb, t->history[i].image), fresh(p, cb, t->proxy[i].image);
+    t->fresh = false;
+  }
+  transfer(p, cb, f->color.image, layoutOf(f->color), f->color.format, w->in.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, s.extent, s.extent);
+  if (s.hasMotion)
+    transfer(p, cb, f->motion.image, layoutOf(f->motion), f->motion.format, w->motion.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16_SFLOAT, f->motion.extent,
+             s.extent);
+  p->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
+  p->vk.CmdFillBuffer(cb, p->counters.buffer, slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t), 0);
+  sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
+  p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps + 1);
+  /* does an answer land? (one invocation: the heads may change while a pass runs) · it lands · carried to this frame */
+  p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->tripLayout, 0, 1, &t->carry[turn], 0, nullptr);
+  p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->choosePipeline);
+  p->vk.CmdDispatch(cb, 1, 1, 1);
+  sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+  p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->fetchPipeline);
+  p->vk.CmdDispatch(cb, gx, gy, 1);
+  sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, kReadWrite);
+  p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->carryPipeline);
+  p->vk.CmdDispatch(cb, gx, gy, 1);
+  sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute | kCopy, kReadWrite | VK_ACCESS_TRANSFER_READ_BIT);
+  const VkBufferCopy counted{slot * 2 * sizeof(uint32_t), slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t)};
+  p->vk.CmdCopyBuffer(cb, p->counters.buffer, p->countersHost.buffer, 1, &counted);
+  if (apply) {
+    /* back to the game's picture, as always (until the other card's network is ready the picture goes on untouched) */
+    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->postPipeline);
+    p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &t->post[turn], 0, nullptr);
+    p->vk.CmdDispatch(cb, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
+    sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    transfer(p, cb, w->out.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT, f->color.image, layoutOf(f->color), f->color.format, s.extent, s.extent);
+  }
+  /* what comes next, the upscaler's kernels first, sees it */
+  sync(p, cb, kCopy | kCompute, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, kAll, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps + 2);
+  /* this hold's input, into the computer's memory: its number first, the input, its number again. Nothing after this hold
+     waits for it but those two numbers */
+  const remote::Layout &l = t->ring->layout;
+  const VkDeviceSize head = l.inputHeads + (hold % remote::kRing) * 16;
+  p->vk.CmdFillBuffer(cb, t->ringBuffer, head, 4, (uint32_t)hold);
+  sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_WRITE_BIT);
+  p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->sendPipeline);
+  p->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->tripLayout, 0, 1, &t->send[turn], 0, nullptr);
+  p->vk.CmdDispatch(cb, gx, gy, 1);
+  sync(p, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT);
+  const VkBufferCopy out{0, l.input + (hold % remote::kRing) * l.inputStride, (VkDeviceSize)vw * vh * remote::kSentWords * 4};
+  p->vk.CmdCopyBuffer(cb, t->sent.buffer, t->ringBuffer, 1, &out);
+  sync(p, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT);
+  p->vk.CmdFillBuffer(cb, t->ringBuffer, head + 4, 4, (uint32_t)hold);
+  sync(p, cb, kCopy | kCompute, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  for (uint32_t q = 3; q < kStamps; q++) p->vk.CmdWriteTimestamp(cb, kDone, p->queries, slot * kStamps + q);
+  t->turn = 1 - turn, t->lastEvaluate = f->evaluate, t->lastAt = now_;
+  p->netSaid.clear(), p->toldWaiting = false;
+  if (!p->toldShape || w->usedFrame == 1) {
+    p->toldShape = true;
+    p->log("%s the upscaler: colour %ux%u format %d · the network on %ux%u of it, on %s (the round trip)", si ? "after" : "before", s.extent.width, s.extent.height,
+           (int)s.format, vw, vh, r->name().c_str());
+  }
+  p->held[si]++;
+  return SHN_RECORD_DONE | SHN_RECORD_COMPUTE_STATE;
+}
+
 uint32_t record(void *self, const ShnFrame *f) {
   Plugin *p = (Plugin *)self;
   if (!p->enabled || !f || f->struct_size < sizeof(ShnFrame) || f->color.image == VK_NULL_HANDLE) return SHN_RECORD_NOTHING;
@@ -1058,6 +1699,17 @@ uint32_t record(void *self, const ShnFrame *f) {
                 (!f->queue_flags || (f->queue_flags & VK_QUEUE_GRAPHICS_BIT)) && formatHas(p, f->motion.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                 f->motion.extent.width > 1;
 
+  /* (0.5.0) which card runs the network: this one, the other one (the round trip), or (the other card shows the frame and runs
+     it in SpatialHub's viewer) none in the game */
+  if (p->network) {
+    const int where = steerOffload(p, f, s);
+    if (where == kWhereAside) return SHN_RECORD_NOTHING;
+    if (where == kWhereWait) {
+      p->netSkipped++;
+      return SHN_RECORD_NOTHING;
+    }
+    if (where == kWhereRemote) return recordTrip(p, f, s, si);
+  }
   /* the network, when its size for every pass is ready. Until then, and whenever it cannot run, the frame goes on as the game drew it */
   nrnet::Entry *entries[kPasses] = {};
   nrnet::Entry *entry = nullptr;
@@ -1194,27 +1846,11 @@ uint32_t record(void *self, const ShnFrame *f) {
   const uint64_t hold = ++p->holds;
   const uint32_t slot = (uint32_t)(hold % kSlots);
   if (p->slots[slot].pending) p->lost++;   /* its command buffer never ran, or 64 holds later it still has not */
-  p->slots[slot] = {true, entry != nullptr, si, hold, false};
+  p->slots[slot] = {true, entry != nullptr, si, hold, false, false, nullptr};
   p->lastRecordedAt = t;
 
-  /* the stored vector times this is the step to where the pixel was, in parts of the picture */
-  float motionScale[2] = {0.0f, 0.0f};
-  if (s.hasMotion) {
-    if (f->flags & SHN_FRAME_MOTION_SCALE) {   /* the game's own word: stored times this is render pixels */
-      motionScale[0] = f->motion_scale[0] / (float)std::max(1u, f->render_extent.width ? f->render_extent.width : s.extent.width);
-      motionScale[1] = f->motion_scale[1] / (float)std::max(1u, f->render_extent.height ? f->render_extent.height : s.extent.height);
-    } else if (p->motionUnits == 1) {
-      const VkExtent2D render = f->render_extent.width ? f->render_extent : s.extent;
-      motionScale[0] = 1.0f / (float)render.width, motionScale[1] = 1.0f / (float)render.height;
-    } else if (p->motionUnits == 2) {
-      motionScale[0] = motionScale[1] = 1.0f;
-    } else if (p->motionUnits == 3) {
-      motionScale[0] = 0.5f, motionScale[1] = -0.5f;
-    } else {
-      motionScale[0] = 1.0f / (float)f->motion.extent.width, motionScale[1] = 1.0f / (float)f->motion.extent.height;
-    }
-    motionScale[0] *= p->motionSign, motionScale[1] *= p->motionSign;
-  }
+  float motionScale[2];
+  motionScaleOf(p, f, s, motionScale);
 
   /* a dump of this hold? */
   Dump *dump = nullptr;
@@ -1493,6 +2129,21 @@ void writeStatus(Plugin *p, bool closing) {
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
           p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
   fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces, p->fovActive ? &p->fovZone : nullptr, &p->steer);
+  /* (0.5.0) the other card (src/offload.h): the mode chosen, where the network is now and why, the cards and their links
+     (bytes a second each way, measured or by PCIe's arithmetic), Automatic's estimate, and what the round trip measures */
+  const remote::Numbers &rn = p->remoteNumbers;
+  const offload::Estimate &est = p->decision.est;
+  const char *phases[] = {"measuring", "trying", "kept-game", "kept-other"};
+  fprintf(f, "offload = %s\noffload_now = %s\noffload_reason = %s\noffload_auto = %s\noffload_card = %s\noffload_card_pci = %s\noffload_card_off = %s\n"
+             "offload_home_pci = %s\noffload_links = %d %d %.0f %.0f %d · %d %d %.0f %.0f %d\n"
+             "offload_estimate = %.2f %.2f %.3f %.3f %.3f %d %.3f\noffload_field = %ux%u\n"
+             "offload_measured = %.3f %.3f %.3f %.3f %.3f %.3f\noffload_answers = %ld %ld %ld %ld\noffload_landed = %.3f %u %u %u %u %u %u\n",
+          offload::kModeNames[p->offloadMode], p->offloadNow.c_str(), p->offloadWhy.c_str(), p->offloadMode == offload::kAuto ? phases[p->autoPhase] : "",
+          p->remote ? p->remote->name().c_str() : "", p->remote ? p->remote->pci().c_str() : "", p->remoteOff.c_str(), p->pci.c_str(), p->homeLink.gen,
+          p->homeLink.width, p->homeLink.down, p->homeLink.up, p->homeLink.measured ? 1 : 0, p->otherLink.gen, p->otherLink.width, p->otherLink.down,
+          p->otherLink.up, p->otherLink.measured ? 1 : 0, est.outMb, est.backMb, est.homeMs, est.remoteMs, est.latencyMs, est.lagHolds, est.linkShare,
+          p->tripSize[0], p->tripSize[1], p->tripApplyMs, p->tripSendMs, rn.inMs, rn.netMs, rn.outMs, rn.latencyMs, rn.done, rn.skipped + rn.loading, rn.torn,
+          p->tripHolds, p->landedShare, p->lagShare[0], p->lagShare[1], p->lagShare[2], p->lagShare[3], p->lagShare[4], p->lagShare[5]);
   fclose(f);
   rename(tmp, path);
 }
@@ -1503,6 +2154,7 @@ void present(void *self, uint64_t frame) {
   const double t = now();
   /* (0.4.0) the game's frames a second, over the last two seconds: what the foveation's saving is worth */
   p->presents++;
+  p->phasePresents++;   /* (0.5.0) Automatic's own count */
   if (t - p->presentsSince >= 2.0) {
     if (p->presentsSince > 0.0) p->fps = (double)p->presents / (t - p->presentsSince);
     p->presents = 0, p->presentsSince = t;
@@ -1526,7 +2178,13 @@ void present(void *self, uint64_t frame) {
     p->lastRanAt = t, p->lastStage = s.stage;
     p->gpuSum[s.stage] += ms, p->gpuN[s.stage]++, p->gpuMax[s.stage] = std::max(p->gpuMax[s.stage], ms);
     p->gpuLast[s.stage] = ms;
-    if (s.network && s.cached) {
+    const auto stamp = [&](uint32_t q) { return (double)v[q * 2] * p->nsPerTick * 1e-6; };
+    if (s.trip) {
+      /* (0.5.0) a round-trip hold: the landing, the carry and the picture; then the send */
+      p->tripApplySum += stamp(2) - stamp(1), p->tripSendSum += stamp(3) - stamp(2), p->tripN++;
+      const uint32_t *counted = (const uint32_t *)p->countersHost.mapped + i * 2;
+      p->droppedLast = counted[1] ? (double)counted[0] / (double)counted[1] : 0.0;
+    } else if (s.network && s.cached) {
       /* (0.3.0) a hold that carried the edit: what it took, and how much of the picture it had to drop. Many dropped pixels
          (a cut, a fast turn) and the next hold runs the network */
       const double cached = (double)(v[(1 + kPasses) * 2] - v[2]) * p->nsPerTick * 1e-6;
@@ -1540,6 +2198,7 @@ void present(void *self, uint64_t frame) {
       const double net = (double)(v[(1 + kPasses) * 2] - v[2]) * p->nsPerTick * 1e-6;
       for (int k = 0; k < kPasses; k++) p->passLast[k] = (double)(v[(2 + k) * 2] - v[(1 + k) * 2]) * p->nsPerTick * 1e-6;
       p->netSum += net, p->netN++, p->netMax = std::max(p->netMax, net), p->netMin = std::min(p->netMin, net), p->netLast = net;
+      if (p->autoPhase == Plugin::kMeasure && s.hold != p->uploadHold) p->gameNetSum += net, p->gameNetN++;   /* (0.5.0) Automatic */
       p->netRan++;
       /* the hold that carried the weights is not a frame's cost */
       if (s.hold != p->uploadHold) p->netAllSum += net, p->netAllN++;
@@ -1556,6 +2215,11 @@ void present(void *self, uint64_t frame) {
   bool pending = false;
   for (uint32_t i = 0; i < kSlots; i++) pending = pending || p->slots[i].pending;
   const bool holding = p->enabled && (pending || t - p->lastRecordedAt < 0.12);
+  /* (0.5.0) the game's card's network, out of use: it goes once no hold that may use it is waiting to run */
+  if (p->netRetired && !pending && t - p->retiredAt > 0.1) {
+    p->netRetired.reset();
+    p->log("offload: the game's card's network is gone; the other card's starts");
+  }
   const bool flipped = holding != p->wasHolding;
   p->wasHolding = holding;
   if (p->net) {
@@ -1572,6 +2236,39 @@ void present(void *self, uint64_t frame) {
       d.pending = false;
       p->log("the dump of hold %llu was dropped: its command buffer did not run within 10 s", (unsigned long long)d.hold);
     }
+  if (t - p->statusWritten >= 1.0) {
+    /* (0.5.0) a second of the round trip: the other card's numbers, this card's, and how old what landed was */
+    if (p->remote) {
+      p->remoteNumbers = p->remote->take();
+      if (p->remoteNumbers.done) p->otherNetMs = p->remoteNumbers.netMs;
+      if (p->onRemote) p->netLast = p->remoteNumbers.netMs;
+      if (p->remoteNumbers.upRate > 0.0) p->otherLink.up = p->remoteNumbers.upRate, p->otherLink.measured = true;
+      if (p->remoteNumbers.downRate > 0.0) p->otherLink.down = p->remoteNumbers.downRate, p->otherLink.measured = true;
+    }
+    if (p->tripN) {
+      p->tripApplyMs = p->tripApplySum / (double)p->tripN, p->tripSendMs = p->tripSendSum / (double)p->tripN;
+      const double pixels = (double)p->tripSize[0] * p->tripSize[1];
+      if (p->tripSendMs > 0.0) p->homeLink.down = pixels * offload::kBytesOut / (p->tripSendMs * 1e-3), p->homeLink.measured = true;
+      p->tripApplySum = p->tripSendSum = 0.0, p->tripN = 0;
+    }
+    uint32_t seen[6] = {}, total = 0;
+    for (auto &w : p->works)
+      for (auto &tr : w->trips) {
+        const remote::State *st = (const remote::State *)tr->state.mapped;
+        for (int k = 0; k < 6; k++) {
+          const uint32_t now_ = __atomic_load_n(&st->lagCounts[k], __ATOMIC_ACQUIRE);
+          seen[k] += now_ - tr->lagSeen[k], tr->lagSeen[k] = now_;
+        }
+      }
+    for (int k = 0; k < 6; k++) total += seen[k];
+    if (total) {
+      for (int k = 0; k < 6; k++) p->lagShare[k] = (uint32_t)(1000.0 * seen[k] / total);
+      p->landedShare = 1.0 - (double)seen[0] / total;
+    } else if (!p->onRemote) {
+      p->landedShare = 0.0;
+      for (int k = 0; k < 6; k++) p->lagShare[k] = 0;
+    }
+  }
   if (flipped || t - p->statusWritten >= 1.0) p->statusWritten = t, writeStatus(p, false);
   if (t - p->dumpLooked >= 1.0) {
     p->dumpLooked = t;
@@ -1589,6 +2286,16 @@ void present(void *self, uint64_t frame) {
       p->log("dump asked for (%s): the next %d hold(s) of each stage", trigger.c_str(), count);
     }
     /* what no frame has used for a long while (another render size) goes; never anything a command buffer may still use */
+    for (auto &wk : p->works)
+      for (size_t k = 0; k < wk->trips.size();) {
+        Trip *tr = wk->trips[k].get();
+        if (tr->usedFrame && frame > tr->usedFrame + 600 && t - tr->usedAt > 5.0) {
+          freeTrip(p, tr);
+          wk->trips.erase(wk->trips.begin() + (long)k);
+        } else {
+          k++;
+        }
+      }
     for (size_t i = 0; i < p->works.size();) {
       Work *w = p->works[i].get();
       if (w->usedFrame && frame > w->usedFrame + 600 && t - w->usedAt > 5.0) {

@@ -1,0 +1,37 @@
+#version 460
+/* nr_send.comp — (0.5.0) the offload, on the card that shows the frame: what the other card needs for this hold, written
+   straight into the computer's memory (the shared ring, binding 15), three words a pixel of the network's field: the display
+   proxy as halves, and the previous answer as nr_cache.comp has just carried it here (its red below zero when there is
+   none). Both are exact halves already. It writes them on this card (binding 15 is a buffer of the card's own here) and a
+   copy takes them into the ring: written from a shader straight into the computer's memory, three words a pixel crossed at
+   0.3 GB/s (MEASURED, RTX 4090: 79 ms for a 1920x1080 field), the copy engine takes them at the link's rate. The proxy is also kept on this card (binding 17), for the answer to land on when it
+   comes back, and slot's first pixel writes this hold's warp for nr_choose.comp. Nothing at the picture's own size crosses. */
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#define SHN_OFFLOAD 1
+#include "nr_frame.glsl"
+layout(set = 0, binding = 10) uniform sampler2D uProxyNow;   /* what the carry wrote: this hold's proxy */
+layout(std430, set = 0, binding = 15) writeonly buffer Ring { uint ring[]; };
+layout(std430, set = 0, binding = 17) writeonly buffer Proxies { uint proxies[]; };
+
+void main() {
+  ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+  if (q.x >= int(p.validWidth) || q.y >= int(p.validHeight)) return;
+  uint idx = uint(q.y) * p.validWidth + uint(q.x);
+  vec4 carried = texelFetch(uHistory, q, 0);
+  vec3 proxy = texelFetch(uProxyNow, q, 0).rgb;
+  float red = carried.a > 0.5 ? carried.r : -1.0;
+  uint at = idx * 3u;
+  ring[at] = packHalf2x16(proxy.rg);
+  ring[at + 1u] = packHalf2x16(vec2(proxy.b, red));
+  ring[at + 2u] = packHalf2x16(carried.gb);
+  uint pa = p.remoteSlot * p.remoteProxyStride + idx * 2u;
+  proxies[pa] = packHalf2x16(proxy.rg);
+  proxies[pa + 1u] = packHalf2x16(vec2(proxy.b, 0.0));
+  if (q == ivec2(0)) {
+    uint z = p.remoteSlot * 9u;
+    st.zones[z] = float(p.fovOn);
+    st.zones[z + 1u] = p.fovCx, st.zones[z + 2u] = p.fovCy, st.zones[z + 3u] = p.fovAx, st.zones[z + 4u] = p.fovAy;
+    st.zones[z + 5u] = p.fovTx, st.zones[z + 6u] = p.fovTy, st.zones[z + 7u] = p.fovBx, st.zones[z + 8u] = p.fovBy;
+  }
+}

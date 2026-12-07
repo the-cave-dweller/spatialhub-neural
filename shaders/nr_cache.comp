@@ -9,6 +9,10 @@
    is wrong) the carried change is wrong too, and it is faded out: that pixel is the picture as it came until the network
    runs again. The pass counts those pixels, and the module runs the network on the next frame when there are many.
 
+   (0.5.0) With SHN_OFFLOAD it is the offload's carry on the card that shows the frame (src/remote.h): every hold, from the
+   other card's answer when one has just landed (nr_fetch.comp) or from the last hold's carried one, with the warp and the
+   history nr_choose.comp decided.
+
    What it writes is what nr_blend.comp writes when the network runs: the answer (the next frame's history, which
    nr_post.comp carries back to the picture) and the proxy it stands on. Compiled for both modules, as the other passes. */
 #extension GL_GOOGLE_include_directive : require
@@ -65,14 +69,18 @@ void main() {
     vec3 proxyCode = proxyOf(sceneAt(q));
     vec3 answer = proxyCode;
     vec2 was = previousUv(q);
-    float keep = 0.0;
+    float keep = 0.0, had = 1.0;
+#ifdef SHN_OFFLOAD
+    had = 0.0;   /* (0.5.0) the alpha says whether there was an answer to carry: nr_send.comp sends «none» where not */
+#endif
     if (hasHistory(was)) {
+      had = 1.0;
       vec3 before = proxySample(was);
       vec3 gap = abs(before - proxyCode);
       keep = 1.0 - smoothstep(p.cacheLow, p.cacheHigh, max(gap.r, max(gap.g, gap.b)));
       answer = clamp(proxyCode + keep * (historySample(was) - before), vec3(0.0), vec3(1.0));
     }
-    imageStore(uHistoryNext, q, vec4(truncateHalf(answer.r), truncateHalf(answer.g), truncateHalf(answer.b), 1.0));
+    imageStore(uHistoryNext, q, vec4(truncateHalf(answer.r), truncateHalf(answer.g), truncateHalf(answer.b), had));
     imageStore(uProxyNext, q, vec4(proxyCode, 1.0));
     atomicAdd(seenHere, 1u);
     if (keep < 0.5) atomicAdd(droppedHere, 1u);
