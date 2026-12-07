@@ -73,7 +73,22 @@ line. The zones are sized as viewing angles, using your screen's real size (from
 | Intense | 37 % | 15.5 ms (−49 %) · 36.6 fps (+54 %) | 4.06 ms (−50 %) |
 
 <sub>Measured 6 Dec 2026 in Raji's menu, with the area in the middle and a 32" 16:9 screen at 60 cm. Steering by head
-or by motion has no measurable cost. Not measured yet: before DLSS.</sub>
+or by motion has no measurable cost.</sub>
+
+**Before DLSS** (0.5.10), the network works on the 1920x1080 picture DLSS reads, so the zones take a larger share of it:
+
+![Foveation before DLSS in Raji: network time and frames per second, Off against Light, Moderate and Intense](img/chart-foveation-before-dlss.svg)
+
+| Saving | Network's pixels | Network per frame | Game |
+|---|---|---|---|
+| Off | 100 % | 10.2 ms | 37.5 fps |
+| Light | 83 % | 9.5 ms (−7 %) | 38.2 fps (+2 %) |
+| Moderate | 67 % | 8.3 ms (−19 %) | 39.4 fps (+5 %) |
+| Intense | 47 % | 7.6 ms (−25 %) | 39.6 fps (+6 %) |
+
+<sub>Measured 7 Dec 2026 in Raji, RTX 4090 at 99 %, the area in the middle, the mean of 20 one-second samples per size.
+The game is limited by the card, so the saving shows more in the network's time than in the frame rate. A new size is
+built in 0.01 s, and while it builds the frames keep the uniform edit.</sub>
 
 ### The viewer pass: desktop, videos, any game
 

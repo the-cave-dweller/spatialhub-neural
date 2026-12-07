@@ -2,6 +2,27 @@
 
 [Back to the README](../README.md) · the design and every measurement: [DESIGN.md](DESIGN.md)
 
+## New in 0.5.10: foveation changes live without a gap, and follows the head smoothly
+
+- **What looked like a stalled foveation was SpatialHub switching the plugin off.** In Raji, turning foveation on or
+  changing its size seemed to leave it «waiting» for good, with the network's time frozen. The layer's log showed the
+  real cause: SpatialHub's Smoke guard (3.0.24) measured the network's own cost (18.1 ms a frame with it, 3.9 ms without
+  it) and switched the plugin's hook off for that game, so no frame reached the plugin any more. SpatialHub 3.0.54 no
+  longer judges a chosen effect by its price, only by sinking the game under 30 FPS. The plugin was building every new
+  size in 0.01 s.
+- **The status says when no frames come.** `foveated` now reads `no-holds`, and `last_hold_s` says how long ago the
+  plugin last edited a frame, instead of a misleading `waiting`.
+- **No untouched frames while a new size builds.** Turning foveation on or changing its size asks for a graph of a new
+  size. Until it is ready, the frames run the uniform graph they ran before (`foveated = building`,
+  `foveated_bridged` counts them) instead of passing through untouched.
+- **The head is followed on a spring.** The area follows your head continuously, with no steps and no overshoot: 80 % of
+  a quarter-width turn in 0.18 s. With SpatialHub 3.0.54 a webcam follows the head the right way round.
+- **No rebuilds when the head is lost.** Without a head in sight, the viewing distance stays where it was instead of
+  dropping to 60 cm, which used to build two new graphs per loss. The plugin only reads SpatialHub's shared head data: it
+  never opens a camera, so the viewer's parallax keeps it.
+- **Measured before DLSS.** Raji, 1920x1080 before DLSS on an RTX 4090: the network's time per frame goes from 10.2 ms
+  to 9.5 (Light), 8.3 (Moderate) and 7.6 ms (Intense). See [FEATURES](FEATURES.md#detail-where-you-look).
+
 ## New in 0.5.6: changing the model in the viewer no longer crashes it
 
 - **Fixed a viewer crash when the model changed.** Changing the model in SpatialHub's panel while the viewer showed a
