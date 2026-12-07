@@ -42,9 +42,9 @@ and the status file says why (`model_reason`); no name falls back to another mod
 
 (0.4.2) The compare is in the viewer's sections too, and each model now runs only on its side of the line (`src/compare.h`):
 a crop of the grid by eighths of its width, plus a margin past the line, so the two cost about 1.25 of one model at the
-middle instead of 2. `compare_swap = 1` puts each model on the other side; `compare_look = <name>` and `vs.<key>` lines
-(`vs.preset`, `vs.style`, `vs.intensity`, `vs.grade_*`…) give the other side a look of its own, over the page's, so two
-looks of one model can be compared too. Each side keeps its own history. `compare_crop = 0` runs both whole (to measure).
+middle instead of 2. `compare_swap = 1` puts each model on the other side. Both sides wear the page's look, passes and
+grade, so only the model differs (0.5.9: 0.4.2's `compare_look` and `vs.<key>` lines, a look of the other side's own, are
+read and ignored). Each side keeps its own history. `compare_crop = 0` runs both whole (to measure).
 MEASURED on the RTX 5080 at 1920x1080 (viewer_test, the line in the middle, 60 frames): one model 6.75 ms a frame, the
 official and Neural Re-Detailer each on its side 10.17 ms, both whole 13.45 ms, swapped 10.50 ms, the line at 0.8
 9.18 ms; in the game's hold (hold_test) 7.73, 11.18 and 14.96 ms. On a still picture the flicker from frame to frame

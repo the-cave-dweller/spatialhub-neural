@@ -65,6 +65,11 @@ rm -f -- "$tmp"/neural-viewer-status-*
 run "three passes, the second on the whole picture" --size 1280x720 --frames 8 --flow shift --split -1 \
   --set "model_resolution = 0.5" --set "passes = 3" --set "foveated = 1" --set "foveated_follow = middle" --set "pass2_coverage = whole"
 passes 3
+# (0.5.9) the compare is of models only: 0.4.2's look of the other side's own (`compare_look`, `vs.` lines) is read and ignored. With
+# the page's own model named there too, the line compares nothing, and the left of it stays as it came
+run "an old look on the compare's other side is ignored" --size 1280x720 --frames 8 \
+  --set "compare_model = official" --set "compare_look = Intenso" --set "vs.preset = overdrive" --set "vs.model = official" --set "vs.grade_contrast = 0.5"
+grep -q "^compare_look" "$tmp"/neural-viewer-status-* && { echo "FAILED  the status file still says a look of the other side's own"; failed=1; }
 run "no flow: the history in place" --size 1280x720 --frames 6 --flow none --set "history = still"
 run "no flow and no history" --size 1280x720 --frames 6 --flow none --set "history = 0" --content game
 run "an HDR capture, through the game's proxy" --size 1280x720 --frames 6 --hdr
@@ -90,6 +95,8 @@ if [ -n "${VIEWER_TEST_SECOND_MODEL:-}" ]; then
   run "the model changed with frames held on the card, the compare on" --size 1280x720 --frames 60 --content video --split 0.5 --flow shift --late 3 \
     --set "compare_model = $VIEWER_TEST_SECOND_MODEL" --then 24 "model = $VIEWER_TEST_SECOND_MODEL" --then 24 "compare_model = official" \
     --expect-model "$VIEWER_TEST_SECOND_MODEL"
+  run "two models on the line with an old look there: both sides edited, the look ignored" --size 1280x720 --frames 8 \
+    --set "compare_model = $VIEWER_TEST_SECOND_MODEL" --set "compare_look = Intenso" --set "vs.preset = overdrive" --expect both
   run "and back, with no compare" --size 1280x720 --frames 60 --content video --split -1 --flow shift --late 3 \
     --then 20 "model = $VIEWER_TEST_SECOND_MODEL" --then 40 "model = official" --expect-model official
 fi
