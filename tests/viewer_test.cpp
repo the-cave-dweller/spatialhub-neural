@@ -42,7 +42,8 @@
    until N frames more have been offered: each submit waits on a timeline semaphore that the test signals later, and `tick`
    comes after every submit, not after the frame ran. The module must never count a frame as run, nor free anything a held
    frame names, before the card has run it. A frame counted early is said and the run ends there, with the held frames never
-   let go (so nothing freed is ever read). With --then N "model = NAME" this is the model switch of 7 Dec 2026. */
+   let go (so nothing freed is ever read). With --late, --then N counts edited frames; with --then N "model = NAME" this is the
+   model switch of 7 Dec 2026. */
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
@@ -381,7 +382,8 @@ int main(int argc, char **argv) {
   VkPhysicalDeviceProperties pp{};
   for (uint32_t i = 0; i < count && !g_physical; i++) {
     vkGetPhysicalDeviceProperties(cards[i], &pp);
-    const bool byIndex = !gpu.empty() && gpu.find_first_not_of("0123456789") == std::string::npos;
+    /* (0.5.6) a number below the count is an index; «4090» or «5080» is a part of the name */
+    const bool byIndex = !gpu.empty() && gpu.size() < 3 && gpu.find_first_not_of("0123456789") == std::string::npos;
     if (gpu.empty() ? pp.vendorID == 0x10DE : byIndex ? (uint32_t)std::atoi(gpu.c_str()) == i : std::strstr(pp.deviceName, gpu.c_str()) != nullptr) g_physical = cards[i];
   }
   if (!g_physical) {
@@ -567,7 +569,8 @@ int main(int argc, char **argv) {
     std::vector<int> edits((size_t)ring, 0);   /* 1: that ring slot's frame was edited by the module */
     for (VkFence &f : fences) CHECK(vkCreateFence(g_device, &fci, nullptr, &f));
     std::vector<bool> used((size_t)ring, false);
-    long ranDone = 0;   /* edited frames the card has run */
+    long ranDone = 0;   /* edited frames the card has run (waited for) */
+    std::vector<char> editedAt(1, 0);   /* per frame offered (from 1): the module edited it */
     uint64_t released = 0;
     int lateEdited = 0, lateOffered = 0, worstSkipRun = 0, skipRun = 0;
     int failed = 0;
@@ -630,6 +633,7 @@ int main(int argc, char **argv) {
       const uint32_t did = plugin->record(self, &frame);
       CHECK(vkEndCommandBuffer(c));
       edits[(size_t)i] = did == SHV_RECORD_DONE ? 1 : 0;
+      editedAt.push_back(did == SHV_RECORD_DONE ? 1 : 0);
       if (did == SHV_RECORD_DONE) lateEdited++, skipRun = 0;
       else if (lateEdited > 0) worstSkipRun = std::max(worstSkipRun, ++skipRun);
       /* held until the frame N later is offered */
@@ -643,17 +647,21 @@ int main(int argc, char **argv) {
       CHECK(vkQueueSubmit(queue, 1, &si, fences[(size_t)i]));
       used[(size_t)i] = true;
       plugin->tick(self, (uint64_t)lateOffered);
-      for (const auto &[at, line] : later)
-        if (at == lateOffered) {
+      /* with --late, --then counts edited frames: the change comes while the network runs, not while it loads */
+      for (auto &[at, line] : later)
+        if (at > 0 && lateEdited >= at) {
           settings += line;
           plugin->configure(self, content, settings.c_str());
+          at = -at;
         }
       readModel();
-      /* the check: frames counted as run never more than the card has run */
+      /* the check: frames counted as run never more than the card may have run, the frames let go (a held frame cannot have) */
+      long mayHaveRun = 0;
+      for (uint64_t k = 1; k <= released && k < editedAt.size(); k++) mayHaveRun += editedAt[k];
       const long ran = ranSaid();
-      if (ran > ranDone) {
-        std::printf("viewer_test: FAILED: the module counts %ld frames as run and the card has run %ld (frame %d offered, %d held): it would free what the "
-                    "held frames still use\n", ran, ranDone, lateOffered, late);
+      if (ran > mayHaveRun) {
+        std::printf("viewer_test: FAILED: the module counts %ld frames as run and the card may have run %ld (frame %d offered, %d held): it would free what "
+                    "the held frames still use\n", ran, mayHaveRun, lateOffered, late);
         std::fflush(stdout);
         failed = 1;
         break;
