@@ -7,3 +7,6 @@ abi = 1
 layer = layer.so
 viewer = viewer.so
 requires = layer
+# where SpatialHub 3.0.2 and newer look for updates, and the oldest SpatialHub this version runs on
+repository = the-cave-dweller/spatialhub-neural
+min_spatialhub = 3.0

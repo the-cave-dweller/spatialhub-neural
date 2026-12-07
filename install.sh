@@ -6,12 +6,12 @@
 #   sh install.sh --remove    (your settings and your model stay)
 #
 # It takes the prebuilt plugin of the latest release (checked against its SHA-256), puts it in
-# ~/.local/share/spatialhub/plugins/neural/, and looks for the model (tools/find-model.sh). It needs SpatialHub 2.7.5 or
+# ~/.local/share/spatialhub/plugins/neural/, and looks for the model (tools/find-model.sh). It needs SpatialHub 3.0 or
 # newer and an x86_64 computer. Building from source is for developers: README.md, «Build».
 # NVIDIA's weights are never shipped or downloaded: they come from your own nvngx_dlssnr.dll, at your own risk.
 set -eu
 repo=the-cave-dweller/spatialhub-neural
-min_host=2.7.5
+min_host=3.0
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 to=$data/spatialhub/plugins/neural
 die() { printf 'SpatialHub Neural: %s\n' "$*" >&2; exit 1; }
@@ -25,7 +25,7 @@ if [ "${1:-}" = --remove ]; then
 fi
 [ $# -eq 0 ] || die "the only option is --remove"
 
-# SpatialHub 2.7.5 or newer: its layer carries the plugin hook (interface version 1)
+# SpatialHub 3.0 or newer: its plugin folder and the plugin hook (interface version 1); the same as plugin.conf's min_spatialhub
 host=$(spatialhub --version 2>/dev/null | sed -n '1s/^[^ ]* \([0-9][0-9.]*\).*/\1/p' || true)
 [ -n "$host" ] || die "install SpatialHub $min_host or newer first."
 [ "$(printf '%s\n%s\n' "$min_host" "$host" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$min_host" ] ||

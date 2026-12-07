@@ -16,9 +16,16 @@ before DLSS. Left of the line: DLSS only. Right: DLSS + SpatialHub Neural. HUD f
 
 ---
 
-[New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
+[New in 0.5.2](#new-in-052-it-updates-itself) · [New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
 [Models](#models) · [Settings](#settings) · [Build and test](#build-and-test-developers) · [Licences](#licences) ·
 [Credits](#credits)
+
+## New in 0.5.2: it updates itself
+
+SpatialHub 3.0.2 keeps the plugin up to date on its own: it checks this repository's latest release once a day, verifies
+its SHA-256 and installs it when no game or viewer is using the plugin, keeping your models and the previous version
+(**Settings › Plugins › Updates**: *Apply automatically*, *Ask* or *Don't check*). The plugin now needs SpatialHub 3.0
+or newer.
 
 ## New in 0.5.1: the network on your second card
 
@@ -274,26 +281,28 @@ curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/
 The installer downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks
 its SHA-256, puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for a model.
 
-**From the release tarball.** Download `spatialhub-neural-0.5.1-x86_64.tar.zst` and its `.sha256` from the
+**From the release tarball.** Download `spatialhub-neural-0.5.2-x86_64.tar.zst` and its `.sha256` from the
 [release page](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest), then:
 
 ```sh
-sha256sum -c spatialhub-neural-0.5.1-x86_64.tar.zst.sha256
-tar -xf spatialhub-neural-0.5.1-x86_64.tar.zst
-sh spatialhub-neural-0.5.1/install.sh
+sha256sum -c spatialhub-neural-0.5.2-x86_64.tar.zst.sha256
+tar -xf spatialhub-neural-0.5.2-x86_64.tar.zst
+sh spatialhub-neural-0.5.2/install.sh
 ```
 
 **Direct downloads.** The [latest release](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest)
-has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.1:
-[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.1/spatialhub-neural-0.5.1-x86_64.tar.zst),
-[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.1/spatialhub-neural-0.5.1-x86_64.tar.zst.sha256)).
+has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.2:
+[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.2/spatialhub-neural-0.5.2-x86_64.tar.zst),
+[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.2/spatialhub-neural-0.5.2-x86_64.tar.zst.sha256)).
 The same tarball works on every distribution SpatialHub supports (Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44
 and 45, openSUSE Tumbleweed): it is built against the oldest glibc among them and installs into your home folder.
-SpatialHub itself: [its README](https://github.com/the-cave-dweller/SpatialHub#install).
+It needs SpatialHub 3.0 or newer: [its README](https://github.com/the-cave-dweller/SpatialHub#install).
 
-**Updating from 0.2.0.** Run the installer again. Your `neural.conf`, looks and models are kept; comments after
-a value (as 0.2.0's README wrote them) are read correctly. SpatialHub 3.0 still runs 0.2.0 in games, but the viewer
-pass, faces, comparing models and the DLL from Downloads need 0.5.0 or newer (0.5.1 adds the second card).
+**Updating.** With SpatialHub 3.0.2 or newer there is nothing to do: it installs each new release by itself (or asks
+first, as set in **Settings › Plugins › Updates**), keeps your `neural.conf`, looks and models, and **Go back** returns
+to the previous version. On SpatialHub 3.0, or to update right away, run the installer again or
+`spatialhub plugin update neural` (3.0.2). The viewer pass, faces, comparing models and the DLL from Downloads need 0.5.0
+or newer (0.5.1 adds the second card).
 
 Then, in SpatialHub, go to **Effects › Neural rendering › Where it runs** and choose **In the game · SpatialHub** (or
 *In the viewer*).
