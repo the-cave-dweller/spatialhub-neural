@@ -170,10 +170,9 @@ struct Settings {
   passes::Options later;   /* (0.4.7) where each pass runs while the area is on (src/passes.h) */
   std::string model = "official";
   std::string training, modelOff;   /* (0.5.6) how that model was trained (nrnet::Where), and why it cannot run (empty: it can) */
-  /* (0.4.2) two models or two looks on the preview's line (compare.h): the other side's model, its look's `vs.` lines, the name
-     SpatialHub gives it, the sides swapped; how that model was trained, and why it cannot run (empty: it can) */
-  std::string compareModel, compareLook, compareTraining, compareOff;
-  cmp::Lines vsLines;
+  /* (0.4.2) two models on the preview's line (compare.h): the other side's model, the sides swapped; how that model was trained,
+     and why it cannot run (empty: it can). (0.5.9) Both sides wear the page's look */
+  std::string compareModel, compareTraining, compareOff;
   bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
   fovea::Options fov;   /* (0.4.0) foveation, steered by the head (src/fovea.h) */
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
@@ -784,11 +783,10 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
     else if (k == "model" && !v.empty()) s.model = v;
-    else if (k == "compare_model" || k == "vs.model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
-    else if (k == "compare_look") s.compareLook = v;
+    else if (k == "compare_model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
     else if (k == "compare_swap") s.compareSwap = yes(v);
     else if (k == "compare_crop") s.compareCrop = yes(v);
-    else if (k.size() > 3 && k.compare(0, 3, "vs.") == 0) s.vsLines.push_back({k.substr(3), v});
+    else if (cmp::oldLookKey(k)) {}   /* (0.5.9) 0.4.2's look on the other side: both sides wear the page's now (compare.h) */
     else if (fovea::parse(k, v, s.fov)) {}
     else if (passes::parse(k, v, s.later)) {}
     else if (k == "aside") s.aside = v;
@@ -819,8 +817,7 @@ void configure(void *self, uint32_t content, const char *text) {
     s.training = where.training;
     if (where.model.empty() || where.kernels.empty()) s.modelOff = why.empty() ? "the model «" + s.model + "» cannot be found" : why;
   }
-  /* (0.4.2) a look and no other model: the page's model with that look. A model that is not there leaves the line as it was */
-  if (!s.vsLines.empty() && s.compareModel.empty()) s.compareModel = s.model;
+  /* (0.4.2) a model that is not there leaves the line as it was */
   if (!s.compareModel.empty()) {
     std::string why;
     const nrnet::Where where = nrnet::find(&why, s.compareModel);
@@ -899,22 +896,6 @@ uint64_t doneThrough(const Module *m) {
   return lo;
 }
 
-/* (0.4.2) a page's look as compare.h has it, and put over a copy of its settings (the other side's run) */
-cmp::Look lookOf(const Settings &s) {
-  cmp::Look l;
-  l.preset = s.strengthPreset, l.style = s.style;
-  l.intensity = s.intensity, l.localTone = s.localTone, l.localStructure = s.localStructure, l.skinStructure = s.skinStructure;
-  l.gradeShadows = s.gradeShadows, l.gradeContrast = s.gradeContrast, l.gradeSaturation = s.gradeSaturation, l.gradeWarmth = s.gradeWarmth;
-  l.colorStrength = s.colorStrength, l.exposure = s.exposure, l.autoMask = s.autoMask;
-  return l;
-}
-void wearLook(Settings &s, const cmp::Look &l) {
-  s.strengthPreset = l.preset, s.style = l.style;
-  s.intensity = l.intensity, s.localTone = l.localTone, s.localStructure = l.localStructure, s.skinStructure = l.skinStructure;
-  s.gradeShadows = l.gradeShadows, s.gradeContrast = l.gradeContrast, s.gradeSaturation = l.gradeSaturation, s.gradeWarmth = l.gradeWarmth;
-  s.colorStrength = l.colorStrength, s.exposure = l.exposure, s.autoMask = l.autoMask;
-}
-
 uint32_t record(void *self, const ShvFrame *f) {
   Module *m = (Module *)self;
   if (!f || f->struct_size < sizeof(ShvFrame) || f->content >= SHV_CONTENT_COUNT || f->color.image == VK_NULL_HANDLE || f->out.image == VK_NULL_HANDLE)
@@ -957,7 +938,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   nrnet::Entry *entries[kPasses] = {};
   /* (0.4.2) the other side of the line: another model, or the same one with another look, each on its side only (compare.h).
      The page's edit is right of the line, unless the sides are swapped */
-  const bool comparing = f->compare_split >= 0.0f && !s.compareModel.empty() && s.compareOff.empty() && (s.compareModel != s.model || !s.vsLines.empty());
+  const bool comparing = f->compare_split >= 0.0f && !s.compareModel.empty() && s.compareOff.empty() && s.compareModel != s.model;
   const int mineSide = s.compareSwap ? 0 : 1;
   nrnet::Entry *against[kPasses] = {};
   cmp::Crop crops[2][kPasses] = {};
@@ -1176,10 +1157,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   (history[0] != kNoHistory ? m->withHistory : m->withoutHistory)++;
   if (carry) m->vk.CmdFillBuffer(cb, m->counters.buffer, slot * 2 * sizeof(uint32_t), 2 * sizeof(uint32_t), 0);
   /* (0.4.2) with the other side's model: the page's passes, then the other's over the other side of the line. In the second
-     run the names below are that side's own (its settings with its look, its entries, sets and history), so the passes' code is
-     the same for both; it never carries an edit, and its time is in the whole record's */
-  Settings vsSettings;
-  if (againstAll) vsSettings = s, wearLook(vsSettings, cmp::over(lookOf(s), s.vsLines));
+     run the names below are that side's own (its entries, sets and history; (0.5.9) the page's settings and look, so that only
+     the model differs), so the passes' code is the same for both; it never carries an edit, and its time is in the whole record's */
   const Settings &pageSettings = s;
   nrnet::Entry *const *pageEntries = entries;
   NetSets *const *pageSets = sets;
@@ -1187,7 +1166,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   const bool pageCarry = carry, pageCaching = caching;
   for (int step = 0; step < passes * (againstAll ? 2 : 1); step++) {
     const int run = step / passes, k = step % passes;
-    const Settings &s = run ? vsSettings : pageSettings;
+    const Settings &s = pageSettings;
     nrnet::Entry *const *entries = run ? against : pageEntries;
     NetSets *const *sets = run ? setsVs : pageSets;
     const int *history = run ? historyVs : pageHistory;
@@ -1331,10 +1310,10 @@ void writeStatus(Module *m, bool closing) {
     const size_t used = std::strlen(each);
     snprintf(each + used, sizeof each - used, "%s%.3f", k ? "," : "", m->passLast[k]);
   }
-  /* (0.4.2) what the preview's line divides: the page's side, the other side's model and name, and both crops' widths (0: none) */
+  /* (0.4.2) what the preview's line divides: the page's side, the other side's model, and both crops' widths (0: none) */
   char compared[400];
-  snprintf(compared, sizeof compared, "compare_model = %s\ncompare_look = %s\ncompare_side = %s\ncompare_widths = %u %u\n", s.compareModel.c_str(),
-           s.compareLook.c_str(), s.compareSwap ? "left" : "right", m->compareWidths[0], m->compareWidths[1]);
+  snprintf(compared, sizeof compared, "compare_model = %s\ncompare_side = %s\ncompare_widths = %u %u\n", s.compareModel.c_str(),
+           s.compareSwap ? "left" : "right", m->compareWidths[0], m->compareWidths[1]);
   char text[2400];
   /* everything but the two ages, which change by themselves: the file is written at once when any of this changes */
   const int n = snprintf(text, sizeof text,
