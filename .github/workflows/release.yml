@@ -65,5 +65,5 @@ jobs:
           type gh >/dev/null 2>&1 || { curl -fsSL -o /tmp/gh.deb https://github.com/cli/cli/releases/download/v2.63.2/gh_2.63.2_linux_amd64.deb && apt-get install -y /tmp/gh.deb; }
           gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "SpatialHub Neural ${GITHUB_REF_NAME#v}" \
-              --notes "Optional in-game neural rendering plugin for SpatialHub 2.7.5 or newer. Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh\`. The model is not included: it comes from your own nvngx_dlssnr.dll, at your own risk."
+              --notes "Optional in-game neural rendering plugin for SpatialHub 2.7.5 or newer. Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh\`. The model is not included: it comes from your own nvngx_dlssnr.dll, at your own risk. License: PolyForm Noncommercial 1.0.0 from 0.5.7 (earlier versions keep CC BY-NC-SA 4.0)."
           gh release upload "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --clobber

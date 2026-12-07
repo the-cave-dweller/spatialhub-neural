@@ -1,0 +1,14 @@
+SpatialHub Neural
+Copyright (C) 2026 the-cave-dweller
+
+From version 0.5.7 on, under the PolyForm Noncommercial License 1.0.0 (SPDX: PolyForm-Noncommercial-1.0.0; its text is
+../LICENSE, from https://polyformproject.org/licenses/noncommercial/1.0.0). Anybody may use it, share it and change it for
+any noncommercial purpose, keeping the licence's text or URL and the "Required Notice:" line of ../LICENSE with every copy.
+The author keeps all rights, including commercial use. For any other use, ask the author (https://github.com/the-cave-dweller).
+
+The versions published before 0.5.7 stay under the licence they were published with (CC BY-NC-SA 4.0), for whoever has them.
+
+What comes from others keeps its license and its notice:
+- OpenDLSS-NR, MIT: third_party/OpenDLSS-NR/LICENSE and NOTICE, unchanged (UPSTREAM.md lists the one changed line).
+- The foveation algorithm ported from FoveatedDLSS5, MIT: third_party/FoveatedDLSS5/NOTICE.md.
+- NVIDIA's weights are not part of this project: see the warning under Models in ../README.md.

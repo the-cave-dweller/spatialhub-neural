@@ -30,11 +30,12 @@ rm -f "$d/plugin/nr/kernels.stamp" "$d/plugin/profiles/profiles.stamp"
 cp "$here/install.sh" "$d/"
 cp "$here/tools/find-model.sh" "$d/tools/"
 cp "$here/README.md" "$here/LICENSE" "$d/"
+mkdir -p "$d/LICENSES" && cp "$here/LICENSES/README" "$d/LICENSES/"
 cp "$here/third_party/OpenDLSS-NR/LICENSE" "$here/third_party/OpenDLSS-NR/NOTICE" "$d/licenses/OpenDLSS-NR/"
 cp "$here/third_party/FoveatedDLSS5/NOTICE.md" "$d/licenses/FoveatedDLSS5/"   # (0.4.0) the foveation's algorithm
 chmod 755 "$d/install.sh" "$d/tools/find-model.sh"
 # never NVIDIA's files: only the kinds of file the build makes
-bad=$(find "$d" -type f ! \( -name '*.spv' -o -name '*.ptx' -o -name layer.so -o -name viewer.so -o -name neural-models -o -name extract.so -o -name '*.conf' -o -name '*.sh' -o -name '*.md' -o -name LICENSE -o -name NOTICE \))
+bad=$(find "$d" -type f ! \( -name '*.spv' -o -name '*.ptx' -o -name layer.so -o -name viewer.so -o -name neural-models -o -name extract.so -o -name '*.conf' -o -name '*.sh' -o -name '*.md' -o -name LICENSE -o -name README -o -name NOTICE \))
 [ -z "$bad" ] || { echo "make-release: unexpected files: $bad" >&2; exit 1; }
 mkdir -p "$out"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-$(git -C "$here" log -1 --format=%ct)}" \
