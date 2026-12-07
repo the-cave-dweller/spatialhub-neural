@@ -18,7 +18,7 @@
      the screen by the panel's size (its EDID, from SpatialHub) and the distance the camera measures. Generous: this is
      the head's direction, not the eyes'.
    - The centre FOLLOWS THE HEAD (SpatialHub's headshare: the monitor's stereo camera, or any webcam) on a critically
-     damped spring (0.5.8; before, with hysteresis and a glide), and it goes back to the middle when the head is lost.
+     damped spring (0.5.10; before, with hysteresis and a glide), and it goes back to the middle when the head is lost.
    - THE HISTORY SURVIVES A MOVE. FoveatedDLSS5 resets the network's history whenever the centre moves. Here the history
      is carried through BOTH warps: a grid pixel goes to the picture with this frame's warp, back along the motion, and
      to the previous grid with the previous frame's warp (nr_frame.glsl, previousUv). Only a new grid SIZE (another zone
@@ -357,7 +357,7 @@ class Steer {
     tx = std::min(1.0, std::max(0.0, tx)), ty = std::min(1.0, std::max(0.0, ty));
     target[0] = tx, target[1] = ty;
     const Zone probe = zoneAt(o, 0.5, 0.5, bucket_, panel);
-    /* (0.5.8) Rodolfo: «que el área siga de forma natural y suave, sin saltos». Before, the centre stood still until the
+    /* (0.5.10) Rodolfo: «que el área siga de forma natural y suave, sin saltos». Before, the centre stood still until the
        head pointed a third of the full zone away and then glided over 0.12 s: a step at a time. Now it follows all the
        time on a critically damped spring (time constant kFollow): it starts and stops without a kink and never
        overshoots. SpatialHub 3.0.22 filters the head's point before writing it (its headlook.h: One Euro), so the jitter

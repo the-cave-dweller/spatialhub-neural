@@ -1,4 +1,4 @@
-/* steer_test.cpp — (0.5.8) the area following the head (src/fovea.h, Steer), on the CPU: a head written to a headshare of
+/* steer_test.cpp — (0.5.10) the area following the head (src/fovea.h, Steer), on the CPU: a head written to a headshare of
    the test's own, and the centre read sixty times a second. It says how far the centre moves in one frame at most (no
    jumps), how long it takes to reach 80 % of a turn, and that it rests where the head rests.
      c++ -std=c++17 -O1 -Isrc tests/steer_test.cpp -o /tmp/steer_test && /tmp/steer_test */

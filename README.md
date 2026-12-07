@@ -227,7 +227,7 @@ line. The zones are sized as viewing angles, using your screen's real size (from
 
 - **Follows:** *Your head* (the 3D monitor's camera, or a webcam if you allow it), *Motion* (whatever moves on its own
   in the picture; the default without a camera), or *Centre*.
-- **Follows smoothly (0.5.8).** The area follows your head on a damped spring: no steps, no overshoot, 80 % of a turn
+- **Follows smoothly (0.5.10).** The area follows your head on a damped spring: no steps, no overshoot, 80 % of a turn
   in under a fifth of a second. With SpatialHub 3.0.22, a webcam follows the head the right way round.
 - **History survives every move.** Each pixel is carried through both frames' warps, so the area can glide without
   resetting and flickering. During a sweeping head turn, 159 of 160 frames kept their history.
