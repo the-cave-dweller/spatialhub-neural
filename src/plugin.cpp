@@ -312,6 +312,8 @@ struct Plugin {
   VkPipeline saliencyPipeline = VK_NULL_HANDLE;
   Buffer saliency;              /* where the picture moves, 32x18 cells (shaders/fov_saliency.comp), read on the host */
   bool fovActive = false, fovStoodDown = false;
+  bool fovBridging = false;     /* (0.5.10) the foveated graph is being built: the holds run the uniform one meanwhile */
+  long fovBridged = 0;          /* holds that ran the uniform graph while a foveated one was built */
   float fovShare = 1.0f;        /* the grid's pixels against the uniform pass's */
   fovea::Zone fovZone;
   uint32_t fovUniform[2] = {0, 0};
@@ -1787,7 +1789,15 @@ uint32_t record(void *self, const ShnFrame *f) {
       if (!fovNow && !p->fovStoodDown) p->log("foveation stands down: its zones cover %.0f %% of the picture, it would save under 5 %%", share * 100.0);
       p->fovStoodDown = !fovNow;
     }
-    for (int k = 0; k < passes; k++) {
+    /* (0.5.10) Switching foveation on, or changing its size, asks for a graph of a new size; the loader builds it on its own
+       thread (0.4 s at 1080p on an RTX 4090). Until then the holds run the uniform graph they ran before, if it is still on
+       the card, instead of leaving the frames untouched: the edit stays on screen and nothing waits. Only `ready` is asked
+       on that second try, so it never starts another build */
+    for (int attempt = 0; attempt < 2; attempt++) {
+    const bool ask = attempt == 0;
+    bool missing = false;
+    uint32_t missingSize[2] = {0, 0};
+    for (int k = 0; k < passes && !missing; k++) {
       const float scale = k > 0 && p->passScale[k] > 0.0f ? p->passScale[k] : p->modelResolution;
       uint32_t vw = scale >= 0.999f ? s.extent.width : std::max(64u, (uint32_t)std::lround((double)s.extent.width * scale)),
                vh = scale >= 0.999f ? s.extent.height : std::max(64u, (uint32_t)std::lround((double)s.extent.height * scale));
@@ -1814,9 +1824,9 @@ uint32_t record(void *self, const ShnFrame *f) {
         if (k == 0) p->sides.update(p->split, now());
         crops[0][k] = cmp::cropOf(vw, p->sides.span[mineSide], mineSide), crops[1][k] = cmp::cropOf(vw, p->sides.span[1 - mineSide], 1 - mineSide);
       }
-      entries[k] = net->want(crops[0][k].width, vh, p->chain ? 1 : 0, family, p->model);
+      entries[k] = ask ? net->want(crops[0][k].width, vh, p->chain ? 1 : 0, family, p->model) : net->ready(crops[0][k].width, vh, p->chain ? 1 : 0, p->model);
       if (entries[k] && comparing) {
-        against[k] = net->want(crops[1][k].width, vh, p->chain ? 1 : 0, family, p->compareModel);
+        against[k] = ask ? net->want(crops[1][k].width, vh, p->chain ? 1 : 0, family, p->compareModel) : net->ready(crops[1][k].width, vh, p->chain ? 1 : 0, p->compareModel);
         if (!against[k] && !net->busy() && net->failedFor(p->compareModel)) {
           /* the other model cannot be had: the compare goes on as it was, against the picture as it came */
           if (p->netSaid != net->failure()) sayNetwork(p, "compare model: " + net->failure());
@@ -1825,10 +1835,8 @@ uint32_t record(void *self, const ShnFrame *f) {
         }
       }
       if (!entries[k]) {
-        if (net->failed()) sayNetwork(p, net->failure());
-        else if (!p->toldWaiting) p->toldWaiting = true, p->log("the network is being made ready for %ux%u: the frames go on untouched until it is", crops[0][k].width, vh);
-        p->netSkipped++;
-        return SHN_RECORD_NOTHING;
+        missing = true, missingSize[0] = crops[0][k].width, missingSize[1] = vh;
+        break;
       }
       /* a crop's graph goes soon after the line leaves its width: the widths a moving line passes are not kept on the card */
       if (crops[0][k].width != vw) entries[k]->linger = cmp::kLinger;
@@ -1836,6 +1844,27 @@ uint32_t record(void *self, const ShnFrame *f) {
       if (k == 0) p->netSize[0] = crops[0][k].width, p->netSize[1] = vh;
       if (k == 0) p->compareWidths[0] = comparing ? crops[0][k].width : 0, p->compareWidths[1] = against[k] ? crops[1][k].width : 0;
     }
+    if (!missing) {
+      if (attempt == 1) {
+        if (!p->fovBridging) p->log("foveation's graph is being made ready: the holds run the uniform one until it is");
+        p->fovBridging = true, p->fovBridged++;
+      } else if (p->fovBridging && fovNow) {
+        p->fovBridging = false, p->log("foveation's graph is ready: the area runs from this hold on");
+      }
+      break;
+    }
+    if (net->failed()) sayNetwork(p, net->failure());
+    /* the uniform graph instead, only while a foveated one is wanted and not ready (being built, or its build failed) */
+    if (attempt == 0 && fovNow) {
+      fovNow = false;
+      continue;
+    }
+    if (!net->failed() && !p->toldWaiting)
+      p->toldWaiting = true, p->log("the network is being made ready for %ux%u: the frames go on untouched until it is", missingSize[0], missingSize[1]);
+    p->netSkipped++;
+    return SHN_RECORD_NOTHING;
+    }
+    if (!p->fov.on) p->fovBridging = false;
     entry = entries[0];
     p->fovActive = fovNow;
     p->facesActive = fovNow && p->later.area[0] && p->fov.faces;
@@ -2138,6 +2167,11 @@ void writeDump(Plugin *p, Dump &d) {
    that matters for a switch: 1 while this plugin edits the game's frames, 0 when it has stopped */
 void writeStatus(Plugin *p, bool closing) {
   const bool holding = !closing && p->wasHolding;
+  /* (0.5.10) whether the layer still hands this plugin frames: SpatialHub's Smoke can switch the hook off in a game, and
+     then nothing here changes any more. Without this, the foveation's word stayed «waiting» and network_ms frozen, which
+     read as a stalled build (Raji, 7 Dec 2026) */
+  const double sinceHold = p->lastRecordedAt > 0.0 ? now() - p->lastRecordedAt : -1.0;
+  const bool recent = sinceHold >= 0.0 && sinceHold < 1.5;
   char path[600], tmp[620];
   snprintf(path, sizeof path, "%s/neural-status-%d", p->stateDir.c_str(), (int)getpid());
   snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -2152,6 +2186,7 @@ void writeStatus(Plugin *p, bool closing) {
     else net = "ready";
   }
   /* (0.4.2) what the compare line divides: the chosen model's side and both crops' widths (0: whole) */
+  fprintf(f, "last_hold_s = %.1f\nfoveated_bridged = %ld\n", sinceHold, p->fovBridged);
   fprintf(f, "compare_side = %s\ncompare_swap = %d\ncompare_widths = %u %u\n", p->editRight ? "right" : "left", p->compareSwap ? 1 : 0, p->compareWidths[0],
           p->compareWidths[1]);
   fprintf(f, "pid = %d\napp = %s\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\nenabled = %d\nholding = %d\npass = %s\nnetwork = %s\nreason = %s\n"
@@ -2165,7 +2200,7 @@ void writeStatus(Plugin *p, bool closing) {
           p->ran[0] + p->ran[1], p->netSkipped, p->autoPlacement ? "auto" : "fixed", p->lastStage ? "after" : "before",
           p->autoPlacement && p->actingAfter ? p->beforeWhy.c_str() : "", p->history ? 1 : 0, p->network ? p->passes : 0, p->passLast[0], p->passLast[1],
           p->passLast[2], (double)p->modelResolution, p->model.c_str(), p->compareModel.c_str(), p->modelOff.c_str(), p->modelInterval, p->cachedHolds,
-          p->cacheLast, p->droppedLast, !p->fov.on ? "off" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : "waiting", fovea::kFollowNames[p->fov.follow],
+          p->cacheLast, p->droppedLast, !p->fov.on ? "off" : !recent ? "no-holds" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : p->fovBridging ? "building" : "waiting", fovea::kFollowNames[p->fov.follow],
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
           p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
   fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces, p->fovActive ? &p->fovZone : nullptr, &p->steer);
