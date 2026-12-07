@@ -2075,7 +2075,6 @@ after 10 s; `/var/tmp/spatialhub-fovea-leftovers/raji/samples.txt`):
 | Intense | 1034x950 | 47 % | 7.64 ms (−25 %) | 7.70 ms | 39.6 fps (first 9 samples; the scene changed after) |
 
 The game is limited by the card, so most of what the network saves goes to the game's own work and shows little in the
-frame rate. The shares are larger than after DLSS at 4K (72, 53 and 37 %): at 1080p the zones' angles cover more of
-the picture's pixels' worth of grid, and a grid never goes below 64 pixels a side. The single-sample network time
+frame rate. The grids' shares here are larger than after DLSS at 4K (72, 53 and 37 %; not looked into yet). The single-sample network time
 varies 4–15 ms with the game's load on the same card. The last part of the run («off again») is left out: the
 foveation was turned on again from the panel during it.
