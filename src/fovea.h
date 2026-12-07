@@ -327,7 +327,11 @@ class Steer {
     }
     /* the distance, in steps: a new step is a new grid (a new graph and a fresh history), so only when the head has been
        well away from the last one for two seconds */
-    const double measured = o.distanceCm > 0.0f ? o.distanceCm : have ? h.distanceCm : 60.0;
+    /* (0.5.10) no head (the headshare not written, as in a gamescope session, or the tracker lost the face): the distance
+       stays where it was. Falling back to 60 cm built a new graph two seconds after each loss and another when the head came
+       back, each a moment with the uniform graph. Only SpatialHub's headshare is read here: the plugin never opens a camera
+       and never starts a tracker of its own, so the viewer's parallax keeps the camera whatever the foveation does */
+    const double measured = o.distanceCm > 0.0f ? o.distanceCm : have ? h.distanceCm : bucket_ > 0.0 ? bucket_ : 60.0;
     if (bucket_ <= 0.0) bucket_ = measured;
     if (std::fabs(measured - bucket_) > 0.15 * bucket_) {
       if (awaySince_ < 0.0) awaySince_ = t;

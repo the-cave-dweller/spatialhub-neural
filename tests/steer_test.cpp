@@ -27,12 +27,13 @@ struct Writer {
     s = (share::Shared *)mmap(nullptr, sizeof(share::Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
   }
-  void put(double x, double y) {
+  double distance = 60.0;
+  void put(double x, double y, bool seen = true) {
     const uint32_t q = s->seq;
     s->seq = q | 1u;
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    s->magic = share::kMagic, s->pid = getpid(), s->seen = 1, s->at = fovea::clockNow();
-    s->cm[0] = x, s->cm[1] = y, s->cm[2] = 60.0;
+    s->magic = share::kMagic, s->pid = getpid(), s->seen = seen ? 1 : 0, s->at = fovea::clockNow();
+    s->cm[0] = x, s->cm[1] = y, s->cm[2] = distance;
     s->more = share::kMoreMagic, s->lookKind = 2, s->look[0] = x, s->look[1] = y, s->panelCm[0] = 59.7, s->panelCm[1] = 33.6;
     __atomic_store_n(&s->seq, (q | 1u) + 1u, __ATOMIC_RELEASE);
   }
@@ -75,6 +76,22 @@ int main() {
   }
   check((hi - lo) * 59.7 > 0.75 * 4.0, "a 2 cm sway is followed, no dead zone (cm of the 4 swung)", (hi - lo) * 59.7);
   check(over < 0.002, "a sway never overshoots (beyond its edge)", over);
+  /* (0.5.10) the distance: a new step is a new graph. The head 90 cm away for three seconds is one step; then the tracker
+     loses it for four seconds (the headshare says not seen, as when nobody writes it) and finds it again: no step back to
+     60 cm and none forward again (before, two new graphs) */
+  w.distance = 90.0;
+  for (int k = 0; k < 180; k++) frame(15.0, 0.0);
+  const long steps = steer.distanceSteps;
+  const double width = steer.centred.x.b;
+  check(steps == 1, "the head 90 cm away is one distance step", (double)steps);
+  for (int k = 0; k < 240; k++) {
+    w.put(15.0, 0.0, false);
+    std::this_thread::sleep_for(std::chrono::microseconds(16667));
+    steer.update(o, 3840, 2160);
+  }
+  for (int k = 0; k < 120; k++) frame(15.0, 0.0);
+  check(steer.distanceSteps == steps, "a head lost for four seconds and found again builds no new grid (new steps)", (double)(steer.distanceSteps - steps));
+  check(std::fabs(steer.centred.x.b - width) < 1e-6, "the grid's zones keep their size through the loss");
   shm_unlink(name.c_str());
   std::printf("%s\n", bad ? "FAILED" : "all ok");
   return bad != 0;
