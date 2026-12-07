@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -433,7 +434,13 @@ void Network::build(uint32_t width, uint32_t height, int chain, const std::strin
   e->features = features->buffer.buffer, e->featuresBytes = features->buffer.size;
   e->head = graph->head().buffer.buffer, e->headBytes = graph->head().buffer.size;
   e->tape = tape, e->count = nrhost::count(tape);
-  e->builtIn = now() - t0, e->serial = ++serials_;
+  /* (0.5.4) the serial counts in the process, not in this network. The module keeps the descriptor sets it made for an entry
+     by its serial (plugin.cpp, netSetsFor); a network made again (after the round trip gave the network back, or the device's
+     network replaced) counted from 1 again, found the sets of the first one's entry 1, and its passes read and wrote that
+     network's freed buffers: MEASURED in NINJA GAIDEN 2 on 6 Dec 2026, Xid 13 «MMU Fault» on the game's card right after the
+     network came back from the RTX 5080, and the game hung on its next fence */
+  static std::atomic<uint64_t> serials{0};
+  e->builtIn = now() - t0, e->serial = ++serials;
   e->model = modelName, e->blendScale = loaded->second.blendScale;
   e->graph = graph.release();
   log("the network is ready for %ux%u (field %ux%u): %u kernel launches and %u dispatches, %s, built in %.2f s · %llu MiB on the card", width, height,

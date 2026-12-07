@@ -70,7 +70,7 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.5.2"
+#define SHN_VERSION_TEXT "0.5.4"
 
 namespace {
 
@@ -378,6 +378,7 @@ struct Plugin {
     bool cached = false;   /* (0.3.0) its first pass carried the edit; the network did not run */
     bool trip = false;     /* (0.5.0) a round-trip hold: start, before the landing, after the picture, after the send, end */
     Trip *tripOf = nullptr;
+    double at = 0.0;       /* (0.5.4) when it was recorded: the watchdog's measure */
   } slots[kSlots];
   /* the first timestamp each slot had when it was last read: until the card runs the slot's next hold, the pool still holds
      that one's, available */
@@ -396,6 +397,13 @@ struct Plugin {
   std::string lastRefusal;
   double lastRecordedAt = 0.0;
   bool wasHolding = false;
+  /* (0.5.4) THE WATCHDOG (record(), stalled()): when the card has run none of the holds for a while, the plugin records no more
+     and the frames go on untouched; it tries again later, each time waiting longer. Never a wait of its own: a hold never
+     waits for anything, so this only keeps a card that is stuck for any reason from getting more of the plugin's work */
+  bool asideStalled = false;
+  double asideSince = 0.0, asideFor = 0.0, asideRetryAt = 0.0;
+  long asideTimes = 0, asideHolds = 0;
+  std::string asideWhy;
 
   /* a dump of one hold of each stage: SPATIALHUB_NEURAL_DUMP_AT=<hold>, or the file <state>/neural-dump */
   long dumpAt = -1;
@@ -1341,6 +1349,11 @@ void openRemote(Plugin *p) {
   });
 }
 
+/* (0.5.4) Automatic measures and says what the round trip would give, but does not try it by itself: its switch back to the
+   game's card hung NINJA GAIDEN 2 in 0.5.2 (the module's stale descriptor sets, fixed in this version: nrnet's serials), and it
+   stays on the game's card until that move has been proven in games. The round trip chosen by hand is unchanged */
+constexpr bool kAutoTries = false;
+
 /* where the network runs for this hold, and the moves between the cards. A move never happens inside a hold that may still
    be using what moves: the game's card's network waits for its holds to run (present() lets it go), the other card's stops
    idle */
@@ -1422,9 +1435,10 @@ int steerOffload(Plugin *p, const ShnFrame *f, const Shape &s) {
                "the game's card, answers in %.2f ms (%d hold(s)) · %s: %s",
                in.gameNetMs, in.fps, p->netSize[0], p->netSize[1], p->decision.est.outMb, p->decision.est.backMb, p->decision.est.homeMs,
                p->decision.est.latencyMs, p->decision.est.lagHolds, p->decision.roundTrip ? "trying it" : "the game's card", p->decision.why.c_str());
-        if (p->decision.roundTrip) {
+        if (p->decision.roundTrip && kAutoTries) {
           p->autoPhase = Plugin::kTrial, p->phaseAt = t, p->gameFps = in.fps, p->landedAt = 0.0;
         } else {
+          if (p->decision.roundTrip) p->decision.why = "the round trip would help here, but Automatic does not try it by itself in this version (choose the round trip by hand)";
           p->autoPhase = Plugin::kKeepGame;
         }
         why = p->decision.why;
@@ -1547,7 +1561,7 @@ uint32_t recordTrip(Plugin *p, const ShnFrame *f, Shape s, uint32_t si) {
   const uint64_t hold = ++p->holds;
   const uint32_t slot = (uint32_t)(hold % kSlots);
   if (p->slots[slot].pending) p->lost++;
-  p->slots[slot] = {true, true, si, hold, false, true, t};
+  p->slots[slot] = {true, true, si, hold, false, true, t, now_};
   p->lastRecordedAt = now_;
   p->tripHolds++;
   float motionScale[2];
@@ -1656,9 +1670,57 @@ uint32_t recordTrip(Plugin *p, const ShnFrame *f, Shape s, uint32_t si) {
   return SHN_RECORD_DONE | SHN_RECORD_COMPUTE_STATE;
 }
 
+/* (0.5.4) THE WATCHDOG. true: this hold steps aside (the frame goes on as the game drew it). A hold is late when it was
+   recorded more than kStallSeconds ago and the card has run none of the plugin's holds since then; holds in command buffers
+   the game never submits stay pending too, so the plugin then waits for a while (asideFor, doubled each time up to a
+   minute), lets the late ones go and tries again. Nothing here waits: it only stops the plugin adding work to a card that does
+   not answer, whatever stopped it, and says why */
+void readSlots(Plugin *p, double t);
+constexpr double kStallSeconds = 1.5;
+bool stalled(Plugin *p, double t) {
+  readSlots(p, t);
+  double oldest = 0.0;
+  uint64_t oldestHold = 0;
+  for (uint32_t i = 0; i < kSlots; i++)
+    if (p->slots[i].pending && (oldest == 0.0 || p->slots[i].at < oldest)) oldest = p->slots[i].at, oldestHold = p->slots[i].hold;
+  const bool late = oldest > 0.0 && t - oldest > kStallSeconds && t - p->lastRanAt > kStallSeconds;
+  if (p->asideStalled) {
+    if (!late) {
+      p->asideStalled = false;
+      p->log("watchdog: the card ran the plugin's holds again after %.1f s: the plugin acts again", t - p->asideSince);
+      return false;
+    }
+    if (t < p->asideRetryAt) return true;
+    /* time to try again: the late holds are let go (counted as lost), and the next hold is recorded */
+    for (uint32_t i = 0; i < kSlots; i++)
+      if (p->slots[i].pending) p->slots[i].pending = false, p->lost++;
+    p->asideFor = std::min(60.0, p->asideFor * 2.0);
+    p->asideRetryAt = t + p->asideFor;
+    p->log("watchdog: trying one hold again; if the card does not run it either, the plugin steps aside for %.0f s", p->asideFor);
+    return false;
+  }
+  if (!late) {
+    if (p->asideFor > 2.0 && t - p->lastRanAt < 0.5 && t - p->asideSince > 120.0) p->asideFor = 2.0;   /* well again for a while */
+    return false;
+  }
+  p->asideStalled = true, p->asideTimes++, p->asideSince = t;
+  if (p->asideFor <= 0.0) p->asideFor = 2.0;
+  p->asideRetryAt = t + p->asideFor;
+  char why[300];
+  snprintf(why, sizeof why, "the card has not run hold %llu, recorded %.0f ms ago, nor any hold after it (the last one it ran: %.0f ms ago)",
+           (unsigned long long)oldestHold, (t - oldest) * 1e3, p->lastRanAt > 0.0 ? (t - p->lastRanAt) * 1e3 : -1.0);
+  p->asideWhy = why;
+  p->log("watchdog: %s · the plugin steps aside for %.0f s, the frames go on untouched", why, p->asideFor);
+  return true;
+}
+
 uint32_t record(void *self, const ShnFrame *f) {
   Plugin *p = (Plugin *)self;
   if (!p->enabled || !f || f->struct_size < sizeof(ShnFrame) || f->color.image == VK_NULL_HANDLE) return SHN_RECORD_NOTHING;
+  if (stalled(p, now())) {
+    p->asideHolds++;
+    return SHN_RECORD_NOTHING;
+  }
   const uint32_t si = f->stage == SHN_STAGE_AFTER_UPSCALER ? 1 : 0;
   const VkCommandBuffer cb = f->command_buffer;
 
@@ -1853,7 +1915,7 @@ uint32_t record(void *self, const ShnFrame *f) {
   const uint64_t hold = ++p->holds;
   const uint32_t slot = (uint32_t)(hold % kSlots);
   if (p->slots[slot].pending) p->lost++;   /* its command buffer never ran, or 64 holds later it still has not */
-  p->slots[slot] = {true, entry != nullptr, si, hold, false, false, nullptr};
+  p->slots[slot] = {true, entry != nullptr, si, hold, false, false, nullptr, t};
   p->lastRecordedAt = t;
 
   float motionScale[2];
@@ -2141,6 +2203,9 @@ void writeStatus(Plugin *p, bool closing) {
   const remote::Numbers &rn = p->remoteNumbers;
   const offload::Estimate &est = p->decision.est;
   const char *phases[] = {"measuring", "trying", "kept-game", "kept-other"};
+  /* (0.5.4) the watchdog: stepping aside now (1/0), times it did, holds it let go by, and why the last time */
+  fprintf(f, "watchdog = %d\nwatchdog_times = %ld\nwatchdog_holds = %ld\nwatchdog_reason = %s\n", p->asideStalled ? 1 : 0, p->asideTimes, p->asideHolds,
+          p->asideWhy.c_str());
   fprintf(f, "offload = %s\noffload_now = %s\noffload_reason = %s\noffload_auto = %s\noffload_card = %s\noffload_card_pci = %s\noffload_card_off = %s\n"
              "offload_home_pci = %s\noffload_links = %d %d %.0f %.0f %d · %d %d %.0f %.0f %d\n"
              "offload_estimate = %.2f %.2f %.3f %.3f %.3f %d %.3f\noffload_field = %ux%u\n"
@@ -2155,18 +2220,9 @@ void writeStatus(Plugin *p, bool closing) {
   rename(tmp, path);
 }
 
-void present(void *self, uint64_t frame) {
-  Plugin *p = (Plugin *)self;
-  p->frame = frame;
-  const double t = now();
-  /* (0.4.0) the game's frames a second, over the last two seconds: what the foveation's saving is worth */
-  p->presents++;
-  p->phasePresents++;   /* (0.5.0) Automatic's own count */
-  if (t - p->presentsSince >= 2.0) {
-    if (p->presentsSince > 0.0) p->fps = (double)p->presents / (t - p->presentsSince);
-    p->presents = 0, p->presentsSince = t;
-  }
-  /* which holds the card has run: all of their timestamps are there */
+/* which holds the card has run: all of their timestamps are there. From present() and (0.5.4) from record() too, so the
+   watchdog sees the card's progress even when the game's presents stop */
+void readSlots(Plugin *p, double t) {
   for (uint32_t i = 0; i < kSlots; i++) {
     Plugin::Slot &s = p->slots[i];
     if (!s.pending) continue;
@@ -2217,6 +2273,20 @@ void present(void *self, uint64_t frame) {
         d.pending = false;   /* its buffers are freed with the next dump, or at the end */
       }
   }
+}
+
+void present(void *self, uint64_t frame) {
+  Plugin *p = (Plugin *)self;
+  p->frame = frame;
+  const double t = now();
+  /* (0.4.0) the game's frames a second, over the last two seconds: what the foveation's saving is worth */
+  p->presents++;
+  p->phasePresents++;   /* (0.5.0) Automatic's own count */
+  if (t - p->presentsSince >= 2.0) {
+    if (p->presentsSince > 0.0) p->fps = (double)p->presents / (t - p->presentsSince);
+    p->presents = 0, p->presentsSince = t;
+  }
+  readSlots(p, t);
   /* «holding»: this plugin has work in a command buffer that has not run, or recorded some a moment ago. Whoever switches
      renderers while the game runs waits for this to be 0 before the other one is switched on */
   bool pending = false;
@@ -2225,6 +2295,15 @@ void present(void *self, uint64_t frame) {
   /* (0.5.0) the game's card's network, out of use: it goes once no hold that may use it is waiting to run */
   if (p->netRetired && !pending && t - p->retiredAt > 0.1) {
     p->netRetired.reset();
+    /* (0.5.4) and the sets made for its entries: they name its buffers, which are gone */
+    for (auto &wk : p->works) {
+      for (NetSets &n : wk->netSets) {
+        if (n.pool) p->vk.DestroyDescriptorPool(p->dev, n.pool, nullptr);
+        freeImage(p, &n.history[0]), freeImage(p, &n.history[1]);
+        freeImage(p, &n.proxy[0]), freeImage(p, &n.proxy[1]);
+      }
+      wk->netSets.clear();
+    }
     p->log("offload: the game's card's network is gone; the other card's starts");
   }
   const bool flipped = holding != p->wasHolding;

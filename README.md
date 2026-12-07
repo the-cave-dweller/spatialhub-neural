@@ -16,9 +16,29 @@ before DLSS. Left of the line: DLSS only. Right: DLSS + SpatialHub Neural. HUD f
 
 ---
 
-[New in 0.5.2](#new-in-052-it-updates-itself) · [New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
+[New in 0.5.4](#new-in-054-no-more-hangs-when-the-network-changes-card) · [New in 0.5.2](#new-in-052-it-updates-itself) · [New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
 [Models](#models) · [Settings](#settings) · [Build and test](#build-and-test-developers) · [Licences](#licences) ·
 [Credits](#credits)
+
+## New in 0.5.4: no more hangs when the network changes card
+
+- **Fixed a game hang after the network came back from the second card.** When the network moved back to the game's
+  card (Automatic giving up on the round trip, or a settings change), the plugin reused descriptor sets that pointed at the
+  first network's freed buffers. The GPU raised an MMU fault (Xid 13) and the game froze on its next fence. This was
+  measured in NINJA GAIDEN 2. Each network size now has a serial that is never reused in the process, and the sets of a
+  network that is gone are freed with it.
+- **Automatic no longer tries the round trip by itself.** It still times the network and says in the status what the round
+  trip would save, but the network stays on the game's card until the move has been proven in more games. *Round trip*
+  chosen by hand works as before.
+- **A watchdog.** If the card has run none of the plugin's holds for 1.5 s, the plugin stops adding work and the frames
+  go on untouched. It tries again later, waiting longer each time, and says why in the log and in the status file
+  (`watchdog`, `watchdog_times`, `watchdog_reason`). A hold never waits for anything, and turning the plugin off always
+  applies at the next frame.
+- **Known: a hang that is not the plugin's.** In Cyberpunk 2077 with MAKO's frame generation, minimizing the game (or
+  anything that makes it recreate its swapchain, such as opening SpatialHub's Effects page over it) can freeze the
+  picture while the sound goes on. The game's present thread waits forever in MAKO's `vkCreateSwapchainKHR`, on a fence.
+  This also happens with the plugin off (1 time in 7 minimizes in our tests). The network's extra GPU time makes it more
+  likely (about 1 time in 2).
 
 ## New in 0.5.2: it updates itself
 
@@ -34,7 +54,7 @@ With two graphics cards, the network can run on the one that is not drawing the 
 
 | Mode | What runs where |
 |---|---|
-| **Automatic** (default) | Times the network on the game's card, estimates the round trip from each card's PCIe link, tries it for a few seconds and keeps whichever is faster. If the game is drawn on one card and shown by the other, it picks *the other card shows it*. |
+| **Automatic** (default) | Times the network on the game's card and estimates the round trip from each card's PCIe link. Since 0.5.4 it keeps the network on the game's card and only reports the estimate. If the game is drawn on one card and shown by the other, it picks *the other card shows it*. |
 | **The game's card** | Everything on the card that draws the game, as before. |
 | **Round trip** | The other card runs the network; the game's card only sends and lands. |
 | **The other card shows it** | The game is drawn on one card and the monitor hangs from the other: SpatialHub's viewer there runs the network on the finished frame. |
@@ -281,19 +301,19 @@ curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/
 The installer downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks
 its SHA-256, puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for a model.
 
-**From the release tarball.** Download `spatialhub-neural-0.5.2-x86_64.tar.zst` and its `.sha256` from the
+**From the release tarball.** Download `spatialhub-neural-0.5.4-x86_64.tar.zst` and its `.sha256` from the
 [release page](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest), then:
 
 ```sh
-sha256sum -c spatialhub-neural-0.5.2-x86_64.tar.zst.sha256
-tar -xf spatialhub-neural-0.5.2-x86_64.tar.zst
-sh spatialhub-neural-0.5.2/install.sh
+sha256sum -c spatialhub-neural-0.5.4-x86_64.tar.zst.sha256
+tar -xf spatialhub-neural-0.5.4-x86_64.tar.zst
+sh spatialhub-neural-0.5.4/install.sh
 ```
 
 **Direct downloads.** The [latest release](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest)
-has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.2:
-[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.2/spatialhub-neural-0.5.2-x86_64.tar.zst),
-[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.2/spatialhub-neural-0.5.2-x86_64.tar.zst.sha256)).
+has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.4:
+[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.4/spatialhub-neural-0.5.4-x86_64.tar.zst),
+[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.4/spatialhub-neural-0.5.4-x86_64.tar.zst.sha256)).
 The same tarball works on every distribution SpatialHub supports (Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44
 and 45, openSUSE Tumbleweed): it is built against the oldest glibc among them and installs into your home folder.
 It needs SpatialHub 3.0 or newer: [its README](https://github.com/the-cave-dweller/SpatialHub#install).

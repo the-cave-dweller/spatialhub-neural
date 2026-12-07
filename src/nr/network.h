@@ -32,7 +32,8 @@ struct Entry {
   nrhost::TapeCount count;
   uint64_t usedFrame = 0;
   double usedAt = 0.0, builtIn = 0.0;
-  uint64_t serial = 0;                      /* never reused: what a descriptor set made for this entry is told by */
+  uint64_t serial = 0;                      /* never reused in the process (0.5.4: not per network, see network.cpp): what a
+                                               descriptor set made for this entry is told by */
   void *graph = nullptr;                    /* the loader's: nr::Graph */
   std::string model;                        /* (0.3.0) the model's name it was built with («official» or one of the user's) */
   float blendScale = 1.0f;                  /* that model's own cap on the history */
@@ -103,7 +104,6 @@ class Network {
   std::string failedModel_;
   int failedChain_ = 0, failedForGood_ = false;
   std::vector<std::unique_ptr<Entry>> entries_;
-  uint64_t serials_ = 0;
   float blendScale_ = 1.0f;
   double modelSeconds_ = 0.0;
   /* the loader's (opaque here: the network's own types) */
