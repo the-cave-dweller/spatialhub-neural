@@ -17,8 +17,8 @@
    - The zones are VISUAL ANGLES, not parts of the screen: a cone around where the head points, turned into parts of
      the screen by the panel's size (its EDID, from SpatialHub) and the distance the camera measures. Generous: this is
      the head's direction, not the eyes'.
-   - The centre FOLLOWS THE HEAD (SpatialHub's headshare: the monitor's stereo camera, or any webcam), with hysteresis:
-     it moves only on a clear turn of the head and then glides, and it goes back to the middle when the head is lost.
+   - The centre FOLLOWS THE HEAD (SpatialHub's headshare: the monitor's stereo camera, or any webcam) on a critically
+     damped spring (0.5.10; before, with hysteresis and a glide), and it goes back to the middle when the head is lost.
    - THE HISTORY SURVIVES A MOVE. FoveatedDLSS5 resets the network's history whenever the centre moves. Here the history
      is carried through BOTH warps: a grid pixel goes to the picture with this frame's warp, back along the motion, and
      to the previous grid with the previous frame's warp (nr_frame.glsl, previousUv). Only a new grid SIZE (another zone
@@ -357,15 +357,25 @@ class Steer {
     tx = std::min(1.0, std::max(0.0, tx)), ty = std::min(1.0, std::max(0.0, ty));
     target[0] = tx, target[1] = ty;
     const Zone probe = zoneAt(o, 0.5, 0.5, bucket_, panel);
-    /* hysteresis: still until the head points well off the centre (a third of the full zone), then a glide of ~0.12 s
-       until it is close (a twentieth), then still again */
-    const double ox = (tx - cx_) / probe.x.a, oy = (ty - cy_) / probe.y.a;
-    const double off = std::sqrt(ox * ox + oy * oy);
-    if (!gliding_ && off > 0.33) gliding_ = true, moves++;
-    if (gliding_) {
-      const double k = 1.0 - std::exp(-dt / 0.12);
-      cx_ += (tx - cx_) * k, cy_ += (ty - cy_) * k;
-      if (off < 0.05) gliding_ = false;
+    /* (0.5.10) Rodolfo: «que el área siga de forma natural y suave, sin saltos». Before, the centre stood still until the
+       head pointed a third of the full zone away and then glided over 0.12 s: a step at a time. Now it follows all the
+       time on a critically damped spring (time constant kFollow): it starts and stops without a kink and never
+       overshoots. SpatialHub 3.0.22 filters the head's point before writing it (its headlook.h: One Euro), so the jitter
+       is gone before it gets here; from an older writer the spring smooths it. The history is carried through every move
+       (17.3), so a moving centre costs nothing. `moves` still counts each clear turn: the target a third of the full zone
+       away from where the last one ended */
+    const double ox = (tx - restX_) / probe.x.a, oy = (ty - restY_) / probe.y.a;
+    if (std::sqrt(ox * ox + oy * oy) > 0.33) moves++, restX_ = tx, restY_ = ty;
+    if (dt > 0.0) {
+      const double w = 1.0 / kFollow, e = std::exp(-w * dt);
+      for (int axis = 0; axis < 2; axis++) {
+        double &x = axis ? cy_ : cx_, &v = axis ? vy_ : vx_;
+        const double goal = axis ? ty : tx, d = x - goal;
+        /* the exact step of x'' = -w²(x - goal) - 2w x' over dt */
+        const double c = v + w * d;
+        x = goal + (d + c * dt) * e;
+        v = (c - w * (d + c * dt)) * e;
+      }
     }
     Zone z = zoneAt(o, cx_, cy_, bucket_, panel);
     centred = probe;
@@ -381,7 +391,8 @@ class Steer {
   HeadReader reader_;
   double mx_ = 0.5, my_ = 0.5;
   double cx_ = 0.5, cy_ = 0.5, last_ = -1.0, lostAt_ = -1.0, bucket_ = 0.0, awaySince_ = -1.0;
-  bool gliding_ = false;
+  double vx_ = 0.0, vy_ = 0.0, restX_ = 0.5, restY_ = 0.5;
+  static constexpr double kFollow = 0.06;   /* the spring's time constant: 80 % of a step in 0.18 s */
 };
 
 /* the shaders' foveation parameters (nr_frame.glsl), after the rest of Params: this frame's warp and the previous one's */

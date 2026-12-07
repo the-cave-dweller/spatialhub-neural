@@ -1550,8 +1550,9 @@ CENTRED, the largest they can need: moving the centre never changes the size, so
   timestamps tell apart (Raji, medium: 18.5–21.8 ms against 19.5 with the area fixed).
 - `middle`.
 
-Hysteresis for all of them: still until the target is a third of the full zone away, then a glide (time constant 0.12 s)
-until it is a twentieth away. A clear turn of the head moves it; a sway does not.
+Hysteresis for all of them (0.4.0 to 0.5.9): still until the target is a third of the full zone away, then a glide (time
+constant 0.12 s) until it is a twentieth away. A clear turn of the head moves it; a sway does not. Since 0.5.10 a
+critically damped spring follows instead (section 21).
 
 ### 17.3 The history through a move
 
@@ -1980,3 +1981,32 @@ addresses, `offload_links` (each card's generation, lanes, bytes a second down a
 - Pipelining deeper than one input copied while one runs: at 1080p the other card's in + network + out is 12.5 ms, so it
   keeps up to about 80 frames a second; beyond, it answers every other hold.
 - Measured at x8: no x8 slot here. The figures above are computed from the measured rates.
+
+## 21. Plugin 0.5.10: the area follows the head smoothly (7 Dec 2026)
+
+Rodolfo: «se debe arreglar lo arreglable, especialmente seguir la cabeza», «y la webcam». The head path was tried on a
+real webcam for the first time (an HP 320 FHD, 1280x720 MJPG at 30 frames a second, some 14 poses a second; the
+Odyssey's own camera was out of service). What was wrong, and where it was fixed:
+
+| Problem | Where | Fix |
+|---|---|---|
+| A webcam measured the head's side and its yaw mirrored: the head moving right was read moving left, so the area went the other way | SpatialHub `track.cpp` (3.0.22) | x and yaw turned over in the single-view path, as the stereo path's transform does. Checked on the webcam's own picture: printed text reads the right way round, the face at the picture's left is at the viewer's right |
+| Leaning sideways while looking at the same place swung the point the other way (16 cm for a 15 cm lean) | SpatialHub `headlook.h` (3.0.22) | The face model's angles are the head's own direction, less a bias, not a turn from "the middle as seen from where the head is now" |
+| The point jittered 1.5 cm at rest; its neutral was fixed in the first second | SpatialHub `headlook.h` (3.0.22) | A One Euro filter once per pose (0.5 Hz at rest, 0.05 speed term); the bias follows the head over 30 s while the point is on the panel; the point is held within the panel and a tenth |
+| The area moved a step at a time and stopped short of the head | this plugin's `fovea.h` (0.5.10) | A critically damped spring, time constant 0.06 s, no dead zone |
+
+**The spring.** Each axis of the centre follows `x'' = -w²(x - goal) - 2w x'` with `w = 1/0.06 s`, stepped exactly over the
+frame's time: no overshoot, no kink at the start or the end. `tests/steer_test.cpp` (CPU, a headshare of its own, 60
+reads a second):
+
+| | 0.5.9 (hysteresis) | 0.5.10 (spring) |
+|---|---|---|
+| 80 % of a quarter-width turn | 0.200 s | 0.183 s |
+| Largest move in one frame | 3.3 % of the width | 2.6 % |
+| Where it rests (goal 0.751) | 0.742 (stops a twentieth of the zone short) | 0.751 |
+| A 2 cm sway at 0.5 Hz, followed | 0 cm of 4 | 3.5 cm of 4 |
+| Overshoot | none | none |
+
+The history is carried through every move (17.3), so following all the time costs nothing more. `foveated_moves` still
+counts each clear turn: the target a third of the full zone from where the last one ended.
+
