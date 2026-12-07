@@ -16,9 +16,57 @@ before DLSS. Left of the line: DLSS only. Right: DLSS + SpatialHub Neural. HUD f
 
 ---
 
-[New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
+[New in 0.5.1](#new-in-051-the-network-on-your-second-card) · [New in 0.5.0](#new-in-050) · [What it does](#what-it-does) · [Performance](#performance) · [Install](#install) ·
 [Models](#models) · [Settings](#settings) · [Build and test](#build-and-test-developers) · [Licences](#licences) ·
 [Credits](#credits)
+
+## New in 0.5.1: the network on your second card
+
+With two graphics cards, the network can run on the one that is not drawing the game. Choose it in SpatialHub 3.0's
+**Settings › Offload** (per monitor) or on a game's own page, with Neural Forge's four modes:
+
+| Mode | What runs where |
+|---|---|
+| **Automatic** (default) | Times the network on the game's card, estimates the round trip from each card's PCIe link, tries it for a few seconds and keeps whichever is faster. If the game is drawn on one card and shown by the other, it picks *the other card shows it*. |
+| **The game's card** | Everything on the card that draws the game, as before. |
+| **Round trip** | The other card runs the network; the game's card only sends and lands. |
+| **The other card shows it** | The game is drawn on one card and the monitor hangs from the other: SpatialHub's viewer there runs the network on the finished frame. |
+
+![SpatialHub's Settings › Offload: the rendering card, Weft and ShaderBeam on the other card, and «Neural rendering: card: RTX 5080 · round trip»](docs/img/offload-panel.png)
+
+**How the round trip works.** Two NVIDIA cards share no memory (not even a dma-buf of one imported into the other), so
+everything crosses through pages of the computer's memory that both cards import. Only what the network needs crosses,
+at the network's own size, never the picture: 12 bytes a pixel out (the display proxy and the previous answer) and a
+4-byte packed edit back. The other card copies the next input in while it runs the current one, and the history stays on
+the game's card, so the other card holds no state. The game's command buffer never waits: each answer lands one or two
+frames late and is carried along the game's motion vectors. A second or third pass, the compare line and the faces'
+tiles stay on the game's card.
+
+**Measured in Raji: An Ancient Epic** (DLSS 1920x1080 → 3840x2160, the network on the 1080p field before DLSS; RTX 4090
+on PCIe 4.0 x16, also driving a Full 3D session, and RTX 5080 on PCIe 4.0 x4):
+
+| | Frames a second | Network | The RTX 4090's part |
+|---|---|---|---|
+| No model | 80.3 | | |
+| The game's card | 47.8 | 9.2 ms on the 4090 | 9.8 ms |
+| **Round trip** | **67.6** | 6.7 ms on the 5080 | 0.9 + 1.8 ms; answers 13.2 ms after the send |
+| Automatic | 67.4 | | kept the round trip («69.4 frames a second against 47.3») |
+| 4K field after DLSS, round trip | 50.8 | 24.0 ms on the 5080 | answers 60 ms late through x4: nothing landed, so Automatic keeps 4K on the game's card |
+
+**At PCIe x8 (COMPUTED from the measured link rates, not measured: there is no x8 slot on the test machine).** Both cards
+on 4.0 x8; the rule is answers within two frames and under 70 % of the busier link:
+
+| Network field | Out + back | RTX 4090's part | Answers | 60 fps | 120 fps |
+|---|---|---|---|---|---|
+| 1920x1080 | 24.9 + 8.3 MB | 2.9 ms | 11 ms | fits | fits |
+| 2560x1440 | 44.2 + 14.7 MB | 5.1 ms | 20 ms | fits | no |
+| 5120x1440 | 88.5 + 29.5 MB | 10.1 ms | 35 ms | no | no |
+| 3840x2160 | 99.5 + 33.2 MB | 11.3 ms | 42 ms (37 at 5.0 x8) | no | no |
+
+So the round trip suits network fields up to about 1440p at 60 fps and 1080p at 120 (DLSS inputs, a smaller *model
+resolution*, or foveation). SpatialHub's Offload section shows what would cross at your link and at x8 and warns about
+x4. Settings: `offload = auto | game | roundtrip | second`, `offload_card = <PCI address>`, `offload_lag = 1..3`. Design
+and every measurement: [docs/DESIGN.md §20](docs/DESIGN.md#20-plugin-050-the-network-on-the-other-card-6-dec-2026).
 
 ## New in 0.5.0
 
@@ -207,7 +255,7 @@ the first time starts at 0.5, which keeps 60 Hz even when the picture changes ev
 
 Requirements:
 
-- **SpatialHub 2.7.5 or newer**, and **3.0** for everything in 0.5.0. Its Vulkan layer carries the plugin hook
+- **SpatialHub 2.7.5 or newer**, and **3.0** for everything in 0.5.x. Its Vulkan layer carries the plugin hook
   (interface version 1). Passes in the viewer need 2.7.7, *Detail where you look* 2.7.9, faces and comparing models
   2.7.17, per-pass coverage 2.7.23, and the first-run picker and the DLL from Downloads 3.0.
 - **An NVIDIA RTX 40 series card or newer.** The network's kernels need `VK_NV_cuda_kernel_launch`, cooperative
@@ -226,26 +274,26 @@ curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/
 The installer downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks
 its SHA-256, puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for a model.
 
-**From the release tarball.** Download `spatialhub-neural-0.5.0-x86_64.tar.zst` and its `.sha256` from the
+**From the release tarball.** Download `spatialhub-neural-0.5.1-x86_64.tar.zst` and its `.sha256` from the
 [release page](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest), then:
 
 ```sh
-sha256sum -c spatialhub-neural-0.5.0-x86_64.tar.zst.sha256
-tar -xf spatialhub-neural-0.5.0-x86_64.tar.zst
-sh spatialhub-neural-0.5.0/install.sh
+sha256sum -c spatialhub-neural-0.5.1-x86_64.tar.zst.sha256
+tar -xf spatialhub-neural-0.5.1-x86_64.tar.zst
+sh spatialhub-neural-0.5.1/install.sh
 ```
 
 **Direct downloads.** The [latest release](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest)
-has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.0:
-[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.0/spatialhub-neural-0.5.0-x86_64.tar.zst),
-[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.0/spatialhub-neural-0.5.0-x86_64.tar.zst.sha256)).
+has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.1:
+[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.1/spatialhub-neural-0.5.1-x86_64.tar.zst),
+[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.1/spatialhub-neural-0.5.1-x86_64.tar.zst.sha256)).
 The same tarball works on every distribution SpatialHub supports (Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44
 and 45, openSUSE Tumbleweed): it is built against the oldest glibc among them and installs into your home folder.
 SpatialHub itself: [its README](https://github.com/the-cave-dweller/SpatialHub#install).
 
 **Updating from 0.2.0.** Run the installer again. Your `neural.conf`, looks and models are kept; comments after
 a value (as 0.2.0's README wrote them) are read correctly. SpatialHub 3.0 still runs 0.2.0 in games, but the viewer
-pass, faces, comparing models and the DLL from Downloads need 0.5.0.
+pass, faces, comparing models and the DLL from Downloads need 0.5.0 or newer (0.5.1 adds the second card).
 
 Then, in SpatialHub, go to **Effects › Neural rendering › Where it runs** and choose **In the game · SpatialHub** (or
 *In the viewer*).
