@@ -87,7 +87,7 @@ struct Options {
   float distanceCm = 0.0f;   /* fixed distance; 0: the camera's, or 60 cm */
   /* for measuring only: the history starts again whenever the centre moves, as FoveatedDLSS5 does (viewer module) */
   bool resetOnMove = false;
-  bool faces = false;        /* (0.4.1) `foveated_faces`: a full-detail box on every face SpatialHub sees (see «faces» below) */
+  bool faces = true;         /* (0.4.1) `foveated_faces`: a full-detail box on every face SpatialHub sees (see «faces» below); (0.5.11) on unless said otherwise */
 };
 
 inline bool parse(const std::string &k, const std::string &v, Options &o) {

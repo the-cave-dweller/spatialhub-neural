@@ -2,6 +2,12 @@
 
 [Back to the README](../README.md) · the design and every measurement: [DESIGN.md](DESIGN.md)
 
+## New in 0.5.11: foveation follows the motion and the faces unless told otherwise
+
+- **«Motion and faces» is the default.** When `foveated_follow` and `foveated_faces` are missing from the settings, the
+  area follows what moves in the picture and a full-detail box goes on every face SpatialHub sees. Any value already
+  saved is kept as it was.
+
 ## New in 0.5.10: foveation changes live without a gap, and follows the head smoothly
 
 - **What looked like a stalled foveation was SpatialHub switching the plugin off.** In Raji, turning foveation on or

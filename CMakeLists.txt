@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.5.10 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.5.11 LANGUAGES CXX)
 
 # SpatialHub Neural: the plugin's two modules. `layer.so`, which SpatialHub's Vulkan layer loads inside a game
 # (include/spatialhub/neural_plugin.h), and `viewer.so`, which SpatialHub's viewer loads for the desktop, videos and any
