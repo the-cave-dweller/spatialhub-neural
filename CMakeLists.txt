@@ -80,7 +80,7 @@ add_library(spatialhub_neural SHARED src/plugin.cpp src/remote.cpp src/nr/nr_hos
             ${GEN}/nr_pre_remote_spv.h ${GEN}/nr_blend_remote_spv.h)
 # src/nr first: <volk.h> must be ours
 target_include_directories(spatialhub_neural PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
-target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
+target_compile_definitions(spatialhub_neural PRIVATE VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
 target_compile_options(spatialhub_neural PRIVATE -Wall -Wextra -Wno-missing-field-initializers -O2)
 set_target_properties(spatialhub_neural PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_link_libraries(spatialhub_neural PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

@@ -7,6 +7,9 @@
 - **«Motion and faces» is the default.** When `foveated_follow` and `foveated_faces` are missing from the settings, the
   area follows what moves in the picture and a full-detail box goes on every face SpatialHub sees. Any value already
   saved is kept as it was.
+- **The game's module says its real version.** From 0.5.7 to 0.5.10 `layer.so` reported itself as 0.5.6 in SpatialHub's
+  layer log and in its status file, although the files installed were the new ones (`plugin.conf` and the viewer said
+  0.5.10). Its version now comes from the build, like the viewer's.
 
 ## New in 0.5.10: foveation changes live without a gap, and follows the head smoothly
 

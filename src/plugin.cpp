@@ -70,7 +70,9 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.5.6"
+#ifndef SHN_VERSION_TEXT   /* (0.5.11) CMake gives the project's version; the layer said 0.5.6 from 0.5.7 to 0.5.10 */
+#define SHN_VERSION_TEXT "0.5.11"
+#endif
 
 namespace {
 
