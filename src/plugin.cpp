@@ -310,8 +310,9 @@ struct Plugin {
   uint32_t compareWidths[2] = {0, 0};
   /* what the network is conditioned with (presets.h): a strength preset, each of its values changeable by its own
      line, and a style. In the test pass only the intensity acts, as its strength */
-  int strengthPreset = presets::kReference, style = 0;
-  float intensity = 1.0f, localTone = 1.0f, localStructure = 1.0f, skinStructure = -1.0f;
+  /* (0.5.11) the look a game has when the settings do not say: SpatialHub's factory look (Remix, intensity 2, natural) */
+  int strengthPreset = presets::kRemix, style = presets::kNatural;
+  float intensity = 2.0f, localTone = 0.30f, localStructure = 0.70f, skinStructure = 0.50f;
   /* a grade of our own on the network's answer, after the style's and before the intensity (presets.h): each -1..1, 0 none */
   float gradeShadows = 0.0f, gradeContrast = 0.0f, gradeSaturation = 0.0f, gradeWarmth = 0.0f;
   /* (0.4.0) foveation (src/fovea.h): the user's choice, the centre steered by the head, and what the last hold ran */
@@ -1093,8 +1094,11 @@ void configure(void *self, const char *text) {
     const presets::Strength &k = presets::kStrengths[i];
     p->strengthPreset = i, p->intensity = k.intensity, p->localTone = k.localTone, p->localStructure = k.localStructure, p->skinStructure = k.skinStructure;
   };
-  preset(presets::kReference);
-  p->style = 0;
+  /* (0.5.11) the factory look: what a key the settings do not say keeps (a `preset` line sets the four values, and
+     `intensity` after it is the factory's own 2 only where the file says nothing) */
+  preset(presets::kRemix);
+  p->intensity = 2.0f;
+  p->style = presets::kNatural;
   p->gradeShadows = p->gradeContrast = p->gradeSaturation = p->gradeWarmth = 0.0f;
   const std::string all = text ? text : "";
   const auto number = [](const std::string &v, float lo, float hi) { return std::min(hi, std::max(lo, (float)std::atof(v.c_str()))); };
@@ -1189,6 +1193,12 @@ void configure(void *self, const char *text) {
   /* the swap goes after every line, the panel's own line among them (it puts the edit on the right) */
   if (p->compareSwap) p->editRight = !p->editRight;
   if (p->cacheHigh <= p->cacheLow) p->cacheHigh = p->cacheLow + 0.01f;
+  /* (0.5.11) `official` is the user's own extraction when there is one; without it, the Neural Re-Detailer where that is installed
+     (the factory model for a user who never extracted one). Any other name is taken as it is: no name falls back */
+  if (p->network && p->model == "official" && nrnet::find(nullptr, "official").model.empty() && !nrnet::find(nullptr, "neural-re-detailer").model.empty()) {
+    p->model = "neural-re-detailer";
+    if (modelBefore != p->model) p->log("model: no official extraction, the Neural Re-Detailer is the default model");
+  }
   if (p->model != modelBefore || p->compareModel != compareBefore || p->modelOff.empty()) {
     /* (0.3.0) a model that is not installed, or not for this network, is said now and leaves the frames untouched: no name falls
        back to another model. Reading two manifests; the layer calls this only when the settings change */
