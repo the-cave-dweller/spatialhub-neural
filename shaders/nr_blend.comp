@@ -19,7 +19,15 @@ layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
 layout(std430, set = 0, binding = 15) writeonly buffer Back { uint back[]; };
 #endif
 
-const float kGuidedKeep = 0.85;   /* about seven frames */
+const float kGuidedKeep = 0.85;        /* about seven frames, the history carried by RR's vectors */
+const float kGuidedKeepStill = 0.60;   /* a history left in place (no vectors): less of it, it trails what moves */
+
+/* the network's answer at a pixel of its field, on that pixel's proxy */
+vec3 answerAt(ivec2 q) {
+  uint at = (uint(q.y) * p.fullWidth + uint(q.x)) * 4u;
+  vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
+  return clamp(fma(h, vec3(0.03125), fma(proxyAtField(q), vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
+}
 
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -43,7 +51,20 @@ void main() {
 #if !defined(SHN_VIEWER) && !defined(SHN_REMOTE)
     /* (0.5.11) Ray Reconstruction's input is a new draw of the path tracer's noise every frame, and so is the network's answer
        to it: most of the previous answer is kept, so the edit is a mean over several frames that RR's denoiser sees steady */
-    if ((p.guided & 2u) != 0u) weight = max(weight, kGuidedKeep);
+    if ((p.guided & 2u) != 0u) {
+      weight = max(weight, (p.guided & 1u) != 0u ? kGuidedKeepStill : kGuidedKeep);
+      /* (0.5.11, Rodolfo with the history in place: «veo un trail fantasma de los objetos moviendo la cámara») the kept answer
+         may not leave the range of this frame's answers around the pixel, as a temporal upscaler clamps its history: an edge
+         that moved away is not carried along. The range is the 3x3 of the network's answers, in the pixel's own region */
+      vec4 bounds = regionBounds(regionOf(q));
+      vec3 lo = neural, hi = neural;
+      for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+          vec3 a = answerAt(clamp(q + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1));
+          lo = min(lo, a), hi = max(hi, a);
+        }
+      before = clamp(before, lo, hi);
+    }
 #endif
     neural = fma(vec3(weight), before - neural, neural);
   }
