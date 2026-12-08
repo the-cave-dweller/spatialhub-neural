@@ -68,7 +68,10 @@ offload::Link readLink(const std::string &pci);
 struct Params {
   uint32_t seq = 0, slot = 0, lag = 2, ring = kRing;
   uint32_t input = 0, inputStride = 0, result = 0, resultStride = 0;
-  uint32_t resultHeads = 0, proxyStride = 0, pad0 = 0, pad1 = 0;
+  uint32_t resultHeads = 0, proxyStride = 0;
+  /* (0.5.11) not the offload's: Ray Reconstruction's input in this hold (plugin.cpp, kGuided*; shaders/nr_frame.glsl). Here
+     because these words were free at the end of the block both modules share */
+  uint32_t guided = 0, pad1 = 0;
 };
 inline Params paramsFor(const Layout &l, uint32_t seq, uint32_t lag) {
   Params p;

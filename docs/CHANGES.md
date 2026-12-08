@@ -13,6 +13,19 @@
   vectors in RGBA16F. Without them the network starts afresh on every jittered frame and the edit cache cannot run.
   SpatialHub 3.1.2 now finds those vectors; the plugin says once when none come (`no motion vectors for this upscaler
   from the layer…`) and its status file has `motion = given | none`.
+- **Ray Reconstruction's input is edited steadily, and «auto» no longer leaves path tracing untouched.** Cyberpunk 2077
+  with path tracing flickered with the model held before DLSS. The layer's log showed why: on RR's evaluate every hold
+  said «with its history 0, without 490», because the layer cannot tell RR's vectors from its normals (they are read in
+  the same launch with the same format), and each frame the network answered new path-tracing noise; RR, which splits
+  its input by the albedos and gathers the light over many frames, gathered an edit that changed every frame. On an
+  input the layer marks as guided (`SHN_FRAME_GUIDED`) the plugin now keeps its own history for it (apart from Super
+  Resolution's), which stays where each pixel is when no vectors come, keeps at least 85 % of the previous answer, and
+  puts the edit on as a smooth gain on RR's own noisy light (the ratio of answer to proxy over 3x3 of the network's
+  grid): RR sees its own noise on light that changes slowly. Detail finer than that is what RR takes for noise anyway.
+  The status line says `Ray Reconstruction's input N (its history without the game's vectors M)`. «After the upscaler»
+  never ran in Cyberpunk (held after 0): RR writes three images of the output's size in its last launch and the layer
+  cannot tell which is the picture, so `placement = auto` now refuses RR's input only while the layer offers an
+  «after»; otherwise it edits RR's input this guided way instead of leaving every frame untouched.
 - **The game's log and status say the right version.** The layer's own version stayed «0.5.6» from 0.5.6 to 0.5.10; it
   now comes from the project, as the viewer's did.
 

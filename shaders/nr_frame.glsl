@@ -92,7 +92,8 @@ layout(set = 0, binding = 2, std140) uniform Params {
   uint remoteResultStride;
   uint remoteResultHeads;
   uint remoteProxyStride;
-  uint remotePad0;
+  uint guided;       /* (0.5.11) Ray Reconstruction's input: 1 the history stays where the pixel is (no game vectors), 2 the edit
+                        goes on as a smooth gain (nr_blend.comp, nr_post.comp) */
   uint remotePad1;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
@@ -372,6 +373,7 @@ vec2 previousUv(ivec2 q) {
   vec4 lanes = textureLod(uMotion, uv, 0.0);
   vec2 stored = p.motionLanes > 0.5 ? lanes.ba : lanes.rg;
 #else
+  if ((p.guided & 1u) != 0u) return pictureToPreviousField(uv, r);
   vec2 stored = textureLod(uMotion, uv, 0.0).rg;
 #endif
   if (stored.x != stored.x || stored.y != stored.y || abs(stored.x) > 60000.0 || abs(stored.y) > 60000.0) return vec2(-1.0);

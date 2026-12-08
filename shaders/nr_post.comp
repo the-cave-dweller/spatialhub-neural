@@ -222,6 +222,30 @@ vec3 editAround(vec2 at, vec4 bounds, vec3 proxyCode) {
   return edit;
 }
 
+#ifndef SHN_VIEWER
+/* (0.5.11) Ray Reconstruction's input (SHN_FRAME_GUIDED, held before the upscaler on the user's choice): the path tracer's
+   noisy light, which RR splits by its albedos, denoises over many frames and multiplies back. Each pixel replaced by the
+   network's answer, as for Super Resolution, hands RR a different picture every frame (the answer to new noise), and RR
+   gathers those as light that keeps changing: Cyberpunk 2077 flickered with the model. Here the edit is the ratio of the
+   kept answer to the proxy over the pixel's 3x3 of the network's grid, in display-linear light, and the game's own noisy
+   value is multiplied by it: RR sees its own noise, on a light that the edit changes slowly. Detail finer than that is
+   what RR takes for noise anyway */
+float guidedGain(vec2 here) {
+  vec4 bounds = regionBounds(-1);
+  ivec2 c = ivec2(floor(pictureToGrid(here) * gridSize()));
+  float answer = 0.0, proxy = 0.0;
+  for (int j = -1; j <= 1; j++)
+    for (int i = -1; i <= 1; i++) {
+      ivec2 q = clamp(c + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1);
+      vec3 there = proxyOf(sceneAt(q));
+      vec3 kept = publishedAt(q, there);
+      proxy += luminance(vec3(srgbDecode(there.r), srgbDecode(there.g), srgbDecode(there.b)));
+      answer += luminance(vec3(srgbDecode(kept.r), srgbDecode(kept.g), srgbDecode(kept.b)));
+    }
+  return proxy <= 1e-5 ? 1.0 : clamp(answer / proxy, 0.5, 2.0);
+}
+#endif
+
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(xy, p.size))) return;
@@ -256,6 +280,14 @@ void main() {
     return;
   }
   vec3 scene = finiteNonnegative3(raw.rgb);
+#ifndef SHN_VIEWER
+  if ((p.guided & 2u) != 0u) {
+    vec3 lit = scene * mix(1.0, guidedGain(here), keep);
+    if (p.fovOverlay != 0u && p.fovOn != 0u) lit = fovTint(here, lit, white);
+    imageStore(uOut, xy, vec4(lit, raw.a));
+    return;
+  }
+#endif
   float paper = max(p.paperWhite, 0.05);
   vec3 original = scene / paper;
   vec3 proxyCode = proxyOf(scene);

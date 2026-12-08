@@ -143,9 +143,11 @@ struct Shape {
   VkExtent2D extent{}, depthExtent{};
   int depthMode = 0;
   bool hasMotion = false;
+  bool guided = false;   /* (0.5.11) Ray Reconstruction's input, before it: a history of its own, apart from Super Resolution's */
   bool same(const Shape &o) const {
     return stage == o.stage && format == o.format && extent.width == o.extent.width && extent.height == o.extent.height &&
-           depthExtent.width == o.depthExtent.width && depthExtent.height == o.depthExtent.height && depthMode == o.depthMode && hasMotion == o.hasMotion;
+           depthExtent.width == o.depthExtent.width && depthExtent.height == o.depthExtent.height && depthMode == o.depthMode && hasMotion == o.hasMotion &&
+           guided == o.guided;
   }
 };
 /* the two sets the network's passes use with one of its sizes: the features and the answer are that size's buffers */
@@ -297,6 +299,11 @@ struct Plugin {
   long beforeMissed = 0;        /* evaluates in a row without one */
   std::string beforeWhy;        /* why the last one could not */
   long historyHolds = 0, freshHolds = 0;
+  /* (0.5.11) holds on Ray Reconstruction's input (SHN_FRAME_GUIDED), and of them those whose history stayed where each pixel
+     is because the layer gave no vectors; when the layer last offered the after stage (auto: RR goes there if it can) */
+  long guidedHolds = 0, guidedStill = 0;
+  double afterOfferedAt = -10.0;
+  bool toldGuidedPath = false;
   int debug = 1;
   /* the compare: off, the whole picture is edited; on, only one side of the line at `split` (the left one, unless
      `compare_side = right`). SpatialHub's panel puts its own preview line here while it is over the game, with the edit
@@ -1713,6 +1720,7 @@ uint32_t record(void *self, const ShnFrame *f) {
      could be held before it; when that has not happened for a while (this mode gives no input to hold, or the hold is
      refused), the work moves after the upscaler by itself, and back when the input can be held again */
   if (p->autoPlacement && si == 1) {
+    p->afterOfferedAt = now();
     if (p->beforeOffered == f->evaluate) return SHN_RECORD_NOTHING;
     if (!p->actingAfter && ++p->beforeMissed >= 30) {
       p->actingAfter = true;
@@ -1733,8 +1741,11 @@ uint32_t record(void *self, const ShnFrame *f) {
     no = refuse(p, &p->toldQueue, "the colour is format %d and this command buffer's queue cannot blit", (int)f->color.format);
   else if (f->color.format != VK_FORMAT_R16G16B16A16_SFLOAT && !formatHas(p, f->color.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
     no = refuse(p, &p->toldFormat, "the card cannot blit to and from the colour's format %d", (int)f->color.format);
-  else if (p->autoPlacement && si == 0 && (f->flags & SHN_FRAME_GUIDED))
-    /* Ray Reconstruction's colour input is the noisy frame: a network must not see it. Only where there is an «after» to go to */
+  else if (p->autoPlacement && si == 0 && (f->flags & SHN_FRAME_GUIDED) && now() - p->afterOfferedAt < 1.0)
+    /* Ray Reconstruction's colour input is the noisy frame: after RR is the better place, where the layer offers one. (0.5.11)
+       Where it does not (Cyberpunk 2077: RR writes three images of the output's size in its last launch, and the layer cannot
+       tell which is the picture), RR's input is edited the guided way below instead of being left alone: «auto» did
+       nothing at all with path tracing on */
     no = refuse(p, &p->toldGuided, "the upscaler reads guide images with its input, as Ray Reconstruction does: its input is not a finished picture");
   else refusedNow = false;
   if (refusedNow) {
@@ -1749,6 +1760,7 @@ uint32_t record(void *self, const ShnFrame *f) {
   }
   Shape s;
   s.stage = f->stage, s.format = f->color.format, s.extent = f->color.extent;
+  s.guided = si == 0 && (f->flags & SHN_FRAME_GUIDED);
   s.hasMotion = f->motion.image != VK_NULL_HANDLE && (f->motion.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && f->motion.samples == VK_SAMPLE_COUNT_1_BIT &&
                 (!f->queue_flags || (f->queue_flags & VK_QUEUE_GRAPHICS_BIT)) && formatHas(p, f->motion.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                 f->motion.extent.width > 1;
@@ -1984,6 +1996,20 @@ uint32_t record(void *self, const ShnFrame *f) {
   params.depthSize[0] = (int32_t)s.depthExtent.width, params.depthSize[1] = (int32_t)s.depthExtent.height;
   params.stage = (int32_t)f->stage, params.depthMode = s.depthMode, params.hasMotion = s.hasMotion ? 1 : 0, params.debug = p->debug;
   params.strength = std::min(1.0f, p->intensity);
+  /* (0.5.11) Ray Reconstruction's input (nr_frame.glsl, `guided`). MEASURED in Cyberpunk 2077 with path tracing, its layer log
+     (21:13-21:34): every hold on RR's input said «with its history 0, without 490» and the textures flickered; the layer
+     cannot tell RR's vectors from its normals (SpatialHub 3.1.2, capa/neural_motion.h). So: a history that stays where each
+     pixel is, kept for most of each answer, and the edit put on as a smooth gain on RR's own noisy light */
+  const bool guidedStill = entry && s.guided && !s.hasMotion && p->history;
+  params.remote.guided = s.guided && entry ? 2u | (guidedStill ? 1u : 0u) : 0u;
+  if (s.guided && entry) {
+    p->guidedHolds++, p->guidedStill += guidedStill ? 1 : 0;
+    if (!p->toldGuidedPath)
+      p->toldGuidedPath = true,
+      p->log("Ray Reconstruction's input, before it: the network's answer is kept over several frames (%s) and goes on as a smooth gain on its "
+             "noisy light, so its denoiser sees steady light and its own noise",
+             guidedStill ? "its history stays where each pixel is: the layer gives no vectors for RR" : "its history carried by the game's vectors");
+  }
   /* compare off: the line at the right edge with the edit on its left, which is the whole picture */
   params.split = p->compare ? p->split : 1.0f, params.side = p->compare && p->editRight ? 1.0f : 0.0f;
   params.white = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 2.0f : 1.0f;
@@ -2016,7 +2042,7 @@ uint32_t record(void *self, const ShnFrame *f) {
         /* the history holds the previous frame's answer only if the previous evaluate was held here too, a moment ago */
         const bool follows = !sets->fresh && f->evaluate > sets->lastEvaluate && f->evaluate - sets->lastEvaluate <= 4 && t - sets->lastAt < 0.25 &&
                              sets->lastCrop == crop.offset;
-        const bool useHistory = p->history && s.hasMotion && follows && !(f->flags & SHN_FRAME_RESET);
+        const bool useHistory = p->history && (s.hasMotion || guidedStill) && follows && !(f->flags & SHN_FRAME_RESET);
         /* (0.3.0) the edit cache: this pass carries its last edit instead of running the network, while the interval allows it,
            the history follows, and the last cache pass did not drop too much of the picture */
         const bool carry = cache && useHistory && !p->forceRun && sets->carried + 1 < p->modelInterval;
@@ -2024,7 +2050,7 @@ uint32_t record(void *self, const ShnFrame *f) {
         params.fullWidth = e->fullWidth, params.fullHeight = e->fullHeight, params.validWidth = e->width, params.validHeight = e->height;
         /* with a history the noise is new every frame, as the network's own runtime has it; without one every frame is a
            first frame, and the same noise each time keeps what the network invents still */
-        params.seed = (p->history && s.hasMotion) || p->movingNoise ? (uint32_t)(hold * kPasses + (uint64_t)k) : (uint32_t)k;
+        params.seed = (p->history && (s.hasMotion || guidedStill)) || p->movingNoise ? (uint32_t)(hold * kPasses + (uint64_t)k) : (uint32_t)k;
         const auto own = [&](float mine, float first) { return k > 0 && mine != Plugin::kAsFirst ? mine : first; };
         params.intensity = own(p->passBase[k], p->intensity) * (k > 0 ? p->passIntensity[k] : 1.0f);
         params.localTone = own(p->passTone[k], p->localTone), params.localStructure = own(p->passStructure[k], p->localStructure);
@@ -2433,6 +2459,11 @@ int status(void *self, char *out, size_t size) {
                p->netSkipped, p->autoPlacement ? (p->actingAfter ? " · placement auto: AFTER the upscaler: " : " · placement auto: before the upscaler") : "",
                p->autoPlacement && p->actingAfter ? p->beforeWhy.c_str() : "");
   p->historyHolds = p->freshHolds = 0;
+    if (p->guidedHolds) {
+      const size_t used = std::strlen(net);
+      snprintf(net + used, sizeof net - used, " · Ray Reconstruction's input %ld (its history without the game's vectors %ld)", p->guidedHolds, p->guidedStill);
+      p->guidedHolds = p->guidedStill = 0;
+    }
     if (p->cacheN) {
       const size_t used = std::strlen(net);
       snprintf(net + used, sizeof net - used, " · edit cache: %ld holds carried, mean %.2f ms, %.1f %% of the picture dropped, the network forced %ld times", p->cacheN,

@@ -19,6 +19,8 @@ layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
 layout(std430, set = 0, binding = 15) writeonly buffer Back { uint back[]; };
 #endif
 
+const float kGuidedKeep = 0.85;   /* about seven frames */
+
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
   if (q.x >= int(p.validWidth) || q.y >= int(p.validHeight)) return;
@@ -38,6 +40,11 @@ void main() {
 #endif
     float scale = clamp(p.blendScale, 0.0, 1.0);
     float weight = clamp((1.0 / (1.0 + exp2(head[at + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
+#if !defined(SHN_VIEWER) && !defined(SHN_REMOTE)
+    /* (0.5.11) Ray Reconstruction's input is a new draw of the path tracer's noise every frame, and so is the network's answer
+       to it: most of the previous answer is kept, so the edit is a mean over several frames that RR's denoiser sees steady */
+    if ((p.guided & 2u) != 0u) weight = max(weight, kGuidedKeep);
+#endif
     neural = fma(vec3(weight), before - neural, neural);
   }
   /* kept on the half grid by truncation, as the network's own runtime keeps it: the next frame's lanes depend on it */
