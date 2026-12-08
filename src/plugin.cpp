@@ -1084,6 +1084,7 @@ void configure(void *self, const char *text) {
   p->later = passes::Options{};
   const std::string modelBefore = p->model, compareBefore = p->compareModel;
   p->model = "official", p->compareModel.clear();
+  bool modelGiven = false;   /* (0.5.11) a `model` line, even `official`, is the user's choice */
   p->compareSwap = false, p->compareCrop = true;
   p->modelInterval = 1, p->cacheLow = 0.03f, p->cacheHigh = 0.10f, p->cacheDropLimit = 0.20f;
   p->forceRun = true;   /* whatever changed, the next frame is the network's own */
@@ -1154,7 +1155,7 @@ void configure(void *self, const char *text) {
     else if (k == "exposure") p->exposure = number(v, 0.05f, 20.0f);
     else if (k == "color_strength") p->colorStrength = number(v, 0.0f, 1.0f);
     else if (k == "history") p->history = yes(v);
-    else if (k == "model" && !v.empty()) p->model = v;
+    else if (k == "model" && !v.empty()) p->model = v, modelGiven = true;
     else if (k == "compare_model") p->compareModel = v == "none" || v == "off" ? std::string() : v;
     else if (k == "compare_swap") p->compareSwap = yes(v);
     else if (k == "compare_crop") p->compareCrop = yes(v);
@@ -1200,11 +1201,16 @@ void configure(void *self, const char *text) {
   /* the swap goes after every line, the panel's own line among them (it puts the edit on the right) */
   if (p->compareSwap) p->editRight = !p->editRight;
   if (p->cacheHigh <= p->cacheLow) p->cacheHigh = p->cacheLow + 0.01f;
-  /* (0.5.11) `official` is the user's own extraction when there is one; without it, the Neural Re-Detailer where that is installed
-     (the factory model for a user who never extracted one). Any other name is taken as it is: no name falls back */
-  if (p->network && p->model == "official" && nrnet::find(nullptr, "official").model.empty() && !nrnet::find(nullptr, "neural-re-detailer").model.empty()) {
-    p->model = "neural-re-detailer";
-    if (modelBefore != p->model) p->log("model: no official extraction, the Neural Re-Detailer is the default model");
+  /* (0.5.11) no `model` line: the Neural Re-Detailer where it is installed and fits this network (the factory model, whatever the user
+     extracted); else NVIDIA's own extraction when there is one, else `official` as before (the frames stay untouched and the log says
+     why). An `official` the settings name stays official, and any other name is taken as it is: no name falls back */
+  if (p->network && !modelGiven) {
+    if (nrnet::find(nullptr, "neural-re-detailer").model.empty()) {
+      /* not installed or not compatible: official stays (extracted or not) */
+    } else {
+      p->model = "neural-re-detailer";
+      if (modelBefore != p->model) p->log("model: no model line, the Neural Re-Detailer is the default model");
+    }
   }
   if (p->model != modelBefore || p->compareModel != compareBefore || p->modelOff.empty()) {
     /* (0.3.0) a model that is not installed, or not for this network, is said now and leaves the frames untouched: no name falls

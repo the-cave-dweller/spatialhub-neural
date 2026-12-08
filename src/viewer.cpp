@@ -732,6 +732,7 @@ void configure(void *self, uint32_t content, const char *text) {
   Module *m = (Module *)self;
   if (content >= SHV_CONTENT_COUNT) return;
   Settings s;
+  bool modelGiven = false;
   const auto preset = [&](int i) {
     const presets::Strength &k = presets::kStrengths[i];
     s.strengthPreset = i, s.intensity = k.intensity, s.localTone = k.localTone, s.localStructure = k.localStructure, s.skinStructure = k.skinStructure;
@@ -782,7 +783,7 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "chain") s.chain = yes(v);
     else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
-    else if (k == "model" && !v.empty()) s.model = v;
+    else if (k == "model" && !v.empty()) s.model = v, modelGiven = true;
     else if (k == "compare_model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
     else if (k == "compare_swap") s.compareSwap = yes(v);
     else if (k == "compare_crop") s.compareCrop = yes(v);
@@ -810,6 +811,8 @@ void configure(void *self, uint32_t content, const char *text) {
     }
   }
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
+  /* (0.5.11) no `model` line: the Neural Re-Detailer where it is installed and fits; `official` named stays official */
+  if (!modelGiven && !nrnet::find(nullptr, "neural-re-detailer").model.empty()) s.model = "neural-re-detailer";
   /* (0.5.6) the page's model: how it was trained, or why it cannot run. Read here, not at a frame */
   {
     std::string why;
