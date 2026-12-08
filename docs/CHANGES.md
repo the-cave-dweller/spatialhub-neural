@@ -26,6 +26,13 @@
   never ran in Cyberpunk (held after 0): RR writes three images of the output's size in its last launch and the layer
   cannot tell which is the picture, so `placement = auto` now refuses RR's input only while the layer offers an
   «after»; otherwise it edits RR's input this guided way instead of leaving every frame untouched.
+- **The look a game has when the settings say nothing is SpatialHub's factory look.** Without `preset`, `intensity` and
+  `style` lines the plugin now runs Remix (local tone 0.30, local structure 0.70, skin 0.50) at intensity 2.00 in the
+  «natural» style, instead of Reference at 1.00 in the default style. Any line the settings carry still wins, and the
+  viewer module keeps its own defaults.
+- **`model = official` falls back to the Neural Re-Detailer.** With the user's own extraction of NVIDIA's model
+  present, `official` is that model as before. Without one, and with the Neural Re-Detailer installed, the plugin uses
+  the Re-Detailer instead of leaving the frames untouched, and logs it once. Any other model name is taken as it is.
 - **The game's log and status say the right version.** The layer's own version stayed «0.5.6» from 0.5.6 to 0.5.10; it
   now comes from the project, as the viewer's did.
 

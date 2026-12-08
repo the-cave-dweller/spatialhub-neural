@@ -35,6 +35,8 @@ inline constexpr Strength kStrengths[] = {{"light", 0.45f, 0.55f, 0.25f, 0.15f},
                                           {"overdrive", 1.30f, 1.25f, 1.45f, 1.20f},
                                           {"remix", 1.00f, 0.30f, 0.70f, 0.50f}};
 inline constexpr int kReference = 2;
+inline constexpr int kRemix = 4;     /* (0.5.11) the factory look's */
+inline constexpr int kNatural = 1;   /* the style's index */
 
 struct Style {
   const char *name;
