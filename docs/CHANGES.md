@@ -7,6 +7,14 @@
 - **«Motion and faces» is the default.** When `foveated_follow` and `foveated_faces` are missing from the settings, the
   area follows what moves in the picture and a full-detail box goes on every face SpatialHub sees. Any value already
   saved is kept as it was.
+- **It says when the layer gives no motion vectors.** In Cyberpunk 2077 the textures flickered with the model, and
+  «Modelo cada» 1 changed nothing. The layer's log showed why: every hold said «motion vectors none: no history» (with
+  its history 0, without 75201), because SpatialHub's layer took only two-channel vectors and Cyberpunk hands DLSS its
+  vectors in RGBA16F. Without them the network starts afresh on every jittered frame and the edit cache cannot run.
+  SpatialHub 3.1.2 now finds those vectors; the plugin says once when none come (`no motion vectors for this upscaler
+  from the layer…`) and its status file has `motion = given | none`.
+- **The game's log and status say the right version.** The layer's own version stayed «0.5.6» from 0.5.6 to 0.5.10; it
+  now comes from the project, as the viewer's did.
 
 ## New in 0.5.10: foveation changes live without a gap, and follows the head smoothly
 

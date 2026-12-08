@@ -70,7 +70,11 @@
 #include "test_pass_spv.h"   /* generated from shaders/test_pass.comp */
 #include "fov_saliency_spv.h" /* generated from shaders/fov_saliency.comp */
 
-#define SHN_VERSION_TEXT "0.5.6"
+/* (0.5.11) the version is the project's (CMakeLists.txt), as the viewer's has been: this one stayed «0.5.6» from 0.5.6 to 0.5.10,
+   so the game's log and status file named a version that was not the one running */
+#ifndef SHN_VERSION_TEXT
+#define SHN_VERSION_TEXT "unknown"
+#endif
 
 namespace {
 
@@ -247,6 +251,10 @@ struct Plugin {
   bool uploadRan = false;
   uint32_t netSize[2] = {0, 0};
   bool toldWaiting = false;
+  /* (0.5.11) the layer gave no motion vectors although the history or the edit cache is asked for: said once per settings.
+     `motionGiven`: the last hold's, for the status file (-1 no hold yet) */
+  bool toldNoMotion = false;
+  int motionGiven = -1;
   long netSkipped = 0;          /* holds left untouched because the network was not ready, or could not run */
 
   /* settings (configure) */
@@ -1219,7 +1227,7 @@ void configure(void *self, const char *text) {
   p->log("settings: %s · %s · %s · strength «%s» (intensity %.2f, local tone %.2f, local structure %.2f, skin %.2f), style «%s»%s%s%s", p->enabled ? "on" : "off",
          pass, line, presets::kStrengths[p->strengthPreset].name, p->intensity, p->localTone, p->localStructure, p->skinStructure,
          presets::kStyles[p->style].name, grade, cache, fov);
-  p->toldWaiting = false;
+  p->toldWaiting = false, p->toldNoMotion = false;
 }
 
 /* why the network does not run now, said once per reason */
@@ -1871,6 +1879,15 @@ uint32_t record(void *self, const ShnFrame *f) {
     if (p->facesActive) p->faces.update(true, p->appId, p->fovZone, p->faceLayout);
     if (!fovNow || !p->later.area[0]) p->fovShare = 1.0f;
     p->netSaid.clear(), p->toldWaiting = false;
+    /* (0.5.11) Cyberpunk 2077: no vectors came (SpatialHub's layer took only two-channel ones before 3.1.2), so every hold
+       ran without the history it asked for and «Modelo cada» could not carry the edit: the network's detail changed from
+       one jittered frame to the next and DLSS showed it as flickering textures. Said once, and in the status file */
+    p->motionGiven = s.hasMotion ? 1 : 0;
+    if (!s.hasMotion && (p->history || p->modelInterval > 1) && !p->toldNoMotion) {
+      p->toldNoMotion = true;
+      p->log("no motion vectors for this upscaler from the layer: %s%s%s cannot run, every frame is the network's own (its detail may flicker)",
+             p->history ? "the history" : "", p->history && p->modelInterval > 1 ? " and " : "", p->modelInterval > 1 ? "the edit cache" : "");
+    }
     if (!p->history) s.hasMotion = false;   /* the vectors are only held for the history */
   } else {
     /* the test pass shows the depth too */
@@ -2187,6 +2204,8 @@ void writeStatus(Plugin *p, bool closing) {
   }
   /* (0.4.2) what the compare line divides: the chosen model's side and both crops' widths (0: whole) */
   fprintf(f, "last_hold_s = %.1f\nfoveated_bridged = %ld\n", sinceHold, p->fovBridged);
+  /* (0.5.11) whether the layer gives the upscaler's motion vectors: without them no history and no edit cache */
+  fprintf(f, "motion = %s\n", p->motionGiven < 0 ? "unknown" : p->motionGiven ? "given" : "none");
   fprintf(f, "compare_side = %s\ncompare_swap = %d\ncompare_widths = %u %u\n", p->editRight ? "right" : "left", p->compareSwap ? 1 : 0, p->compareWidths[0],
           p->compareWidths[1]);
   fprintf(f, "pid = %d\napp = %s\ndevice = %s\nversion = " SHN_VERSION_TEXT "\nclosing = %d\nenabled = %d\nholding = %d\npass = %s\nnetwork = %s\nreason = %s\n"
