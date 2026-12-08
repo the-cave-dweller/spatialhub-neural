@@ -35,6 +35,9 @@
   the Re-Detailer instead of leaving the frames untouched, and logs it once. Any other model name is taken as it is.
 - **The game's log and status say the right version.** The layer's own version stayed «0.5.6» from 0.5.6 to 0.5.10; it
   now comes from the project, as the viewer's did.
+- **The game's module says its real version.** From 0.5.7 to 0.5.10 `layer.so` reported itself as 0.5.6 in SpatialHub's
+  layer log and in its status file, although the files installed were the new ones (`plugin.conf` and the viewer said
+  0.5.10). Its version now comes from the build, like the viewer's.
 
 ## New in 0.5.10: foveation changes live without a gap, and follows the head smoothly
 
