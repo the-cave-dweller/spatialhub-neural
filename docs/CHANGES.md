@@ -13,6 +13,12 @@
   vectors in RGBA16F. Without them the network starts afresh on every jittered frame and the edit cache cannot run.
   SpatialHub 3.1.2 now finds those vectors; the plugin says once when none come (`no motion vectors for this upscaler
   from the layer…`) and its status file has `motion = given | none`.
+- **No ghost trail on Ray Reconstruction's input when the camera moves.** Rodolfo, with the history kept in place: «veo
+  un trail fantasma de los objetos moviendo la cámara». SpatialHub's layer now hands over RR's own motion vectors (the
+  first RGBA16F guide of the launch that packs RR's inputs, matched by handle against Neural Forge's journal in both of
+  Cyberpunk's RR variants), so the history is carried as with Super Resolution. On a guided input the kept answer is also
+  clamped to the range of this frame's answers in the pixel's 3x3, as a temporal upscaler clamps its history, and a
+  history left in place (an older layer, no vectors) keeps at least 60 % instead of 85 %.
 - **Ray Reconstruction's input is edited steadily, and «auto» no longer leaves path tracing untouched.** Cyberpunk 2077
   with path tracing flickered with the model held before DLSS. The layer's log showed why: on RR's evaluate every hold
   said «with its history 0, without 490», because the layer cannot tell RR's vectors from its normals (they are read in
