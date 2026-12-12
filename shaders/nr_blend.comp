@@ -19,15 +19,66 @@ layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D uProxyNext;
 layout(std430, set = 0, binding = 15) writeonly buffer Back { uint back[]; };
 #endif
 
-const float kGuidedKeep = 0.85;        /* about seven frames, the history carried by RR's vectors */
-const float kGuidedKeepStill = 0.60;   /* a history left in place (no vectors): less of it, it trails what moves */
+#if !defined(SHN_VIEWER) && !defined(SHN_REMOTE)
+/* ---- (0.5.29) Ray Reconstruction's input: the GAIN is what is kept from frame to frame, not the answer ----
 
-/* the network's answer at a pixel of its field, on that pixel's proxy */
-vec3 answerAt(ivec2 q) {
-  uint at = (uint(q.y) * p.fullWidth + uint(q.x)) * 4u;
-  vec3 h = vec3(head[at], head[at + 1u], head[at + 2u]);
-  return clamp(fma(h, vec3(0.03125), fma(proxyAtField(q), vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
+   Rodolfo, Cyberpunk 2077 with path tracing and 0.5.11: «se fueron los artefactos de imagen pero hay un ghosting fuerte al
+   moverse». 0.5.11 kept at least 85 % of the previous ANSWER (a whole picture: the proxy of frames gone by plus the network's
+   change) and divided it by THIS frame's proxy. That ratio is not the network's edit: it is mostly «the last seven frames'
+   light over this frame's light», so what went on RR's input was the old frames themselves, and anything that moved left
+   itself behind. MEASURED with tests/hold_test --rr-pan 8 (a disc over ground that moves 8 px a frame, under 1-sample noise):
+   the band the disc had just left differed from the same ground without a disc by 0.27 stops, against 0.03 on the disc's
+   other side; and the gain changed by 0.49 stops from one frame to the next, more than the whole edit (0.38), because it was
+   cancelling the path tracer's noise: RR was being handed a half-denoised picture.
+
+   Now, per pixel of the network's grid:
+     now     this frame's answer over this frame's proxy, in linear light, summed over the 5x5 around the pixel. Both carry the
+             same draw of the noise (the answer is the proxy plus the network's change), so the noise cancels and what is left
+             is what the network did to the light there;
+     error   how sure that is: the standard error of the 25 ratios;
+     before  the gain kept last frame, read where this pixel was (the history image's fourth channel, by the game's vectors);
+     kept    `before` may not be further from `now` than 2.5 errors (and 2 % at least): a gain that belonged to something else
+             (the disc that stood here) is pulled to this frame's, and what stays of it is inside this frame's own
+             uncertainty; then 90 % of it is kept (60 % with a history left in place, without vectors).
+   nr_post.comp multiplies RR's own noisy light by it. The answer itself goes on as for Super Resolution, by the network's own
+   blend weight: it is the network's next input, and nothing else reads it here. */
+const float kGainKeep = 0.90;
+const float kGainKeepStill = 0.60;
+const float kGainClip = 2.5;
+const float kGainFloor = 0.02;
+const int kGainReach = 2;
+
+float lightOf(vec3 code) { return dot(vec3(srgbDecode(code.r), srgbDecode(code.g), srgbDecode(code.b)), vec3(0.212639, 0.715169, 0.072192)); }
+
+float gainNow(ivec2 q, out float error) {
+  vec4 bounds = regionBounds(regionOf(q));
+  float answers = 0.0, proxies = 0.0, sum = 0.0, squares = 0.0, n = 0.0;
+  for (int j = -kGainReach; j <= kGainReach; j++)
+    for (int i = -kGainReach; i <= kGainReach; i++) {
+      ivec2 at = clamp(q + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1);
+      vec3 proxy = proxyAtField(at);
+      uint w = (uint(at.y) * p.fullWidth + uint(at.x)) * 4u;
+      vec3 h = vec3(head[w], head[w + 1u], head[w + 2u]);
+      vec3 answer = any(isnan(h)) || any(isinf(h)) ? proxy : clamp(proxy + h * 0.25, vec3(0.0), vec3(1.0));
+      float lp = lightOf(proxy), la = lightOf(answer);
+      proxies += lp, answers += la;
+      float ratio = clamp(la / max(lp, 1e-4), 0.25, 4.0);
+      sum += ratio, squares += ratio * ratio, n += 1.0;
+    }
+  float mean = sum / n;
+  error = sqrt(max(squares / n - mean * mean, 0.0) / n);
+  return proxies <= 1e-5 ? 1.0 : clamp(answers / proxies, 0.5, 2.0);
 }
+/* the gain kept last frame, where this pixel was; false where there was none (off the picture, a first frame) */
+bool gainBefore(ivec2 q, out float gain) {
+  vec2 was = previousUv(q);
+  gain = 1.0;
+  if (!hasHistory(was)) return false;
+  vec2 valid = vec2(p.validWidth, p.validHeight);
+  gain = textureLod(uHistory, clamp(was * valid, gRegion.xy + 0.5, gRegion.zw - 0.5) / valid, 0.0).a;
+  return gain > 0.0;
+}
+#endif
 
 void main() {
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -48,31 +99,25 @@ void main() {
 #endif
     float scale = clamp(p.blendScale, 0.0, 1.0);
     float weight = clamp((1.0 / (1.0 + exp2(head[at + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
-#if !defined(SHN_VIEWER) && !defined(SHN_REMOTE)
-    /* (0.5.11) Ray Reconstruction's input is a new draw of the path tracer's noise every frame, and so is the network's answer
-       to it: most of the previous answer is kept, so the edit is a mean over several frames that RR's denoiser sees steady */
-    if ((p.guided & 2u) != 0u) {
-      weight = max(weight, (p.guided & 1u) != 0u ? kGuidedKeepStill : kGuidedKeep);
-      /* (0.5.11, Rodolfo with the history in place: «veo un trail fantasma de los objetos moviendo la cámara») the kept answer
-         may not leave the range of this frame's answers around the pixel, as a temporal upscaler clamps its history: an edge
-         that moved away is not carried along. The range is the 3x3 of the network's answers, in the pixel's own region */
-      vec4 bounds = regionBounds(regionOf(q));
-      vec3 lo = neural, hi = neural;
-      for (int j = -1; j <= 1; j++)
-        for (int i = -1; i <= 1; i++) {
-          vec3 a = answerAt(clamp(q + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1));
-          lo = min(lo, a), hi = max(hi, a);
-        }
-      before = clamp(before, lo, hi);
-    }
-#endif
     neural = fma(vec3(weight), before - neural, neural);
   }
+  /* the history's fourth channel: one, or on Ray Reconstruction's input the gain kept for the next frame (above) */
+  float gain = 1.0;
+#if !defined(SHN_VIEWER) && !defined(SHN_REMOTE)
+  if ((p.guided & 2u) != 0u) {
+    float error, before;
+    gain = gainNow(q, error);
+    if (gainBefore(q, before)) {
+      float reach = max(kGainClip * error, kGainFloor * gain);
+      gain = mix(gain, clamp(before, gain - reach, gain + reach), (p.guided & 1u) != 0u ? kGainKeepStill : kGainKeep);
+    }
+  }
+#endif
   /* kept on the half grid by truncation, as the network's own runtime keeps it: the next frame's lanes depend on it */
 #ifdef SHN_REMOTE
   back[uint(q.y) * p.validWidth + uint(q.x)] = packEdit(vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b)) - proxyCode);
 #else
-  imageStore(uHistoryNext, q, vec4(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b), 1.0));
+  imageStore(uHistoryNext, q, vec4(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b), gain));
 #endif
 #ifdef SHN_CACHE
   imageStore(uProxyNext, q, vec4(proxyCode, 1.0));

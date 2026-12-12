@@ -41,7 +41,27 @@
    `--guides 3` makes the first launch name three more colour images of the input's size, as Ray Reconstruction's does
    (albedos, normals): with `placement = auto` the plugin must then leave the input alone and edit the output instead,
    and go back to the input from frame `--guides-until` on, when the launch stops naming them. `--expect after` then
-   means: at the end, the output edited and the colour untouched. */
+   means: at the end, the output edited and the colour untouched.
+
+   `--rr-pan N [--rr-noise A]` (0.5.29, with `--network --guides 3` and `placement = before`) is a path-traced game in motion,
+   as Ray Reconstruction's input is in Cyberpunk 2077: every frame the whole picture is drawn again, squeezed, in both halves of the
+   colour, moved N pixels to the left of the frame before, under noise that is new each frame (each value times exp(A·n), n
+   near normal: 1-sample light); the motion vectors say so. In the top half a bright disc stands still on the screen, so the
+   ground comes out from behind its left edge: that band has no history of its own, and the bottom half is the same picture
+   under the same noise without the disc. Measured on the edited colour, from the gain the plugin left on each pixel (edited
+   over drawn, in luminance), over the frames after the first 90 held:
+     edit      the mean |log2 gain| in the bottom half: how much the plugin changes the light at all;
+     flicker   the mean change of log2 gain from one frame to the next, at the place the vectors say each pixel was: what
+               Ray Reconstruction would gather as light that keeps changing;
+     behind / ahead  the mean difference of log2 gain between the top half and the bottom half, in the band the disc has just
+               left (8 frames of motion wide) and in the band of the same width on its other side. What the disc itself
+               does to the answers around it shows on both sides; a trail of the disc's own edit, only behind it.
+   `--rr-dump FILE.pgm` writes the last frame's gain (grey 128 = 1, a stop either way = 64 levels).
+   `--rr-still-vectors` hands over vectors that say nothing moves while the picture does (a layer that took the wrong image
+   for them, a game that gives none for what moves): the kept gain is then read from the wrong place everywhere, and must
+   still not be dragged along.
+   `--rr-check` fails the test unless the trail is under 0.05 stops, the flicker is under the edit, and there is an edit at all
+   (0.5.11 measured, at 8 px a frame and noise 0.6: trail 0.245, flicker 0.485 over an edit of 0.378). */
 #include <vulkan/vulkan.h>
 
 #include <unistd.h>
@@ -164,6 +184,10 @@ int main(int argc, char **argv) {
   uint32_t W = 320, H = 180;
   std::string imagePath;
   int guides = 0, guidesUntil = 1 << 30;   /* guide images the first launch names, as Ray Reconstruction's does, and until which frame */
+  int rrPan = -1;            /* (0.5.29) the path-traced game in motion: pixels a frame; -1 = not that test */
+  float rrNoise = 0.6f;
+  std::string rrDump;
+  bool rrStillVectors = false, rrCheck = false;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     if (a == "--gpu" && i + 1 < argc) gpu = argv[++i];
@@ -178,13 +202,19 @@ int main(int argc, char **argv) {
     } else if (a == "--image" && i + 1 < argc) imagePath = argv[++i];
     else if (a == "--guides" && i + 1 < argc) guides = std::max(0, std::min(3, std::atoi(argv[++i])));
     else if (a == "--guides-until" && i + 1 < argc) guidesUntil = std::atoi(argv[++i]);
+    else if (a == "--rr-pan" && i + 1 < argc) rrPan = std::max(0, std::atoi(argv[++i]));
+    else if (a == "--rr-noise" && i + 1 < argc) rrNoise = (float)std::atof(argv[++i]);
+    else if (a == "--rr-dump" && i + 1 < argc) rrDump = argv[++i];
+    else if (a == "--rr-still-vectors") rrStillVectors = true;
+    else if (a == "--rr-check") rrCheck = true;
     else {
       std::fprintf(stderr, "usage: hold_test [--gpu NAME] [--format rgba16f|r11g11b10] [--frames N] [--expect both|before|after|none] [--descriptor-buffer] [--no-present] "
-                           "[--network [--size WxH] [--image FILE.rgba16f] [--guides N [--guides-until FRAME]]]\n");
+                           "[--network [--size WxH] [--image FILE.rgba16f] [--guides N [--guides-until FRAME]] [--rr-pan N [--rr-noise A] [--rr-dump FILE.pgm]]]\n");
       return 2;
     }
   }
   const bool expectBefore = expect == "both" || expect == "before", expectAfter = expect == "both" || expect == "after";
+  const bool rr = rrPan >= 0 && network;
 
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "hold_test", app.apiVersion = VK_API_VERSION_1_3;
@@ -455,6 +485,56 @@ int main(int argc, char **argv) {
     CHECK(vkQueueWaitIdle(queue));
   }
 
+  /* (0.5.29) the path-traced game in motion (see the top): each frame's colour and the vectors come from here */
+  Buf rrColor, rrMotion;
+  std::vector<float> rrIn, rrGain, rrGainBefore;   /* the drawn luminance; log2 of the gain left on each pixel, now and the frame before */
+  const uint32_t rrHalf = H / 2, rrLeft = W / 2 - 16;        /* the compare line is in the middle: the left half is edited */
+  const float rrCx = (float)(W / 4), rrCy = (float)(H / 4), rrRadius = (float)H / 9.0f;
+  auto rrInDisc = [&](uint32_t x, uint32_t y) {
+    const float dx = (float)x + 0.5f - rrCx, dy = (float)y + 0.5f - rrCy;
+    return y < rrHalf && dx * dx + dy * dy < rrRadius * rrRadius;
+  };
+  if (rr) {
+    rrColor = makeBuffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    rrMotion = makeBuffer((VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    rrIn.assign((size_t)W * H, 0.0f), rrGain.assign((size_t)W * H, 0.0f), rrGainBefore.assign((size_t)W * H, 0.0f);
+    /* stored times 1/size is the step to where the pixel was: the ground was N pixels to the right, the disc where it is */
+    uint16_t *mv = (uint16_t *)rrMotion.mapped;
+    for (uint32_t y = 0; y < H; y++)
+      for (uint32_t x = 0; x < W; x++) mv[((size_t)y * W + x) * 2] = floatToHalf(rrInDisc(x, y) || rrStillVectors ? 0.0f : (float)rrPan), mv[((size_t)y * W + x) * 2 + 1] = floatToHalf(0.0f);
+  }
+  auto rrDraw = [&](int frame) {
+    uint16_t *px = (uint16_t *)rrColor.mapped;
+    for (uint32_t y = 0; y < H; y++) {
+      const uint32_t yy = y % rrHalf;
+      for (uint32_t x = 0; x < W; x++) {
+        const uint32_t sx = (x + (uint32_t)frame * (uint32_t)rrPan) % W;
+        const uint16_t *src = &picture[((size_t)std::min(H - 1, yy * 2) * W + sx) * 4];   /* the whole picture, squeezed into each half */
+        float c[3] = {halfToFloat(src[0]), halfToFloat(src[1]), halfToFloat(src[2])};
+        if (rrInDisc(x, y)) {
+          const float dx = ((float)x + 0.5f - rrCx) / rrRadius, dy = ((float)y + 0.5f - rrCy) / rrRadius;
+          const float nz = std::sqrt(std::fmax(0.0f, 1.0f - dx * dx - dy * dy)), light = 0.25f + 1.6f * std::fmax(0.0f, 0.6f * nz - 0.5f * dy - 0.4f * dx);
+          c[0] = 1.00f * light, c[1] = 0.55f * light, c[2] = 0.15f * light;
+        }
+        /* the same noise in both halves, new each frame: three hashes summed are near enough to a normal draw */
+        uint32_t h = (x * 73856093u) ^ (yy * 19349663u) ^ ((uint32_t)frame * 83492791u);
+        float n = 0.0f;
+        for (int k = 0; k < 3; k++) {
+          h ^= h >> 16, h *= 0x7feb352du, h ^= h >> 15, h *= 0x846ca68bu, h ^= h >> 16;
+          n += (float)(h & 0xffffffu) / 16777216.0f - 0.5f;
+        }
+        const float m = std::exp(rrNoise * n * 2.0f);
+        uint16_t *out = &px[((size_t)y * W + x) * 4];
+        for (int k = 0; k < 3; k++) c[k] *= m, out[k] = floatToHalf(c[k]);
+        out[3] = floatToHalf(1.0f);
+        /* as the half keeps it: what the plugin read */
+        rrIn[(size_t)y * W + x] = 0.2126f * halfToFloat(out[0]) + 0.7152f * halfToFloat(out[1]) + 0.0722f * halfToFloat(out[2]);
+      }
+    }
+  };
+  double rrEdit = 0.0, rrFlicker = 0.0, rrBehind = 0.0, rrAhead = 0.0;
+  int rrFrames = 0, rrHeld = 0;
+
   /* what a launch looks like through DXVK and vkd3d-proton: CUDA's parameter buffer in the «extras» list, extraCount 1 */
   struct KernelParams {
     uint64_t a, b, c, d;
@@ -496,7 +576,14 @@ int main(int argc, char **argv) {
     const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, wholeDepth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     const VkClearColorValue cc{{base[0], base[1], base[2], 1.0f}}, cm{{0.5f, -0.5f, 0.0f, 0.0f}}, zero{{0, 0, 0, 0}};
     const VkClearDepthStencilValue cd{0.25f, 0};
-    if (network) {
+    if (rr) {
+      rrDraw(frame);
+      VkBufferImageCopy up{};
+      up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      up.imageExtent = {W, H, 1};
+      vkCmdCopyBufferToImage(cb, rrColor.buffer, color.image, VK_IMAGE_LAYOUT_GENERAL, 1, &up);
+      vkCmdCopyBufferToImage(cb, rrMotion.buffer, motion.image, VK_IMAGE_LAYOUT_GENERAL, 1, &up);
+    } else if (network) {
       VkImageBlit draw{};
       draw.srcSubresource = draw.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
       draw.srcOffsets[1] = draw.dstOffsets[1] = {(int32_t)W, (int32_t)H, 1};
@@ -504,7 +591,7 @@ int main(int argc, char **argv) {
     } else {
       vkCmdClearColorImage(cb, color.image, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &whole);
     }
-    vkCmdClearColorImage(cb, motion.image, VK_IMAGE_LAYOUT_GENERAL, &cm, 1, &whole);
+    if (!rr) vkCmdClearColorImage(cb, motion.image, VK_IMAGE_LAYOUT_GENERAL, &cm, 1, &whole);
     vkCmdClearColorImage(cb, history.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
     vkCmdClearColorImage(cb, output.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &whole);
     vkCmdClearDepthStencilImage(cb, depth.image, VK_IMAGE_LAYOUT_GENERAL, &cd, 1, &wholeDepth);
@@ -565,6 +652,82 @@ int main(int argc, char **argv) {
     CHECK(vkQueueWaitIdle(queue));
 
     const uint32_t *pr = (const uint32_t *)probe.mapped;
+    if (rr) {
+      /* the gain the plugin left on each pixel of the edited half */
+      const uint16_t *got = (const uint16_t *)outColor.mapped;
+      double change = 0.0;
+      size_t bad = 0;
+      rrGain.swap(rrGainBefore);
+      for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < rrLeft; x++) {
+          const uint16_t *g = &got[((size_t)y * W + x) * 4];
+          const float a = 0.2126f * halfToFloat(g[0]) + 0.7152f * halfToFloat(g[1]) + 0.0722f * halfToFloat(g[2]), b = rrIn[(size_t)y * W + x];
+          if (!(a == a) || a > 60000.0f) bad++;
+          const float lg = a > 1e-6f && b > 1e-6f ? std::log2(a / b) : 0.0f;
+          rrGain[(size_t)y * W + x] = lg;
+          change += std::fabs(lg);
+        }
+      const bool edited = change / ((double)H * rrLeft) > 1e-4;
+      const bool stateOk = pr[0] == 0xC0DE0000u && pr[1] == 0xC0DE0001u;
+      if (edited) held++, rrHeld++;
+      else rrHeld = 0;
+      if (!stateOk || bad) failures++, std::printf("hold_test: frame %d: values not finite %zu · game's markers %s\n", frame, bad, stateOk ? "ok" : "WRONG");
+      if (rrHeld > 90) {
+        /* the bottom half: how much, and how much it changes along the motion */
+        double edit = 0.0, flicker = 0.0;
+        size_t n = 0, nf = 0;
+        for (uint32_t y = rrHalf + 8; y + 8 < H; y += 2)
+          for (uint32_t x = 8; x + 8 + (uint32_t)rrPan < rrLeft; x += 2) {
+            edit += std::fabs(rrGain[(size_t)y * W + x]), n++;
+            flicker += std::fabs(rrGain[(size_t)y * W + x] - rrGainBefore[(size_t)y * W + x + (uint32_t)rrPan]), nf++;
+          }
+        /* around the disc, through its middle rows: the band it has just left (to its left: the ground comes out there) and
+           the band of the same width on its other side, each against the same pixels of the half without a disc */
+        const uint32_t band = (uint32_t)std::max(16, rrPan * 8), y0 = (uint32_t)(rrCy - rrRadius * 0.6f), y1 = (uint32_t)(rrCy + rrRadius * 0.6f);
+        double behind = 0.0, ahead = 0.0;
+        size_t nb = 0, na = 0;
+        for (uint32_t y = y0; y < y1; y++) {
+          const float dy = (float)y + 0.5f - rrCy, reach = std::sqrt(rrRadius * rrRadius - dy * dy);
+          const int left = (int)std::floor(rrCx - reach) - 1, right = (int)std::ceil(rrCx + reach) + 1;
+          for (uint32_t k = 0; k < band; k++) {
+            const int xb = left - (int)k, xa = right + (int)k;
+            if (xb >= 8) behind += std::fabs(rrGain[(size_t)y * W + (size_t)xb] - rrGain[(size_t)(y + rrHalf) * W + (size_t)xb]), nb++;
+            if (xa < (int)rrLeft) ahead += std::fabs(rrGain[(size_t)y * W + (size_t)xa] - rrGain[(size_t)(y + rrHalf) * W + (size_t)xa]), na++;
+          }
+        }
+        rrEdit += n ? edit / (double)n : 0.0, rrFlicker += nf ? flicker / (double)nf : 0.0;
+        rrBehind += nb ? behind / (double)nb : 0.0, rrAhead += na ? ahead / (double)na : 0.0;
+        rrFrames++;
+      }
+      if (frame == frames - 1) {
+        if (!rrFrames) failures++, std::printf("hold_test:   the plugin never held Ray Reconstruction's input for 90 frames in a row (%d frames)\n", frames);
+        else
+          std::printf("hold_test: rr: %d px a frame, noise %.2f, %d frames measured: edit %.4f · flicker %.4f · behind the disc %.4f, ahead of it %.4f (trail %.4f) "
+                      "[mean |log2 gain|]\n",
+                      rrPan, rrNoise, rrFrames, rrEdit / rrFrames, rrFlicker / rrFrames, rrBehind / rrFrames, rrAhead / rrFrames, (rrBehind - rrAhead) / rrFrames);
+        if (rrCheck && rrFrames) {
+          const double edit = rrEdit / rrFrames, flicker = rrFlicker / rrFrames, trail = (rrBehind - rrAhead) / rrFrames;
+          if (trail > 0.05) failures++, std::printf("hold_test:   what stood still left a trail on what moves behind it: %.4f stops (0.05 at most)\n", trail);
+          if (flicker > edit) failures++, std::printf("hold_test:   the gain changes more from frame to frame (%.4f) than it edits (%.4f): it is following the noise\n", flicker, edit);
+          if (edit < 0.01) failures++, std::printf("hold_test:   no edit to speak of (%.4f stops): nothing was measured\n", edit);
+        }
+        if (!rrDump.empty()) {
+          std::ofstream out(rrDump, std::ios::binary);
+          out << "P5\n" << rrLeft << " " << H << "\n255\n";
+          std::vector<uint8_t> row(rrLeft);
+          for (uint32_t y = 0; y < H; y++) {
+            for (uint32_t x = 0; x < rrLeft; x++) row[x] = (uint8_t)std::fmax(0.0f, std::fmin(255.0f, 128.0f + 64.0f * rrGain[(size_t)y * W + x]));
+            out.write((const char *)row.data(), (std::streamsize)row.size());
+          }
+        }
+      }
+      if (present) {
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        present(queue, &pi);
+      }
+      usleep(6000);
+      continue;
+    }
     if (network) {
       /* the left half against the picture: changed and finite, or (while the network loads) as it was; the right half as it
          was. In the colour (edited before the «upscaler») and in the output (which carries that edit, or its own) */

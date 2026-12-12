@@ -2,6 +2,16 @@
 
 [Back to the README](../README.md) · the design and every measurement: [DESIGN.md](DESIGN.md)
 
+## 0.5.29 — No ghosting on Ray Reconstruction's input
+
+- **What stood still no longer trails over what moves.** With path tracing and Ray Reconstruction, 0.5.11 kept most of the
+  previous frames' answer and divided it by this frame's light, so RR was handed the old frames themselves: strong
+  ghosting in motion. Now only what the network does to the light (a gain) is kept from frame to frame, carried by the
+  game's vectors and held to what this frame's answer allows; RR's own noisy light is multiplied by it.
+- Measured with `tests/run_rr_test.sh` (a path-traced scene moving 8 px a frame): the trail behind an object went from
+  0.245 stops to none, and the gain's change from frame to frame from 0.49 stops to 0.05. It holds with wrong vectors too.
+- On Ray Reconstruction's input the network runs on the game's card on every frame (no edit cache, no other card).
+
 ## 0.5.21 — Optional contrast experiment in the viewer
 
 An enabled depth-foveated profile can protect additional high-contrast color and depth edges with
