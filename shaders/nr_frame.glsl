@@ -93,7 +93,7 @@ layout(set = 0, binding = 2, std140) uniform Params {
   uint remoteResultHeads;
   uint remoteProxyStride;
   uint guided;       /* (0.5.11) Ray Reconstruction's input: 1 the history stays where the pixel is (no game vectors), 2 the edit
-                        goes on as a smooth gain (nr_blend.comp, nr_post.comp) */
+                        goes on as a gain kept in the history's fourth channel (nr_blend.comp, nr_post.comp; 0.5.13) */
   uint remotePad1;
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */

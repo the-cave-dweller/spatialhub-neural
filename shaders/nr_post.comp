@@ -154,8 +154,7 @@ const float kEditTrust = 0.25;
 
 /* the network's answer at one of its pixels, as a display code value, with the style, the grade and the intensity on it.
    An answer that is not a finite number (the network's FP8 out of range, carried in the history) is the proxy: no edit */
-vec3 publishedAt(ivec2 q, vec3 proxyCode) {
-  vec3 kept = texelFetch(uHistory, q, 0).rgb;
+vec3 publishedFrom(vec3 kept, vec3 proxyCode) {
   if (any(isnan(kept)) || any(isinf(kept))) return proxyCode;
   bool graded = hasGrade();
   bool stylized = p.style != 0.0;
@@ -166,6 +165,7 @@ vec3 publishedAt(ivec2 q, vec3 proxyCode) {
   for (int c = 0; c < 3; c++) published[c] = truncateHalf(clamp(fma(p.intensity, styled[c] - proxyCode[c], proxyCode[c]), 0.0, 1.0));
   return published;
 }
+vec3 publishedAt(ivec2 q, vec3 proxyCode) { return publishedFrom(texelFetch(uHistory, q, 0).rgb, proxyCode); }
 
 /* (0.4.0) the foveation's zones over the picture, to tune them (`foveated_overlay`): the full zone a little green, the
    contour a little yellow, where the network does not run a little red, and a thin line on each zone's edge */
@@ -223,24 +223,36 @@ vec3 editAround(vec2 at, vec4 bounds, vec3 proxyCode) {
 }
 
 #ifndef SHN_VIEWER
-/* (0.5.11) Ray Reconstruction's input (SHN_FRAME_GUIDED, held before the upscaler on the user's choice): the path tracer's
-   noisy light, which RR splits by its albedos, denoises over many frames and multiplies back. Each pixel replaced by the
-   network's answer, as for Super Resolution, hands RR a different picture every frame (the answer to new noise), and RR
-   gathers those as light that keeps changing: Cyberpunk 2077 flickered with the model. Here the edit is the ratio of the
-   kept answer to the proxy over the pixel's 3x3 of the network's grid, in display-linear light, and the game's own noisy
-   value is multiplied by it: RR sees its own noise, on a light that the edit changes slowly. Detail finer than that is
-   what RR takes for noise anyway */
+/* (0.5.13) Ray Reconstruction's input (SHN_FRAME_GUIDED, held before the upscaler on the user's choice): the path tracer's
+   noisy light, which RR splits by its albedos, denoises over many frames and multiplies back. A pixel replaced by the
+   network's answer hands RR a different picture every frame, and RR gathers that as light that keeps changing (Cyberpunk
+   2077 flickered with the model). So the game's own noisy value is kept and MULTIPLIED: by the gain nr_blend.comp keeps in
+   the history's fourth channel, which is what the network did to the light around each pixel of its grid, steady from frame
+   to frame and carried by the game's vectors (see there why it is the gain that is kept, and not the answer, since 0.5.13).
+
+   The style, the grade and the intensity go on as everywhere else: at each of the four grid pixels around this one, the
+   proxy's light times the kept gain is what the network «answered» there, and what publishedFrom makes of it over the proxy's
+   own light is the gain put on. The proxy is in both, so this frame's noise is not in the ratio. Detail finer than the
+   network's 5x5 is what RR takes for noise anyway */
 float guidedGain(vec2 here) {
   vec4 bounds = regionBounds(-1);
-  ivec2 c = ivec2(floor(pictureToGrid(here) * gridSize()));
+  vec2 at = pictureToGrid(here) * gridSize() - 0.5;
+  ivec2 q0 = ivec2(floor(at));
+  vec2 f = at - vec2(q0);
   float answer = 0.0, proxy = 0.0;
-  for (int j = -1; j <= 1; j++)
-    for (int i = -1; i <= 1; i++) {
-      ivec2 q = clamp(c + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1);
+  for (int j = 0; j < 2; j++)
+    for (int i = 0; i < 2; i++) {
+      float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+      if (w <= 0.0) continue;
+      ivec2 q = clamp(q0 + ivec2(i, j), ivec2(bounds.xy), ivec2(bounds.zw) - 1);
+      float kept = texelFetch(uHistory, q, 0).a;
+      if (!(kept > 0.0)) kept = 1.0;   /* no gain there (not a number either): the light as it came */
       vec3 there = proxyOf(sceneAt(q));
-      vec3 kept = publishedAt(q, there);
-      proxy += luminance(vec3(srgbDecode(there.r), srgbDecode(there.g), srgbDecode(there.b)));
-      answer += luminance(vec3(srgbDecode(kept.r), srgbDecode(kept.g), srgbDecode(kept.b)));
+      vec3 light = vec3(srgbDecode(there.r), srgbDecode(there.g), srgbDecode(there.b));
+      vec3 lit = light * kept;
+      vec3 shown = publishedFrom(vec3(srgbEncode(lit.r), srgbEncode(lit.g), srgbEncode(lit.b)), there);
+      proxy += w * luminance(light);
+      answer += w * luminance(vec3(srgbDecode(shown.r), srgbDecode(shown.g), srgbDecode(shown.b)));
     }
   return proxy <= 1e-5 ? 1.0 : clamp(answer / proxy, 0.5, 2.0);
 }

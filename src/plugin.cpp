@@ -1387,6 +1387,12 @@ int steerOffload(Plugin *p, const ShnFrame *f, const Shape &s) {
     p->offloadNow = "second";
     return kWhereAside;
   }
+  if (s.guided) {
+    /* (0.5.13) Ray Reconstruction's input is edited where it is: the gain it keeps from frame to frame is made by the blend on
+       this card (nr_blend.comp), which the other card's passes do not have */
+    goGame("Ray Reconstruction's input is edited on the game's card");
+    return kWhereGame;
+  }
   if (p->offloadMode == offload::kGame) {
     goGame("chosen");
     return kWhereGame;
@@ -1924,7 +1930,9 @@ uint32_t record(void *self, const ShnFrame *f) {
     if (depthOk) s.depthMode = depthModeOf(f->depth.format), s.depthExtent = f->depth.extent;
   }
   /* (0.3.0) the edit cache: its passes and its counters are made the first time it is on, never before */
-  const bool cacheOn = entry && p->modelInterval > 1 && s.hasMotion;
+  /* (0.5.13) not on Ray Reconstruction's input: its history's fourth channel is the gain kept there (nr_blend.comp), which the
+     cache's passes write as «there was an answer»; the network runs on every one of its frames */
+  const bool cacheOn = entry && p->modelInterval > 1 && s.hasMotion && !s.guided;
   if (cacheOn && !p->cachePipeline) {
     if (!p->counters.buffer &&
         (!makeBuffer(p, &p->counters, kSlots * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) ||
@@ -2022,9 +2030,10 @@ uint32_t record(void *self, const ShnFrame *f) {
     p->guidedHolds++, p->guidedStill += guidedStill ? 1 : 0;
     if (!p->toldGuidedPath)
       p->toldGuidedPath = true,
-      p->log("Ray Reconstruction's input, before it: the network's answer is kept over several frames (%s) and goes on as a smooth gain on its "
-             "noisy light, so its denoiser sees steady light and its own noise",
-             guidedStill ? "its history stays where each pixel is: the layer gives no vectors for RR" : "its history carried by the game's vectors");
+      p->log("Ray Reconstruction's input, before it: what the network does to the light is kept as a gain from frame to frame (%s), held to "
+             "what this frame's answer allows, and multiplies its noisy light: its denoiser sees its own noise on steady light, and "
+             "nothing of the frames before",
+             guidedStill ? "left where each pixel is: the layer gives no vectors for RR" : "carried by the game's vectors");
   }
   /* compare off: the line at the right edge with the edit on its left, which is the whole picture */
   params.split = p->compare ? p->split : 1.0f, params.side = p->compare && p->editRight ? 1.0f : 0.0f;
