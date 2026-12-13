@@ -46,6 +46,23 @@ std::string dataHome() {
   const char *h = std::getenv("HOME");
   return std::string(h ? h : "") + "/.local/share";
 }
+bool completeExtraction(const std::string &dir) {
+  try {
+    const auto manifest = json::parse(fileText(dir + "/manifest.json"));
+    const auto &stages = manifest["stages"].array;
+    if (stages.empty()) return false;
+    for (const auto &stage : stages) {
+      const std::string name = stage["file"].str();
+      struct stat st{};
+      if (name.empty() || name == ".." || name.find_first_of("/\\") != std::string::npos ||
+          stage["packedByteLength"].integer() <= 0 || ::stat((dir + "/model/" + name).c_str(), &st) ||
+          !S_ISREG(st.st_mode) || st.st_size != stage["packedByteLength"].integer()) return false;
+    }
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
 }  // namespace
 
 struct Network::Core {
@@ -114,7 +131,7 @@ Where find(std::string *why, const std::string &model) {
   }
   looked.clear();
   for (const std::string &d : modelDirs) {
-    if (isFile(d + "/manifest.json")) {
+    if (isFile(d + "/manifest.json") && (named || completeExtraction(d))) {
       w.model = d;
       break;
     }
@@ -133,27 +150,8 @@ Where find(std::string *why, const std::string &model) {
   return w;
 }
 
-// An extraction may appear after the Re-Detailer has already been installed.
 std::string automaticModel() {
-  const Where official = find(nullptr, "official");
-  if (!official.model.empty()) {
-    try {
-      const auto manifest = json::parse(fileText(official.model + "/manifest.json"));
-      const auto &stages = manifest["stages"].array;
-      bool ready = !stages.empty();
-      for (const auto &stage : stages) {
-        const std::string name = stage["file"].str();
-        struct stat st{};
-        if (name.empty() || name.find('/') != std::string::npos || stage["packedByteLength"].integer() <= 0 ||
-            ::stat((official.model + "/model/" + name).c_str(), &st) || !S_ISREG(st.st_mode) ||
-            st.st_size != stage["packedByteLength"].integer()) { ready = false; break; }
-      }
-      if (ready) return "official";
-    } catch (const std::exception &) {
-      // An import in progress can have an incomplete manifest.
-    }
-  }
-  return "neural-re-detailer";
+  return find(nullptr, "official").model.empty() ? "neural-re-detailer" : "official";
 }
 
 namespace {
