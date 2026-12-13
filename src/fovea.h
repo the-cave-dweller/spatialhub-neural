@@ -480,7 +480,7 @@ class FaceReader {
     if (map_) munmap(map_, sizeof(faceshare::Shared));
   }
   /* the last detections younger than a second */
-  bool read(Faces &out) {
+  bool read(Faces &out, int32_t writer = 0) {
     const double t = clockNow();
     if (!map_ && t - lookedAt_ > 1.0) open(t);
     if (!map_) return false;
@@ -493,7 +493,7 @@ class FaceReader {
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
       whole = __atomic_load_n(&map_->seq, __ATOMIC_RELAXED) == a;
     }
-    if (!whole || copy.magic != faceshare::kMagic || t - copy.at > 1.0 || copy.at > t + 1.0) {
+    if (!whole || copy.magic != faceshare::kMagic || (writer && copy.pid != writer) || t - copy.at > 1.0 || copy.at > t + 1.0) {
       if (t - lookedAt_ > 5.0) munmap(map_, sizeof(faceshare::Shared)), map_ = nullptr;
       return false;
     }

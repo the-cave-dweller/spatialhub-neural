@@ -51,7 +51,7 @@ function(shn_viewer_shader name source symbol)
     OUTPUT ${GEN}/${name}_spv.h
     COMMAND ${GLSLC} -fshader-stage=compute -O -DSHN_VIEWER=1 ${ARGN} -I ${CMAKE_SOURCE_DIR}/shaders ${CMAKE_SOURCE_DIR}/${source} -o ${GEN}/${name}.spv
     COMMAND ${CMAKE_COMMAND} -DIN=${GEN}/${name}.spv -DOUT=${GEN}/${name}_spv.h -DNAME=${symbol} -P ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
-    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/${source} ${CMAKE_SOURCE_DIR}/shaders/nr_frame.glsl ${CMAKE_SOURCE_DIR}/shaders/nr_near.glsl ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.cmake
     VERBATIM)
 endfunction()
 shn_viewer_shader(nr_pre_viewer shaders/nr_pre.comp kNrPreViewerSpv)

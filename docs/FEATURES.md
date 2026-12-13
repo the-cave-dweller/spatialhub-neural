@@ -104,3 +104,43 @@ one image.
 - **Small text and edges stay clean.** At small network sizes the edit is enlarged with a joint bilateral filter, so
   buttons, thin lines and small glyphs don't get dark rims or flickering specks.
 - **Up to three passes**, each with its own size, strength and look.
+
+#### Experimental depth-selective sampling in the viewer
+
+In the effective viewer section of `neural.conf`, enable the prototype with the following settings.
+
+```ini
+enabled = 1
+foveated = 1
+foveated_near = 1
+foveated_faces = 1
+passes = 1
+pass1_coverage = area
+far_mask = 0
+```
+
+`foveated_near` defaults to 0. The experiment uses the configured model resolution as full density. The viewer
+provides left-eye nearness in the red channel, with 1 nearest. The module reads a completed 128 × 72 sample of that
+channel and groups it into 32 × 18 cells. Two recent observations with depth contrast and a supported near tail are
+needed. A cell enters on three of its sixteen samples over the near threshold and leaves at a slightly lower threshold.
+Fresh face boxes from this viewer and a one-cell margin also receive full density. Thin objects between samples can be
+missed. The viewer ABI carries neither a confidence channel nor the capture time of the depth map. The sample age in
+the status measures the time since the module recorded its probe.
+
+The network compresses one axis to two thirds of its configured size (rounded up, minimum 64). It keeps the other
+axis at the configured resolution. Each band gives protected cells full density and spreads the remaining samples
+over the entire background, down to a floor of 20% along the compressed axis. The horizontal axis has first choice.
+Once an axis is running, it stays selected while its budget fits. At 3840 × 2160 and `model_resolution = 0.5`,
+the network grids are 1280 × 1080 horizontally, 1920 × 720 vertically and 1920 × 1080 in uniform fallback.
+
+A missing, stale or ambiguous probe, or a scene too dense in both directions, uses uniform inference. The prototype
+also uses the uniform path for multiple passes, whole-pass coverage, two-model comparisons or a positive far mask.
+Cold startup follows the viewer's usual model load. Once available, its uniform graph continues editing while either
+compact graph is being prepared. Consecutive frames on the same axis reproject history through both masks. An axis
+change, cut or source gap starts fresh history.
+
+The viewer status reports `foveated_near`, `near_axis` and the maximum number of protected cells in any row
+(`near_max_row`, out of 32) and column (`near_max_column`, out of 18). `uniform-wide-near` means both
+budgets were exceeded. With the overlay enabled, green marks full density and yellow marks reduced density.
+Run `tests/run_near_field_test.sh` with a C++20 compiler and GLM headers to check selection, coverage and the
+shader's forward, inverse and history coordinates on the CPU.

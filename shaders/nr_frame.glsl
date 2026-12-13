@@ -95,6 +95,10 @@ layout(set = 0, binding = 2, std140) uniform Params {
   uint guided;       /* (0.5.11) Ray Reconstruction's input: 1 the history stays where the pixel is (no game vectors), 2 the edit
                         goes on as a smooth gain (nr_blend.comp, nr_post.comp) */
   uint remotePad1;
+#ifdef SHN_VIEWER
+  uvec4 nearRows[8];
+  uvec4 prevNearRows[8];
+#endif
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */
 #ifdef SHN_OFFLOAD
@@ -246,15 +250,24 @@ float fovToPicture(float g, float c, float a, float t, float b, float r) {
 float cropSpan() { return p.cropSpan > 0.0 ? p.cropSpan : 1.0; }
 float cropToWhole(float g) { return p.cropLo + g * cropSpan(); }
 float wholeToCrop(float g) { return (g - p.cropLo) / cropSpan(); }
+#ifdef SHN_VIEWER
+#include "nr_near.glsl"
+#endif
 /* a point of the grid (0..1) in the picture, this frame */
 vec2 gridToPicture(vec2 g) {
   g.x = cropToWhole(g.x);
   if (p.fovOn == 0u) return g;
+#ifdef SHN_VIEWER
+  if (p.fovOn >= 2u) return nearToPicture(g);
+#endif
   return vec2(fovToPicture(g.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio), fovToPicture(g.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
 }
 /* a point of the picture on this frame's grid */
 vec2 pictureToGrid(vec2 s) {
   if (p.fovOn == 0u) return vec2(wholeToCrop(s.x), s.y);
+#ifdef SHN_VIEWER
+  if (p.fovOn >= 2u) return nearToGrid(s, false);
+#endif
   return vec2(wholeToCrop(fovToGrid(s.x, p.fovCx, p.fovAx, p.fovTx, p.fovBx, p.fovRatio)), fovToGrid(s.y, p.fovCy, p.fovAy, p.fovTy, p.fovBy, p.fovRatio));
 }
 /* a point of the picture on the PREVIOUS frame's grid: the history stays good when the centre moves. Off the previous grid
@@ -262,6 +275,9 @@ vec2 pictureToGrid(vec2 s) {
 vec2 pictureToPreviousGrid(vec2 s) {
   /* (0.4.2) the crop the history was written with is this frame's (a crop that moves starts its history again) */
   if (FOV_PREV_ON == 0u) return vec2(wholeToCrop(s.x), s.y);
+#ifdef SHN_VIEWER
+  if (FOV_PREV_ON >= 2u) return nearToGrid(s, true);
+#endif
   vec2 g = vec2(fovToGrid(s.x, FOV_PREV_CX, FOV_PREV_AX, FOV_PREV_TX, FOV_PREV_BX, p.fovRatio),
                 fovToGrid(s.y, FOV_PREV_CY, FOV_PREV_AY, FOV_PREV_TY, FOV_PREV_BY, p.fovRatio));
   if (abs(s.x - FOV_PREV_CX) > FOV_PREV_BX || abs(s.y - FOV_PREV_CY) > FOV_PREV_BY) return vec2(-1.0);
@@ -283,6 +299,9 @@ float fovKeep(vec2 s) {
     if (g < 0.0 || g > 1.0) return 0.0;
   }
   if (p.fovOn == 0u) return 1.0;
+#ifdef SHN_VIEWER
+  if (p.fovOn >= 2u) return 1.0;  // density changes, the edit covers the whole picture
+#endif
   vec2 b = vec2(p.fovBx, p.fovBy), start = min(vec2(p.fovAx, p.fovAy), b - vec2(0.08));
   vec2 d = abs(s - vec2(p.fovCx, p.fovCy));
   return (1.0 - fovSmoother(start.x, b.x, d.x)) * (1.0 - fovSmoother(start.y, b.y, d.y));

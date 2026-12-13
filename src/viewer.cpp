@@ -65,6 +65,7 @@
 
 #include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"                  /* (0.4.0) foveation steered by the head */
+#include "near_field.h"
 #include "passes.h"                 /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
 #include "offload.h"   /* (0.5.0) the network on the other card */
@@ -97,7 +98,7 @@ double now() {
   F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(UpdateDescriptorSets) F(CreateQueryPool) \
   F(DestroyQueryPool) F(GetQueryPoolResults) F(CmdPipelineBarrier) F(CmdCopyImage) F(CmdBlitImage) F(CmdUpdateBuffer) \
   F(CmdBindPipeline) F(CmdBindDescriptorSets) F(CmdDispatch) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CmdFillBuffer) F(CmdCopyBuffer) \
-  F(MapMemory)
+  F(MapMemory) F(CmdCopyImageToBuffer)
 
 struct Vk {
 #define F(name) PFN_vk##name name = nullptr;
@@ -138,6 +139,7 @@ struct Params {
   float cropLo, cropSpan;                 /* (0.4.2) the compare's crop of the grid (src/compare.h); 0 and 1: all of it */
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
   remote::Params remote;                  /* (0.5.0) the offload to the other card (src/remote.h) */
+  nearfield::Mask nearRows, prevNearRows;
 };
 
 enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };
@@ -175,6 +177,7 @@ struct Settings {
   std::string compareModel, compareTraining, compareOff;
   bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
   fovea::Options fov;   /* (0.4.0) foveation, steered by the head (src/fovea.h) */
+  bool near = false;
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
 };
 
@@ -206,6 +209,7 @@ struct NetSets {
   uint32_t lastCrop = 0;  /* (0.4.2) where the compare's crop started when the history was written */
   fovea::Zone lastZone;  /* (0.4.0) the warp the history was written with (off: none) */
   fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
+  nearfield::History nearHistory;
 };
 struct Work {
   Shape shape;
@@ -219,6 +223,34 @@ struct Work {
 constexpr uint32_t kSlots = 16;   /* records whose timestamps may be pending at once */
 constexpr uint64_t kUploadBudget = 48ull << 20;   /* (0.5.6) bytes of uploads a frame carries beyond what it needs itself */
 constexpr uint32_t kStamps = 2 + kPasses + 1;   /* start, before the network, after each pass (written for every pass, run or not), end */
+
+struct NearMode {
+  Image probe;
+  Buffer samples;
+  bool allocationFailed = false, probing = false;
+  uint64_t epoch = 1, lastFrame = 0;
+  uint32_t content = SHV_CONTENT_COUNT;
+  Shape shape;
+  VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+  double since = 0.0, lastAt = 0.0;
+  nearfield::Sample sample;
+  nearfield::Layout field;
+  nearfield::Axis preferred = nearfield::Horizontal, applied = nearfield::Uniform;
+  fovea::FaceReader reader;
+  fovea::Faces faces, previousFaces;
+  const char *status = "off";
+
+  void reset() {
+    ++epoch;
+    probing = false;
+    sample = {};
+    field = {};
+    preferred = nearfield::Horizontal;
+    applied = nearfield::Uniform;
+    faces = previousFaces = {};
+    since = now();
+  }
+};
 
 struct Module {
   ShvHost host{};
@@ -270,6 +302,7 @@ struct Module {
     bool cached = false;
     int passes = 1;
     double at = 0.0;   /* (0.5.6) when it was recorded */
+    uint64_t nearEpoch = 0, sourceFrame = 0;
   } slots[kSlots];
   Buffer marks;        /* (0.5.6) per slot, the number of the last record of it the card has run (host-visible) */
   double lateWorst = 0.0, lateLast = 0.0;   /* (0.5.6) the longest a record waited to have run, since the start and in the last status */
@@ -279,6 +312,7 @@ struct Module {
   long netN = 0, netAllN = 0, withHistory = 0, withoutHistory = 0;
   /* (0.4.0) foveation: the centre steered by the head, and what the last frame ran */
   fovea::Steer steer;
+  NearMode near;
   fovea::Zone fovZone;
   cmp::Sides sides;                    /* (0.4.2) the compare's crops as the line goes, and the last frame's widths */
   uint32_t compareWidths[2] = {0, 0};
@@ -702,6 +736,8 @@ void destroyModule(Module *m) {
   m->net.reset();   /* joins its thread; the device is idle */
   for (auto &w : m->works) freeWork(m, w.get());
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
+  freeImage(m, &m->near.probe);
+  freeBuffer(m, &m->near.samples);
   freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency), freeBuffer(m, &m->marks);
   for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline, m->saliencyPipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
@@ -782,6 +818,7 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "noise") s.movingNoise = v == "moving";
     else if (k == "chain") s.chain = yes(v);
     else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
+    else if (k == "foveated_near") s.near = v == "1";
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
     else if (k == "model" && !v.empty()) s.model = v, modelGiven = true;
     else if (k == "compare_model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
@@ -827,6 +864,7 @@ void configure(void *self, uint32_t content, const char *text) {
     s.compareTraining = where.training;
     if (where.model.empty()) s.compareOff = why, m->log("%s: the compare model «%s» cannot run: %s", kContentNames[content], s.compareModel.c_str(), why.c_str());
   }
+  if (content == m->content && (s.near || m->settings[content].near)) m->near.reset();
   m->settings[content] = s;
   m->forceRun = true;
   if (m->net) m->net->retry();   /* a build that failed is tried again with the new settings, not 30 s later */
@@ -899,6 +937,110 @@ uint64_t doneThrough(const Module *m) {
   return lo;
 }
 
+bool prepareNearProbe(Module *m) {
+  NearMode &n = m->near;
+  if (n.samples.mapped) return true;
+  if (n.allocationFailed) return false;
+  const auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (formatHas(m, VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+      makeImage(m, &n.probe, VK_FORMAT_R8_UNORM, {nearfield::kWidth, nearfield::kHeight}, usage) &&
+      makeBuffer(m, &n.samples, kSlots * nearfield::kBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) return true;
+  freeImage(m, &n.probe);
+  freeBuffer(m, &n.samples);
+  n.allocationFailed = true;
+  return false;
+}
+
+/* Use the same detector as the radial fovea. Include every detected box in the network grid. A short
+   overlap with the last detection covers jitter without carrying boxes across sources or cuts. */
+void protectNearFaces(NearMode &n, nearfield::Mask &cells, double t) {
+  fovea::Faces seen;
+  if (n.reader.read(seen, getpid()) && seen.content == n.content &&
+      seen.at >= n.since && seen.at <= t && seen.at > n.faces.at) {
+    n.previousFaces = n.faces;
+    n.faces = seen;
+  }
+  const auto include = [&](const fovea::Faces &f, double maxAge) {
+    if (t - f.at > maxAge) return;
+    for (int i = 0; i < f.count; ++i) {
+      const auto &b = f.face[i];
+      const double box[] = {b.x + 0.5 * b.w, b.y + 0.5 * b.h, 0.65 * b.w, 0.65 * b.h};
+      nearfield::protectBox(cells, box);
+    }
+  };
+  include(n.faces, 0.5);
+  include(n.previousFaces, 0.25);
+}
+
+bool selectNear(Module *m, const ShvFrame *f, const Shape &shape, VkExtent2D uniform, const Settings &s, bool comparing) {
+  NearMode &n = m->near;
+  const double t = now();
+  n.field = {};
+  const VkFormat format = f->depth.format;
+  const char *why = nullptr;
+  if (s.passes != 1 || !s.later.area[0] || comparing) why = "uniform-pass-settings";
+  else if (s.farMask > 0.0f) why = "uniform-far-mask";
+  else if (!shape.depthExtent.width || f->depth.extent.height < 2 ||
+           !(f->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+           (format != VK_FORMAT_R8G8_UNORM && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8_UNORM))
+    why = "uniform-no-depth";
+  else if (!prepareNearProbe(m)) why = "uniform-no-probe";
+  if (why) {
+    if (n.probing) n.reset();
+    n.status = why;
+    return false;
+  }
+  if (!n.probing || (f->flags & SHV_FRAME_RESET) || f->content != n.content || f->frame != n.lastFrame + 1 ||
+      t - n.lastAt > 0.20 || shape.extent.width != n.shape.extent.width || shape.extent.height != n.shape.extent.height ||
+      shape.depthExtent.width != n.shape.depthExtent.width || shape.depthExtent.height != n.shape.depthExtent.height ||
+      shape.format != n.shape.format || format != n.depthFormat) n.reset();
+  n.probing = true;
+  n.shape = shape;
+  n.content = f->content;
+  n.depthFormat = format;
+  n.lastFrame = f->frame;
+  n.lastAt = t;
+  n.status = "waiting-depth";
+  if (!n.sample.recent(f->frame, t)) return false;
+  n.status = n.sample.depth.reason;
+  if (!n.sample.depth.usable) return false;
+  if (n.sample.confirmations < 2) {
+    n.status = "confirming-depth";
+    return false;
+  }
+  nearfield::Mask cells = n.sample.depth.cells;
+  if (s.fov.faces) protectNearFaces(n, cells, t);
+  n.field = nearfield::layout(cells, uniform.width, uniform.height, n.preferred);
+  if (n.field.axis == nearfield::Uniform) {
+    n.status = "uniform-wide-near";
+    return false;
+  }
+  n.status = "on";
+  return true;
+}
+
+VkExtent2D modelExtent(VkExtent2D source, float scale) {
+  if (scale >= 0.999f) return source;
+  return {std::max(64u, uint32_t(std::lround(double(source.width) * scale))),
+          std::max(64u, uint32_t(std::lround(double(source.height) * scale)))};
+}
+
+void recordNearProbe(Module *m, VkCommandBuffer cb, const ShvFrame *f, uint32_t slot) {
+  NearMode &n = m->near;
+  fresh(m, cb, n.probe.image);
+  transfer(m, cb, f->depth.image, layoutOf(f->depth), f->depth.format, f->depth.extent, n.probe.image,
+           VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8_UNORM, {nearfield::kWidth, nearfield::kHeight});
+  sync(m, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy r{};
+  r.bufferOffset = slot * nearfield::kBytes;
+  r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  r.imageExtent = {nearfield::kWidth, nearfield::kHeight, 1};
+  m->vk.CmdCopyImageToBuffer(cb, n.probe.image, VK_IMAGE_LAYOUT_GENERAL, n.samples.buffer, 1, &r);
+  // The end-of-record host barrier and matching completion mark cover this slot too.
+  m->slots[slot].nearEpoch = n.epoch;
+  m->slots[slot].sourceFrame = f->frame;
+}
+
 uint32_t record(void *self, const ShvFrame *f) {
   Module *m = (Module *)self;
   if (!f || f->struct_size < sizeof(ShvFrame) || f->content >= SHV_CONTENT_COUNT || f->color.image == VK_NULL_HANDLE || f->out.image == VK_NULL_HANDLE)
@@ -931,8 +1073,11 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   Shape shape;
   shape.format = f->color.format, shape.outFormat = f->out.format, shape.extent = f->color.extent;
+  const bool nearRequested = s.fov.on && s.near;
   const bool flowGiven = f->flow.image != VK_NULL_HANDLE && f->flow.extent.width > 1 && formatHas(m, f->flow.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
-  const bool depthGiven = f->depth.image != VK_NULL_HANDLE && f->depth.extent.width > 1 && formatHas(m, f->depth.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+  const bool depthGiven = f->depth.image != VK_NULL_HANDLE && f->depth.extent.width > 1 &&
+                          (!nearRequested || (f->depth.extent.height > 1 && (f->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) &&
+                          formatHas(m, f->depth.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
   if (flowGiven) shape.flowExtent = f->flow.extent, shape.flowFormat = f->flow.format;
   if (depthGiven) shape.depthExtent = f->depth.extent;
   /* (0.3.1) the network's size for every pass: a later pass at its own scale, or the first's. Until every one is ready the
@@ -947,8 +1092,15 @@ uint32_t record(void *self, const ShvFrame *f) {
   cmp::Crop crops[2][kPasses] = {};
   uint32_t grids[kPasses] = {}, heights[kPasses] = {};
   /* (0.4.0) foveation: this frame's zones, and whether they save enough to be worth it (5 % of the pixels at least) */
-  bool fovNow = false;
-  if (s.fov.on) {
+  const VkExtent2D uniform = modelExtent(shape.extent, s.modelResolution);
+  m->fovUniform[0] = uniform.width, m->fovUniform[1] = uniform.height;
+  bool nearActive = nearRequested && selectNear(m, f, shape, uniform, s, comparing);
+  if (!nearRequested && m->near.probing) m->near.reset();
+  bool fovNow = nearActive;
+  if (nearRequested) {
+    m->fovZone = {};
+    m->fovStoodDown = !nearActive;
+  } else if (s.fov.on) {
     const bool moving = s.fov.follow != fovea::kMiddle && flowGiven;
     m->fovZone = m->steer.update(s.fov, shape.extent.width, shape.extent.height, moving ? (const fovea::Cell *)m->saliency.mapped : nullptr);
     const double share = fovea::span(m->steer.centred.x, s.fov.contour) * fovea::span(m->steer.centred.y, s.fov.contour);
@@ -958,12 +1110,15 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   for (int k = 0; k < passes; k++) {
     const float scale = k > 0 && s.passScale[k] > 0.0f ? s.passScale[k] : s.modelResolution;
-    uint32_t vw = scale >= 0.999f ? shape.extent.width : std::max(64u, (uint32_t)std::lround((double)shape.extent.width * scale)),
-             vh = scale >= 0.999f ? shape.extent.height : std::max(64u, (uint32_t)std::lround((double)shape.extent.height * scale));
-    if (k == 0) m->fovUniform[0] = vw, m->fovUniform[1] = vh;
+    const VkExtent2D size = k == 0 ? uniform : modelExtent(shape.extent, scale);
+    uint32_t vw = size.width, vh = size.height;
     /* (0.4.7) each pass on the area or on the whole picture (src/passes.h) */
     const bool area = fovNow && s.later.area[k];
-    if (area && k > 0 && s.later.wide) {
+    if (nearActive) {
+      if (m->near.field.axis == nearfield::Vertical) vh = nearfield::compact(vh);
+      else vw = nearfield::compact(vw);
+      m->fovShare = float(double(vw) * vh / (double(uniform.width) * uniform.height));
+    } else if (area && k > 0 && s.later.wide) {
       /* a later pass on the wide area: the whole picture, thinner away from the first pass's full zone */
       const fovea::Zone wide = fovea::wideZone(m->steer.centred, s.later.density);
       vw = fovea::gridSize(vw, wide.x, wide.ratio), vh = fovea::gridSize(vh, wide.y, wide.ratio);
@@ -1011,6 +1166,21 @@ uint32_t record(void *self, const ShvFrame *f) {
   };
   /* (0.5.6) another model asked for: the frames go on with the one they had until the new one is built and all on the card */
   bool have = pick(s.model, true, entries, against), holding = false;
+  if (nearActive) {
+    // Keep the uniform graph ready for a missing or ambiguous map. It can also cover construction of the compact graph.
+    auto *bridge = net->ready(uniform.width, uniform.height, chain, s.model);
+    if (bridge) {
+      bridge->usedAt = now(), bridge->usedFrame = m->ticks + 1;
+      if ((!have || !onCard(entries, against)) && bridge->ticket <= nrhost::flushedTicket()) {
+        entries[0] = bridge;
+        grids[0] = uniform.width, heights[0] = uniform.height;
+        crops[0][0] = crops[1][0] = cmp::Crop{grids[0], 0};
+        nearActive = fovNow = false;
+        m->near.status = "warming-grid";
+        have = true;
+      }
+    }
+  }
   if (!m->netModel.empty() && m->netModel != s.model && (!have || !onCard(entries, against))) {
     nrnet::Entry *had[kPasses] = {}, *hadOther[kPasses] = {};
     if (pick(m->netModel, false, had, hadOther)) {
@@ -1022,6 +1192,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     }
   }
   if (!have) {
+    if (nearActive) m->near.status = "warming-grid";
     if (net->failed()) sayNetwork(m, net->failure());
     else if (!m->toldWaiting) m->toldWaiting = true, m->log("the network is being made ready for %ux%u: the frames are shown as they came until it is", grids[0], heights[0]);
     m->skipped++;
@@ -1043,8 +1214,9 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->forceRun = true, m->toldShape = false;
   }
   nrnet::Entry *e = entries[0];
+  const nearfield::Axis axis = nearActive ? m->near.field.axis : nearfield::Uniform;
   m->fovActive = fovNow;
-  m->facesActive = fovNow && s.later.area[0] && s.fov.faces;
+  m->facesActive = fovNow && !nearActive && s.later.area[0] && s.fov.faces;
   if (m->facesActive) m->faces.update(false, "", m->fovZone, m->faceLayout);
   if (!fovNow || !s.later.area[0]) m->fovShare = 1.0f;
   if (!holding) m->netSaid.clear();
@@ -1082,7 +1254,9 @@ uint32_t record(void *self, const ShvFrame *f) {
     /* (0.4.0) measuring only: as FoveatedDLSS5, a moved centre starts the history again */
     const bool moved = s.fov.resetOnMove && fovNow && sets[k]->lastZone.on &&
                        (std::fabs(sets[k]->lastZone.x.c - m->fovZone.x.c) > 1e-5f || std::fabs(sets[k]->lastZone.y.c - m->fovZone.y.c) > 1e-5f);
-    if (temporal && follows && !moved && s.history != kNoHistory) {
+    const bool nearHistory = sets[k]->nearHistory.matches(m->near.epoch, axis) &&
+                             (!nearRequested || (sets[k]->lastRecord == m->records && sets[k]->lastFrame + 1 == f->frame));
+    if (temporal && follows && nearHistory && !moved && s.history != kNoHistory) {
       if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history[k] = kFlowHistory;
       else if (s.history == kStillHistory) history[k] = kStillHistory;
     }
@@ -1117,6 +1291,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   /* (0.3.0) carried, not run: only along a flow (or in place), with a history to carry from, while the interval allows it.
      (0.3.1) for the whole chain or not at all: every pass must have its history, and they run and carry together */
   bool carry = caching && !m->forceRun;
+  if (nearActive && std::memcmp(&sets[0]->nearHistory.bands, &m->near.field.bands(), sizeof(nearfield::Mask)) != 0) carry = false;
   for (int k = 0; k < passes; k++) carry = carry && history[k] != kNoHistory && sets[k]->carried + 1 < s.modelInterval;
   m->lastRecordedAt = t;
 
@@ -1134,6 +1309,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   if (depthGiven)
     transfer(m, cb, f->depth.image, layoutOf(f->depth), f->depth.format, f->depth.extent, w->depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM,
              shape.depthExtent);
+  if (nearRequested && m->near.probing) recordNearProbe(m, cb, f, slot);
   /* the weights, the first time (and whatever a new size made): copies in this same command buffer, before anything reads them */
   /* (0.5.6) what this frame's entries need, whole; then a part of whatever else waits (the next model's weights while the
      frames go on with the one they had), so that no frame carries much more than the network's own work */
@@ -1215,13 +1391,26 @@ uint32_t record(void *self, const ShvFrame *f) {
     params.fov = fovea::Params{};
     /* (0.4.7) a later pass on the wide area: its own warp (src/passes.h) */
     const fovea::Zone zone = k > 0 && s.later.wide ? fovea::wideZone(m->fovZone, s.later.density) : m->fovZone;
-    if (area) {
+    if (nearActive) {
+      params.fov.on = axis;
+      params.fov.ratio = axis == nearfield::Vertical ? float(heights[k]) / uniform.height : float(grids[k]) / uniform.width;
+      params.fov.overlay = s.fov.overlay;
+      params.nearRows = m->near.field.bands();
+      if (history[k] != kNoHistory) {
+        params.fov.prevOn = axis;
+        params.prevNearRows = n->nearHistory.bands;
+        ++m->fovHistoryKept;
+      } else ++m->fovFresh;
+      n->nearHistory.bands = params.nearRows;
+    } else if (area) {
       params.fov.on = 1, params.fov.ratio = k > 0 && s.later.wide ? zone.ratio : s.fov.contour, params.fov.overlay = s.fov.overlay && k == passes - 1 ? 1u : 0u;   /* (0.4.7) once, on the last: an earlier pass's tint would be the next one's input */
       fovea::pack(zone, params.fov.now);
       if (n->lastZone.on) params.fov.prevOn = 1, fovea::pack(n->lastZone, params.fov.prev);
       if (k == 0) (history[0] != kNoHistory ? m->fovHistoryKept : m->fovFresh)++;
     }
     n->lastZone = area ? zone : fovea::Zone{};
+    n->nearHistory.epoch = m->near.epoch;
+    n->nearHistory.axis = axis;
     /* (0.4.1) the faces' tiles, in the first pass's field only */
     if (k == 0 && m->facesActive) {
       fovea::FaceHistory after;
@@ -1230,7 +1419,8 @@ uint32_t record(void *self, const ShvFrame *f) {
     } else {
       n->lastFaces = fovea::FaceHistory{};
     }
-    m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, sizeof params, &params);
+    const size_t paramBytes = nearActive ? sizeof params : offsetof(Params, remote) + sizeof(params.remote);
+    m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, paramBytes, &params);
     const uint32_t turn = n->turn;
     if (n->fresh) {
       fresh(m, cb, n->history[0].image), fresh(m, cb, n->history[1].image);
@@ -1264,7 +1454,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][2], 0, nullptr);
     m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
     /* (0.4.0) where the picture moves, for the next frames' centre when no head steers it: one small dispatch, read on the host */
-    if (k == 0 && m->fovActive && s.fov.follow != fovea::kMiddle && history[0] == kFlowHistory) {
+    if (k == 0 && m->fovActive && !nearActive && s.fov.follow != fovea::kMiddle && history[0] == kFlowHistory) {
       m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->saliencyPipeline);
       m->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
       sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -1292,6 +1482,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   sync(m, cb, kAll, VK_ACCESS_MEMORY_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT);
   m->vk.CmdFillBuffer(cb, m->marks.buffer, slot * sizeof(uint32_t), sizeof(uint32_t), (uint32_t)rec);
   sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  m->near.applied = axis;
+  if (nearActive) m->near.preferred = axis;
   return SHV_RECORD_DONE;
 }
 
@@ -1343,13 +1535,35 @@ void writeStatus(Module *m, bool closing) {
   fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
   fprintf(out, "model_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n", s.modelInterval, m->cachedFrames, m->cacheLast, m->droppedLast);
   /* (0.4.0) foveation: here, with the ages, because its centre moves by itself */
-  fprintf(out, "foveated_follow = %s\n", fovea::kFollowNames[s.fov.follow]);
+  const bool nearRequested = s.enabled && s.aside.empty() && s.fov.on && s.near;
+  fprintf(out, "foveated_follow = %s\n", nearRequested ? "depth" : fovea::kFollowNames[s.fov.follow]);
   fprintf(out, "foveated = %s\nfoveated_size = %s\nfoveated_share = %.3f\nfoveated_uniform_size = %ux%u\nfoveated_center = %.3f %.3f\nfoveated_head = %s\n"
                "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\n",
           !s.fov.on ? "off" : m->fovActive ? "on" : m->fovStoodDown ? "standing-down" : "waiting", fovea::kSizeNames[s.fov.size], (double)m->fovShare,
           m->fovUniform[0], m->fovUniform[1], (double)m->fovZone.x.c, (double)m->fovZone.y.c,
-          m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle", m->steer.moves, m->fovHistoryKept, m->fovFresh);
-  fovea::writeFaces(out, s.fov.faces, m->facesActive, m->faces, m->fovActive ? &m->fovZone : nullptr, &m->steer);
+          nearRequested ? "none" : m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle",
+          nearRequested ? 0L : m->steer.moves, m->fovHistoryKept, m->fovFresh);
+  fprintf(out, "foveated_near = %s\n", nearRequested ? m->near.status : "off");
+  if (nearRequested) {
+    const NearMode &n = m->near;
+    const bool applied = m->fovActive && std::strcmp(n.status, "on") == 0;
+    const bool freshFaces = s.fov.faces && n.faces.at > 0.0 && t - n.faces.at <= 0.5;
+    const int count = freshFaces ? n.faces.count : 0;
+    fprintf(out, "near_threshold = %.3f\nnear_sample_frame = %llu\nnear_sample_age_ms = %.1f\n",
+            n.sample.depth.threshold / 255.0, (unsigned long long)n.sample.frame, n.sample.frame ? 1000.0 * (t - n.sample.at) : -1.0);
+    fprintf(out, "near_axis = %s\nnear_max_row = %d\nnear_max_column = %d\n", nearfield::name(n.applied), n.field.maxRow, n.field.maxColumn);
+    fprintf(out, "foveated_faces = %s\nfaces_seen = %d\nfaces_shown = %d\nfaces_source = %s\n",
+            !s.fov.faces ? "off" : applied ? "on" : "waiting", count, applied ? count : 0, freshFaces ? "spatialhub" : "none");
+    if (applied) {
+      fputs("near_rows =", out);
+      for (int y = 0; y < nearfield::kRows; ++y) fprintf(out, " %08x", n.field.horizontal.row[y]);
+      fputc('\n', out);
+      for (int i = 0; i < count; ++i) {
+        const auto &b = n.faces.face[i];
+        fprintf(out, "face_box%d = %.4f %.4f %.4f %.4f 1.0\n", i, b.x + 0.5 * b.w, b.y + 0.5 * b.h, 0.65 * b.w, 0.65 * b.h);
+      }
+    }
+  } else fovea::writeFaces(out, s.fov.faces, m->facesActive, m->faces, m->fovActive ? &m->fovZone : nullptr, &m->steer);
   fclose(out);
   rename(tmp, path);
 }
@@ -1370,6 +1584,10 @@ void tick(void *self, uint64_t presented) {
       for (uint32_t q = 0; q < kStamps; q++) all = all && v[q * 2 + 1];
       if (!all) continue;
       s.pending = false;
+      if (s.nearEpoch == m->near.epoch && m->near.probing) {
+        const auto *red = static_cast<const uint8_t *>(m->near.samples.mapped) + i * nearfield::kBytes;
+        m->near.sample.accept(red, s.sourceFrame, s.at);
+      }
       m->lateLast = std::max(m->lateLast, t - s.at), m->lateWorst = std::max(m->lateWorst, t - s.at);
       /* (0.3.1) the whole record · every pass from the first's start to the last's end (the stamps of passes that did not
          run are right after the last that did) */
