@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.5.11 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.5.19 LANGUAGES CXX)
 
 # SpatialHub Neural: the plugin's two modules. `layer.so`, which SpatialHub's Vulkan layer loads inside a game
 # (include/spatialhub/neural_plugin.h), and `viewer.so`, which SpatialHub's viewer loads for the desktop, videos and any
@@ -167,6 +167,19 @@ install(DIRECTORY ${SHN_PLUGIN_FOLDER}/ DESTINATION lib/spatialhub/plugins/neura
 # the hold's own test: a small Vulkan program that does what a game does around a DLSS evaluate (tests/hold_test.cpp)
 option(SHN_BUILD_TESTS "Build the hold test" ON)
 if(SHN_BUILD_TESTS)
+  # CPU-only profile tests use each module's configure callback and status writer with an idle module.
+  add_library(profile_test_support STATIC EXCLUDE_FROM_ALL src/remote.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES})
+  target_include_directories(profile_test_support PUBLIC src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})
+  target_compile_definitions(profile_test_support PUBLIC VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS SHN_VERSION_TEXT="${PROJECT_VERSION}")
+  target_link_libraries(profile_test_support PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+  foreach(module IN ITEMS viewer layer)
+    add_executable(${module}_profile_test EXCLUDE_FROM_ALL tests/fovea_profile_test.cpp)
+    target_link_libraries(${module}_profile_test PRIVATE profile_test_support)
+  endforeach()
+  target_compile_definitions(viewer_profile_test PRIVATE SHN_TEST_VIEWER)
+  add_dependencies(viewer_profile_test spatialhub_neural_viewer)
+  add_dependencies(layer_profile_test spatialhub_neural)
+
   shn_shader(game_pass tests/game_pass.comp kGamePassSpv)
   add_executable(hold_test tests/hold_test.cpp ${GEN}/game_pass_spv.h)
   target_include_directories(hold_test PRIVATE include ${GEN} ${Vulkan_INCLUDE_DIRS})

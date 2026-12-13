@@ -2,6 +2,15 @@
 
 [Back to the README](../README.md) · the design and every measurement: [DESIGN.md](DESIGN.md)
 
+## 0.5.19 — Depth-selective foveation in the viewer
+
+- Enabling foveation in the viewer now selects depth by default. Near surfaces and detected faces keep full
+  sampling density, with reduced density across the remaining picture. The viewer can compress horizontally or
+  vertically and uses uniform inference when depth or the sampling budget is insufficient.
+- `foveated_follow` accepts `depth`, `motion`, `middle` and `head`. Explicit tracking choices and the prototype
+  `foveated_near` flag are supported. The in-game layer uses and reports motion for depth. Foveation starts off.
+  [Profile precedence and compatibility](DESIGN.md#172-what-the-area-follows)
+
 ## New in 0.5.11: foveation follows the motion and the faces unless told otherwise
 
 - **«Motion and faces» is the default.** When `foveated_follow` and `foveated_faces` are missing from the settings, the

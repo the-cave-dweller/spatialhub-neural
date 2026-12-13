@@ -408,6 +408,9 @@ default ones. The layer hands the plugin the lines that hold for the running gam
 | `placement` | also `auto`: before the upscaler where its input can be held, after it by itself where not | layer and plugin |
 | `model_resolution` | 1, 0.667, 0.58, 0.5, 0.333 (Neural Forge's steps; any value from 0.25): the network's own size, as a part of the picture held | plugin |
 | `passes` | 1 to 3: the network again on its own answer | plugin |
+| `foveated` | 0 (default) or 1 | both modules |
+| `foveated_follow` | `depth`, `motion`, `middle`, `head`. The viewer defaults to depth and the game layer to motion. | both modules |
+| `foveated_near` | 1 selects depth, 0 changes depth to motion. Compatibility with prototype profiles (section 17.2). | both modules |
 | `pass2_scale`, `pass3_scale` | a later pass's own size (0: the first's) | plugin |
 | `pass2_intensity`, `pass3_intensity` | a later pass's strength, times its intensity | plugin |
 | `pass2_preset`, `pass2_style`, `pass2_local_tone`, `pass2_local_structure`, `pass2_skin_structure` (and `pass3_…`) | a later pass's own look; what it does not say is the first's | plugin |
@@ -1535,22 +1538,37 @@ CENTRED, the largest they can need: moving the centre never changes the size, so
 
 ### 17.2 What the area follows
 
-`foveated_follow`:
+When foveation is enabled, `foveated_follow` selects one of four modes.
+
+- `depth` is the viewer default. Nearby surfaces and fresh face boxes get the configured model density. The rest
+  of the frame still receives the neural edit. Unusable depth or a mask that exceeds both axis budgets selects
+  uniform inference. The in-game layer runs and reports `motion` for this setting. [Depth field and limits](FEATURES.md#depth-selective-sampling-in-the-viewer)
+- `motion` is the in-game default. `shaders/fov_saliency.comp` measures the mean motion in 32 × 18 cells using
+  16 samples per cell from the game's vectors or the viewer's flow. The host reads it a frame or two later,
+  subtracts the cells' median to remove camera motion and follows the weighted centre of what moves independently.
+  The target is smoothed over half a second and returns to the middle when nothing moves on its own.
+  A moving box pulled the centre to x = 0.66. A whole-picture pan left it in the middle. The Raji measurements
+  did not resolve a steering cost (18.5–21.8 ms at medium against 19.5 ms with a fixed centre).
+- `middle` keeps the full-detail area centred.
 - `head`: SpatialHub's headshare (`/spatialhub-head-UID`). SpatialHub 2.7.9 adds a second part to it, marked by its own
   word: where the head POINTS on the panel and the panel's size. A file of the first part alone (an older SpatialHub) is
   read as one and the head's place stands for where it points. The writer is the 3D session's viewer (the monitor's
   camera) or `spatialhub headstream --share` (any webcam, or the monitor's camera while no viewer has it). The plugin
   reads it without SpatialHub's code, inside Steam's container too, and does not look at the writer's pid (another
   process space there): a pose older than half a second is no pose. Lost for a second, the area follows the motion.
-- `motion` (the default without a camera): `shaders/fov_saliency.comp` takes the mean motion of 32x18 cells (16 samples
-  each, the game's vectors or the viewer's flow), the host reads it a frame or two later, takes the camera's own motion
-  out (the cells' median) and puts the centre on the weighted centroid of what moves on its own, more surely the more
-  moves; smoothed over half a second, the middle when nothing moves on its own. Measured: a box moving right of the
-  middle pulled the centre to x = 0.66; a picture panning as a whole left it in the middle. Its cost is below what the
-  timestamps tell apart (Raji, medium: 18.5–21.8 ms against 19.5 with the area fixed).
-- `middle`.
 
-Hysteresis for all of them (0.4.0 to 0.5.9): still until the target is a third of the full zone away, then a glide (time
+The modules read the effective lines from top to bottom, starting fresh on each configuration reload.
+An explicit `foveated_follow` sets the mode. The prototype's `foveated_near = 1` selects depth.
+`foveated_near = 0` changes depth to motion and preserves a selected motion, middle or head mode.
+Neither key enables foveation. Each viewer page has its own selection.
+
+The host resolves each viewer section before appending more specific settings. An old section containing both
+`foveated_near = 1` and `foveated_follow = motion` selects depth in either order. The host sends a matching pair
+of lines for that choice (depth with 1, the other modes with 0). A later game-specific selection overrides it.
+When using the module interface directly, conflicting lines apply in the order supplied. The interface carries no
+section boundaries.
+
+Hysteresis for the centre-based modes (0.4.0 to 0.5.9): still until the target is a third of the full zone away, then a glide (time
 constant 0.12 s) until it is a twentieth away. A clear turn of the head moves it; a sway does not. Since 0.5.10 a
 critically damped spring follows instead (section 21).
 

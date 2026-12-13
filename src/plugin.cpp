@@ -1191,6 +1191,8 @@ void configure(void *self, const char *text) {
     else if (k == "offload_card") p->offloadCard = v == "auto" ? std::string() : v;
     else if (k == "offload_lag") p->offloadLag = std::max(1, std::min(3, std::atoi(v.c_str())));
   }
+  // Only the viewer samples near depth. The in-game layer steers by motion for that selection.
+  if (p->fov.follow == fovea::kDepth) p->fov.follow = fovea::kMotion;
   if (p->autoPlacement != wasAuto) p->actingAfter = false, p->beforeMissed = 0, p->beforeOffered = 0;
   /* (0.5.0) any change of the settings: Automatic looks again (the network may cost something else now) */
   p->autoKey = 0;
@@ -2263,7 +2265,7 @@ void writeStatus(Plugin *p, bool closing) {
           p->passLast[2], (double)p->modelResolution, p->model.c_str(), p->compareModel.c_str(), p->modelOff.c_str(), p->modelInterval, p->cachedHolds,
           p->cacheLast, p->droppedLast, !p->fov.on ? "off" : !recent ? "no-holds" : p->fovActive ? "on" : p->fovStoodDown ? "standing-down" : p->fovBridging ? "building" : "waiting", fovea::kFollowNames[p->fov.follow],
           fovea::kSizeNames[p->fov.size], (double)p->fovShare, p->fovUniform[0], p->fovUniform[1], (double)p->fovZone.x.c, (double)p->fovZone.y.c,
-          p->steer.kind == 3 ? "motion" : p->steer.kind == 2 ? "direction" : p->steer.kind == 1 ? "position" : "middle", p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
+          p->steer.sourceName(p->fov.follow), p->steer.moves, p->fovHistoryKept, p->fovFresh, p->fps);
   fovea::writeFaces(f, p->fov.faces, p->facesActive, p->faces, p->fovActive ? &p->fovZone : nullptr, &p->steer);
   /* (0.5.0) the other card (src/offload.h): the mode chosen, where the network is now and why, the cards and their links
      (bytes a second each way, measured or by PCIe's arithmetic), Automatic's estimate, and what the round trip measures */

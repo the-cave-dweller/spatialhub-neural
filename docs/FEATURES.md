@@ -10,7 +10,7 @@
 | **Live switch with Neural Forge** | Both can share one game, with only one acting. Switch between them while the game runs (F9, or X on the controller). They never both run on the same frame. |
 | **Looks** | Five looks come with the plugin. Save your own for every game or for a single game. |
 | **The viewer pass** | The same network on the finished frame in SpatialHub's viewer: the desktop (Full 3D), videos and any game, with or without DLSS. |
-| **Detail where you look** (0.4.0) | Foveation: the network runs at full strength where you look and lighter towards the sides. The area follows your head (through the 3D monitor's camera or a webcam) or follows what moves. Up to 49 % less network time. |
+| **Foveation** | The viewer can preserve detail on nearby objects and faces while sampling the entire background. Both modules also support a full-detail area that follows motion, stays centred or follows your head. |
 | **Edit cache** | The network runs on one frame out of two (or three), and its edit is carried along the motion in between: +9.6 fps in Raji at full size. |
 | **Your own models** | LoRA adapters, fine-tunes and the Neural Re-Detailer, downloaded from its author's own page with one click. You can compare two models across the split line. |
 | **4K fixed in the viewer** | «Full» at 4K works now (about 22 ms a frame on an RTX 5080). If the network fails, frames pass through untouched and the video keeps playing. |
@@ -49,13 +49,15 @@ through the viewer).
 
 ![A desktop with windows, tinted to show the foveation zones: full detail around where you look, a fall-off, and the untouched edges](img/foveation-zones.jpg)
 
-The network's grid is warped on each axis. It is dense where you look and sparser towards the sides. Past the outer
+With motion, fixed centre or head tracking, the network's grid is warped on each axis. It is dense around the
+selected point and sparser towards the sides. Past the outer
 edge of the area, the picture stays exactly as it came. The edit fades out over a wide, smooth band, so you don't see a
 line. The zones are sized as viewing angles, using your screen's real size (from its EDID) and your distance from it
 (from the camera).
 
-- **Follows:** *Your head* (the 3D monitor's camera, or a webcam if you allow it), *Motion* (whatever moves on its own
-  in the picture; the default without a camera), or *Centre*.
+- **Tracking options.** The game layer defaults to motion within the picture. Both modules also support a fixed
+  centre and head tracking from the 3D monitor's camera or a webcam. The viewer defaults to depth when foveation is
+  enabled. [Depth-selective sampling](#depth-selective-sampling-in-the-viewer)
 - **History survives every move.** Each pixel is carried through both frames' warps, so the area can glide without
   resetting and flickering. During a sweeping head turn, 159 of 160 frames kept their history.
 - **Show the zones** tints them on screen, as in the picture above, so you can tune the size.
@@ -105,21 +107,21 @@ one image.
   buttons, thin lines and small glyphs don't get dark rims or flickering specks.
 - **Up to three passes**, each with its own size, strength and look.
 
-#### Experimental depth-selective sampling in the viewer
+#### Depth-selective sampling in the viewer
 
-In the effective viewer section of `neural.conf`, enable the prototype with the following settings.
+With SpatialHub Neural 0.5.19, enabling foveation in a viewer section of `neural.conf` selects depth by default.
+These two switches enable the viewer pass and its foveation.
 
 ```ini
 enabled = 1
 foveated = 1
-foveated_near = 1
-foveated_faces = 1
-passes = 1
-pass1_coverage = area
-far_mask = 0
 ```
 
-`foveated_near` defaults to 0. The experiment uses the configured model resolution as full density. The viewer
+`foveated_follow = depth` selects it explicitly. The other choices are `motion`, `middle` (fixed centre) and
+`head`. The in-game layer uses and reports `motion` for a depth selection. Face protection follows the independent
+`foveated_faces` switch, which defaults to on. [Profile precedence](DESIGN.md#172-what-the-area-follows)
+
+The depth mode uses the configured model resolution as full density. The viewer
 provides left-eye nearness in the red channel, with 1 nearest. The module reads a completed 128 × 72 sample of that
 channel and groups it into 32 × 18 cells. Two recent observations with depth contrast and a supported near tail are
 needed. A cell enters on three of its sixteen samples over the near threshold and leaves at a slightly lower threshold.
@@ -133,7 +135,7 @@ over the entire background, down to a floor of 20% along the compressed axis. Th
 Once an axis is running, it stays selected while its budget fits. At 3840 × 2160 and `model_resolution = 0.5`,
 the network grids are 1280 × 1080 horizontally, 1920 × 720 vertically and 1920 × 1080 in uniform fallback.
 
-A missing, stale or ambiguous probe, or a scene too dense in both directions, uses uniform inference. The prototype
+A missing, stale or ambiguous probe, or a scene too dense in both directions, uses uniform inference. The depth mode
 also uses the uniform path for multiple passes, whole-pass coverage, two-model comparisons or a positive far mask.
 Cold startup follows the viewer's usual model load. Once available, its uniform graph continues editing while either
 compact graph is being prepared. Consecutive frames on the same axis reproject history through both masks. An axis
@@ -143,4 +145,5 @@ The viewer status reports `foveated_near`, `near_axis` and the maximum number of
 (`near_max_row`, out of 32) and column (`near_max_column`, out of 18). `uniform-wide-near` means both
 budgets were exceeded. With the overlay enabled, green marks full density and yellow marks reduced density.
 Run `tests/run_near_field_test.sh` with a C++20 compiler and GLM headers to check selection, coverage and the
-shader's forward, inverse and history coordinates on the CPU.
+shader's forward, inverse and history coordinates on the CPU. With a CMake test build, `tests/run_fovea_profile_test.sh BUILD`
+checks the profiles and reported modes of both modules without opening a graphics device.

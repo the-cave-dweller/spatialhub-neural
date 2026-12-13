@@ -101,6 +101,11 @@ the first time starts at 0.5, which keeps 60 Hz even when the picture changes ev
 
 ### Foveation
 
+Foveation starts off. When enabled, the viewer defaults to depth-selective sampling and the in-game layer defaults
+to motion. The viewer keeps near surfaces and detected faces at the configured model density and samples the whole
+background. If the depth field cannot guide sampling, the viewer uses the uniform grid. The Raji chart below
+measures the fixed-centre mode. [Depth-selective sampling](docs/FEATURES.md#depth-selective-sampling-in-the-viewer)
+
 ![What foveation saves: network time and frames per second, Off against Light, Moderate and Intense](docs/img/chart-foveation.svg)
 
 Before DLSS (0.5.10), at the 1920x1080 picture DLSS reads, Raji on an RTX 4090: 10.2 ms of network per frame off,
@@ -209,14 +214,16 @@ model_resolution = 1      # the network on a fraction of the picture
 model_interval = 2        # the edit cache: the network on 1 frame of 2
 passes = 1                # up to 3
 pass2_coverage = area     # area | whole: where a pass runs while foveated (0.4.7)
-foveated = 1              # detail where you look (0.4.0)
-foveated_follow = head    # head | motion | middle
+foveated = 1
+foveated_follow = motion  # depth | motion | middle | head (depth uses motion in the game layer)
 foveated_size = medium    # large (Light) | medium (Moderate) | small (Intense)
 compare = split           # the edit on one side of the line
 
 [desktop]                 # viewer pages: [desktop], [video], [viewer], [viewer:<app id>]
 enabled = 1
 model_resolution = 0.5
+foveated = 1
+foveated_follow = depth   # the viewer default when foveation is enabled
 ```
 
 Every key and what it does: [docs/DESIGN.md](docs/DESIGN.md), sections 9 and 13 to 17.

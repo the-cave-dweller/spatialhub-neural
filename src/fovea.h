@@ -72,13 +72,12 @@ inline double span(const Axis &ax, double r) {
 }
 
 /* what the user chose (the settings' `foveated*` lines) */
-/* what the area follows: the head (a camera through SpatialHub), where the picture moves, or the middle */
-enum Follow { kHead = 0, kMotion = 1, kMiddle = 2 };
-const char *const kFollowNames[3] = {"head", "motion", "middle"};
+enum Follow { kHead = 0, kMotion = 1, kMiddle = 2, kDepth = 3 };
+const char *const kFollowNames[] = {"head", "motion", "middle", "depth"};
 
 struct Options {
   bool on = false;
-  int follow = kMotion;      /* `foveated_follow`; with the head and no head in sight, the motion */
+  Follow follow = kMotion;   /* the game layer's default; the viewer starts with kDepth */
   bool overlay = false;
   int size = 1;              /* 0 small · 1 medium · 2 large */
   float contour = 0.5f;      /* the contour's density: 0.25..0.9 */
@@ -88,13 +87,23 @@ struct Options {
   /* for measuring only: the history starts again whenever the centre moves, as FoveatedDLSS5 does (viewer module) */
   bool resetOnMove = false;
   bool faces = true;         /* (0.4.1) `foveated_faces`: a full-detail box on every face SpatialHub sees (see «faces» below); (0.5.11) on unless said otherwise */
+
+  bool depthSelective() const { return on && follow == kDepth; }
 };
 
 inline bool parse(const std::string &k, const std::string &v, Options &o) {
   const auto yes = [](const std::string &s) { return !(s == "0" || s == "no" || s == "off" || s.empty()); };
   if (k == "foveated") o.on = yes(v);
-  else if (k == "foveated_follow") o.follow = v == "head" ? kHead : v == "middle" ? kMiddle : kMotion;
-  else if (k == "foveated_overlay") o.overlay = yes(v);
+  else if (k == "foveated_follow") {
+    if (v == "depth") o.follow = kDepth;
+    else if (v == "middle") o.follow = kMiddle;
+    else if (v == "head") o.follow = kHead;
+    else o.follow = kMotion;
+  } else if (k == "foveated_near") {
+    // The host appends sections in priority order. Apply the prototype flag at its position in that stream.
+    if (v == "1") o.follow = kDepth;
+    else if (v == "0" && o.follow == kDepth) o.follow = kMotion;
+  } else if (k == "foveated_overlay") o.overlay = yes(v);
   else if (k == "foveated_size") o.size = v == "small" ? 0 : v == "large" ? 2 : 1;
   else if (k == "foveated_scale") o.scale = std::min(2.0f, std::max(0.5f, (float)std::atof(v.c_str())));
   else if (k == "foveated_reset_on_move") o.resetOnMove = yes(v);
@@ -384,6 +393,14 @@ class Steer {
     Zone z = zoneAt(o, cx_, cy_, bucket_, panel);
     centred = probe;
     return z;
+  }
+  // Settings can change before the next frame supplies a steering sample.
+  const char *sourceName(Follow follow) const {
+    if (follow == kDepth) return "none";
+    if (follow == kHead && kind == 1) return "position";
+    if (follow == kHead && kind == 2) return "direction";
+    if (follow != kMiddle && kind == 3) return "motion";
+    return "middle";
   }
   int kind = 0;            /* where this frame's centre came from: 0 the middle · 1 the head's place · 2 its direction · 3 motion */
   long moves = 0;          /* glides started: each a clear turn of the head */

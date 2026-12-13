@@ -79,7 +79,7 @@
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
-#define SHN_VERSION_TEXT "0.5.11"
+#define SHN_VERSION_TEXT "unknown"
 #endif
 
 namespace {
@@ -176,8 +176,7 @@ struct Settings {
      and why it cannot run (empty: it can). (0.5.9) Both sides wear the page's look */
   std::string compareModel, compareTraining, compareOff;
   bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
-  fovea::Options fov;   /* (0.4.0) foveation, steered by the head (src/fovea.h) */
-  bool near = false;
+  fovea::Options fov{.follow = fovea::kDepth};
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
 };
 
@@ -248,6 +247,7 @@ struct NearMode {
     preferred = nearfield::Horizontal;
     applied = nearfield::Uniform;
     faces = previousFaces = {};
+    status = "waiting-depth";
     since = now();
   }
 };
@@ -818,7 +818,6 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "noise") s.movingNoise = v == "moving";
     else if (k == "chain") s.chain = yes(v);
     else if (k == "far_mask") s.farMask = number(v, 0.0f, 1.0f);
-    else if (k == "foveated_near") s.near = v == "1";
     else if (k == "far_soft") s.farSoft = number(v, 0.001f, 0.5f);
     else if (k == "model" && !v.empty()) s.model = v, modelGiven = true;
     else if (k == "compare_model") s.compareModel = v == "none" || v == "off" ? std::string() : v;
@@ -864,7 +863,12 @@ void configure(void *self, uint32_t content, const char *text) {
     s.compareTraining = where.training;
     if (where.model.empty()) s.compareOff = why, m->log("%s: the compare model «%s» cannot run: %s", kContentNames[content], s.compareModel.c_str(), why.c_str());
   }
-  if (content == m->content && (s.near || m->settings[content].near)) m->near.reset();
+  if (content == m->content && (s.fov.depthSelective() || m->settings[content].fov.depthSelective())) {
+    m->near.reset();
+    m->fovActive = false;
+    m->fovStoodDown = false;
+    m->statusSaid.clear();
+  }
   m->settings[content] = s;
   m->forceRun = true;
   if (m->net) m->net->retry();   /* a build that failed is tried again with the new settings, not 30 s later */
@@ -1073,7 +1077,7 @@ uint32_t record(void *self, const ShvFrame *f) {
   }
   Shape shape;
   shape.format = f->color.format, shape.outFormat = f->out.format, shape.extent = f->color.extent;
-  const bool nearRequested = s.fov.on && s.near;
+  const bool nearRequested = s.fov.depthSelective();
   const bool flowGiven = f->flow.image != VK_NULL_HANDLE && f->flow.extent.width > 1 && formatHas(m, f->flow.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
   const bool depthGiven = f->depth.image != VK_NULL_HANDLE && f->depth.extent.width > 1 &&
                           (!nearRequested || (f->depth.extent.height > 1 && (f->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) &&
@@ -1535,13 +1539,13 @@ void writeStatus(Module *m, bool closing) {
   fprintf(out, "ran = %ld\nskipped = %ld\naside_frames = %ld\nlast_ran = %.2f\n", m->ran, m->skipped, m->asideFrames, m->lastRanAt > 0.0 ? t - m->lastRanAt : -1.0);
   fprintf(out, "model_interval = %d\ncached = %ld\ncache_ms = %.3f\ncache_dropped = %.3f\n", s.modelInterval, m->cachedFrames, m->cacheLast, m->droppedLast);
   /* (0.4.0) foveation: here, with the ages, because its centre moves by itself */
-  const bool nearRequested = s.enabled && s.aside.empty() && s.fov.on && s.near;
-  fprintf(out, "foveated_follow = %s\n", nearRequested ? "depth" : fovea::kFollowNames[s.fov.follow]);
+  const bool nearRequested = s.enabled && s.aside.empty() && s.fov.depthSelective();
+  fprintf(out, "foveated_follow = %s\n", fovea::kFollowNames[s.fov.follow]);
   fprintf(out, "foveated = %s\nfoveated_size = %s\nfoveated_share = %.3f\nfoveated_uniform_size = %ux%u\nfoveated_center = %.3f %.3f\nfoveated_head = %s\n"
                "foveated_moves = %ld\nfoveated_history_kept = %ld\nfoveated_history_fresh = %ld\n",
           !s.fov.on ? "off" : m->fovActive ? "on" : m->fovStoodDown ? "standing-down" : "waiting", fovea::kSizeNames[s.fov.size], (double)m->fovShare,
           m->fovUniform[0], m->fovUniform[1], (double)m->fovZone.x.c, (double)m->fovZone.y.c,
-          nearRequested ? "none" : m->steer.kind == 3 ? "motion" : m->steer.kind == 2 ? "direction" : m->steer.kind == 1 ? "position" : "middle",
+          m->steer.sourceName(s.fov.follow),
           nearRequested ? 0L : m->steer.moves, m->fovHistoryKept, m->fovFresh);
   fprintf(out, "foveated_near = %s\n", nearRequested ? m->near.status : "off");
   if (nearRequested) {
