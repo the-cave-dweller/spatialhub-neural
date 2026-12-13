@@ -76,7 +76,6 @@
 #include "nr_cache_viewer_spv.h"   /* generated from shaders/nr_cache.comp with SHN_VIEWER */
 #include "nr_post_viewer_spv.h"    /* generated from shaders/nr_post.comp with SHN_VIEWER */
 #include "nr_pre_viewer_spv.h"     /* generated from shaders/nr_pre.comp with SHN_VIEWER */
-#include "fov_saliency_viewer_spv.h"   /* generated from shaders/fov_saliency.comp with SHN_VIEWER */
 #include "presets.h"
 
 #ifndef SHN_VERSION_TEXT
@@ -333,8 +332,6 @@ struct Module {
   fovea::Zone fovZone;
   cmp::Sides sides;                    /* (0.4.2) the compare's crops as the line goes, and the last frame's widths */
   uint32_t compareWidths[2] = {0, 0};
-  VkPipeline saliencyPipeline = VK_NULL_HANDLE;
-  Buffer saliency;   /* where the picture moves, 32x18 cells (shaders/fov_saliency.comp), read on the host */
   bool fovActive = false, fovStoodDown = false;
   float fovShare = 1.0f;
   uint32_t fovUniform[2] = {0, 0};
@@ -535,11 +532,6 @@ NetSets *netSetsFor(Module *m, Work *w, const nrnet::Entry *e, int pass, bool ca
       wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wr[7].pImageInfo = k == 2 ? &other : &write;
       wr[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr[8].pImageInfo = &depth;
       m->vk.UpdateDescriptorSets(m->dev, 9, wr, 0, nullptr);
-      /* (0.4.0) the foveation's motion cells */
-      const VkDescriptorBufferInfo cells{m->saliency.buffer, 0, VK_WHOLE_SIZE};
-      VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-      ws.dstSet = n.sets[turn][k], ws.dstBinding = 13, ws.descriptorCount = 1, ws.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ws.pBufferInfo = &cells;
-      m->vk.UpdateDescriptorSets(m->dev, 1, &ws, 0, nullptr);
     }
     if (cache) {
       /* the blend's set (the cache pass uses it too): the proxy the last answer stood on, the one this answer stands on, the counters */
@@ -718,11 +710,9 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
                                             /* (0.3.0) the edit cache's: written only in the sets made for it, used only by its passes */
                                             {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                             {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                                            /* (0.4.0) where the picture moves, for the foveation (shaders/fov_saliency.comp) */
-                                            {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                                            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 13, li.pBindings = b;
+  li.bindingCount = sizeof(b) / sizeof(b[0]), li.pBindings = b;
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = kSlots * kStamps;
@@ -734,11 +724,9 @@ void *create(const ShvHost *host, const ShvDeviceInfo *info) {
     m->prePipeline = makePipeline(m.get(), kNrPreViewerSpv, sizeof kNrPreViewerSpv);
     m->blendPipeline = makePipeline(m.get(), kNrBlendViewerSpv, sizeof kNrBlendViewerSpv);
     m->postPipeline = makePipeline(m.get(), kNrPostViewerSpv, sizeof kNrPostViewerSpv);
-    m->saliencyPipeline = makePipeline(m.get(), kFovSaliencyViewerSpv, sizeof kFovSaliencyViewerSpv);
-    ok = m->prePipeline && m->blendPipeline && m->postPipeline && m->saliencyPipeline &&
-         makeBuffer(m.get(), &m->saliency, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
+    ok = m->prePipeline && m->blendPipeline && m->postPipeline &&
          makeBuffer(m.get(), &m->marks, kSlots * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    if (ok) std::memset(m->saliency.mapped, 0, fovea::kCellsX * fovea::kCellsY * sizeof(fovea::Cell)), std::memset(m->marks.mapped, 0, kSlots * sizeof(uint32_t));
+    if (ok) std::memset(m->marks.mapped, 0, kSlots * sizeof(uint32_t));
   }
   if (!ok) {
     m->log("could not make the passes on %s: staying out", m->deviceName.c_str());
@@ -758,8 +746,8 @@ void destroyModule(Module *m) {
   freeImage(m, &m->near.probe);
   freeBuffer(m, &m->near.samples);
   if (m->contrastPipeline) m->vk.DestroyPipeline(m->dev, m->contrastPipeline, nullptr);
-  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency), freeBuffer(m, &m->marks);
-  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline, m->saliencyPipeline})
+  freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->marks);
+  for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
   if (m->layout) m->vk.DestroyPipelineLayout(m->dev, m->layout, nullptr);
   if (m->setLayout) m->vk.DestroyDescriptorSetLayout(m->dev, m->setLayout, nullptr);
@@ -1034,7 +1022,7 @@ bool selectNear(Module *m, const ShvFrame *f, const Shape &shape, VkExtent2D uni
   n.field = {};
   const VkFormat format = f->depth.format;
   const char *why = nullptr;
-  if (s.passes != 1 || !s.later.area[0] || comparing) why = "uniform-pass-settings";
+  if (std::none_of(s.later.area, s.later.area + s.passes, [](bool area) { return area; }) || comparing) why = "uniform-pass-settings";
   else if (s.farMask > 0.0f) why = "uniform-far-mask";
   else if (!shape.depthExtent.width || f->depth.extent.height < 2 ||
            !(f->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
@@ -1157,28 +1145,35 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->fovZone = {};
     m->fovStoodDown = !nearActive;
   } else if (s.fov.on) {
-    const bool moving = s.fov.follow != fovea::kMiddle && flowGiven;
-    m->fovZone = m->steer.update(s.fov, shape.extent.width, shape.extent.height, moving ? (const fovea::Cell *)m->saliency.mapped : nullptr);
+
+    m->fovZone = m->steer.update(s.fov, shape.extent.width, shape.extent.height);
     const double share = fovea::span(m->steer.centred.x, s.fov.contour) * fovea::span(m->steer.centred.y, s.fov.contour);
     fovNow = share < 0.95;
     if (!fovNow && !m->fovStoodDown) m->log("foveation stands down: its zones cover %.0f %% of the picture, it would save under 5 %%", share * 100.0);
     m->fovStoodDown = !fovNow;
   }
+  VkExtent2D passExtent[kPasses]{};
+  bool depthPass[kPasses]{};
   for (int k = 0; k < passes; k++) {
     const float scale = k > 0 && s.passScale[k] > 0.0f ? s.passScale[k] : s.modelResolution;
     const VkExtent2D size = k == 0 ? uniform : modelExtent(shape.extent, scale);
+    passExtent[k] = size;
     uint32_t vw = size.width, vh = size.height;
     /* (0.4.7) each pass on the area or on the whole picture (src/passes.h) */
     const bool area = fovNow && s.later.area[k];
-    if (nearActive) {
+    const bool vertical = m->near.field.axis == nearfield::Vertical;
+    depthPass[k] = nearActive && area && (vertical
+        ? nearfield::fits(m->near.field.maxColumn, nearfield::kRows, size.height)
+        : nearfield::fits(m->near.field.maxRow, nearfield::kCols, size.width));
+    if (depthPass[k]) {
       if (m->near.field.axis == nearfield::Vertical) vh = nearfield::compact(vh);
       else vw = nearfield::compact(vw);
-      m->fovShare = float(double(vw) * vh / (double(uniform.width) * uniform.height));
-    } else if (area && k > 0 && s.later.wide) {
+      if (k == 0) m->fovShare = float(double(vw) * vh / (double(uniform.width) * uniform.height));
+    } else if (!nearRequested && area && k > 0 && s.later.wide) {
       /* a later pass on the wide area: the whole picture, thinner away from the first pass's full zone */
       const fovea::Zone wide = fovea::wideZone(m->steer.centred, s.later.density);
       vw = fovea::gridSize(vw, wide.x, wide.ratio), vh = fovea::gridSize(vh, wide.y, wide.ratio);
-    } else if (area) {
+    } else if (!nearRequested && area) {
       vw = fovea::gridSize(vw, m->steer.centred.x, s.fov.contour), vh = fovea::gridSize(vh, m->steer.centred.y, s.fov.contour);
       /* (0.4.1) the faces' column right of the grid: there while the option is on, faces or not (one size, one graph) */
       if (k == 0 && s.fov.faces) {
@@ -1228,12 +1223,15 @@ uint32_t record(void *self, const ShvFrame *f) {
     if (bridge) {
       bridge->usedAt = now(), bridge->usedFrame = m->ticks + 1;
       if ((!have || !onCard(entries, against)) && bridge->ticket <= nrhost::flushedTicket()) {
-        entries[0] = bridge;
-        grids[0] = uniform.width, heights[0] = uniform.height;
-        crops[0][0] = crops[1][0] = cmp::Crop{grids[0], 0};
+        for (int k = 0; k < passes; ++k) {
+          depthPass[k] = false;
+          grids[k] = passExtent[k].width;
+          heights[k] = passExtent[k].height;
+          crops[0][k] = crops[1][k] = cmp::Crop{grids[k], 0};
+        }
         nearActive = fovNow = false;
         m->near.status = "warming-grid";
-        have = true;
+        have = pick(s.model, false, entries, against);
       }
     }
   }
@@ -1292,8 +1290,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   caching = caching && m->cachePipeline && m->blendCachePipeline && m->counters.buffer;
   Work *w = workFor(m, shape);
   if (!w) return SHV_RECORD_NOTHING;
-  const bool contrast = nearActive && s.contrast && prepareContrast(m, w);
-  if (s.contrast && nearActive) m->near.contrastStatus = contrast ? "on" : "unavailable";
+  const bool useContrast = depthPass[0] && s.contrast && prepareContrast(m, w);
+  if (s.contrast && nearActive) m->near.contrastStatus = useContrast ? "on" : "unavailable";
   /* every pass's sets made first, then found: making one may move the others (a vector) */
   NetSets *sets[kPasses] = {};
   bool againstAll = comparing;
@@ -1312,7 +1310,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     /* (0.4.0) measuring only: as FoveatedDLSS5, a moved centre starts the history again */
     const bool moved = s.fov.resetOnMove && fovNow && sets[k]->lastZone.on &&
                        (std::fabs(sets[k]->lastZone.x.c - m->fovZone.x.c) > 1e-5f || std::fabs(sets[k]->lastZone.y.c - m->fovZone.y.c) > 1e-5f);
-    const bool nearHistory = sets[k]->nearHistory.matches(m->near.epoch, axis) &&
+    const bool nearHistory = sets[k]->nearHistory.matches(m->near.epoch, depthPass[k] ? axis : nearfield::Uniform) &&
                              (!nearRequested || (sets[k]->lastRecord == m->records && sets[k]->lastFrame + 1 == f->frame));
     if (temporal && follows && nearHistory && !moved && s.history != kNoHistory) {
       if (flowGiven && (f->flags & SHV_FRAME_FLOW)) history[k] = kFlowHistory;
@@ -1442,7 +1440,8 @@ uint32_t record(void *self, const ShvFrame *f) {
     const bool last = k == passes - 1;
     params.gradeShadows = last ? s.gradeShadows : 0.0f, params.gradeContrast = last ? s.gradeContrast : 0.0f;
     params.gradeSaturation = last ? s.gradeSaturation : 0.0f, params.gradeWarmth = last ? s.gradeWarmth : 0.0f;
-    const bool area = m->fovActive && s.later.area[k];   /* (0.4.7) this pass on the area (src/passes.h) */
+    const bool area = nearRequested ? depthPass[k] : m->fovActive && s.later.area[k];
+    const bool contrast = useContrast && depthPass[k] && k == 0;   /* (0.4.7) this pass on the area (src/passes.h) */
     params.scaled = pe->width != shape.extent.width || pe->height != shape.extent.height || area || crop.width != grids[k] ? 1u : 0u;
     params.historyValid = history[k] != kNoHistory ? 1u : 0u;
     params.stillHistory = history[k] == kStillHistory ? 1.0f : 0.0f;
@@ -1450,9 +1449,9 @@ uint32_t record(void *self, const ShvFrame *f) {
     params.fov = fovea::Params{};
     /* (0.4.7) a later pass on the wide area: its own warp (src/passes.h) */
     const fovea::Zone zone = k > 0 && s.later.wide ? fovea::wideZone(m->fovZone, s.later.density) : m->fovZone;
-    if (nearActive) {
+    if (depthPass[k]) {
       params.fov.on = axis;
-      params.fov.ratio = axis == nearfield::Vertical ? float(heights[k]) / uniform.height : float(grids[k]) / uniform.width;
+      params.fov.ratio = axis == nearfield::Vertical ? float(heights[k]) / passExtent[k].height : float(grids[k]) / passExtent[k].width;
       params.fov.overlay = s.fov.overlay;
       params.nearRows = m->near.field.bands();
       if (history[k] != kNoHistory) {
@@ -1469,7 +1468,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     }
     n->lastZone = area ? zone : fovea::Zone{};
     n->nearHistory.epoch = m->near.epoch;
-    n->nearHistory.axis = axis;
+    n->nearHistory.axis = depthPass[k] ? axis : nearfield::Uniform;
     /* (0.4.1) the faces' tiles, in the first pass's field only */
     if (k == 0 && m->facesActive) {
       fovea::FaceHistory after;
@@ -1478,12 +1477,12 @@ uint32_t record(void *self, const ShvFrame *f) {
     } else {
       n->lastFaces = fovea::FaceHistory{};
     }
-    const bool previousContrast = nearActive && history[k] != kNoHistory && n->contrastHistory;
+    const bool previousContrast = depthPass[k] && history[k] != kNoHistory && n->contrastHistory;
     n->contrastHistory = contrast;
     const int bands = axis == nearfield::Vertical ? nearfield::kCols : nearfield::kRows;
     if (contrast) params.contrastLimit = nearfield::denseLimit(axis == nearfield::Vertical ? nearfield::kRows : nearfield::kCols,
                                                                axis == nearfield::Vertical ? uniform.height : uniform.width);
-    const size_t paramBytes = contrast ? sizeof params : nearActive ? offsetof(Params, contrastLimit) : offsetof(Params, remote) + sizeof(params.remote);
+    const size_t paramBytes = contrast ? sizeof params : depthPass[k] ? offsetof(Params, contrastLimit) : offsetof(Params, remote) + sizeof(params.remote);
     m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, paramBytes, &params);
     if (previousContrast) {
       // The CPU knows the base mask. The completed warp of the preceding submission is already on this queue.
@@ -1535,12 +1534,6 @@ uint32_t record(void *self, const ShvFrame *f) {
     m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->postPipeline);
     m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &n->sets[turn][2], 0, nullptr);
     m->vk.CmdDispatch(cb, (shape.extent.width + 7) / 8, (shape.extent.height + 7) / 8, 1);
-    /* (0.4.0) where the picture moves, for the next frames' centre when no head steers it: one small dispatch, read on the host */
-    if (k == 0 && m->fovActive && !nearActive && s.fov.follow != fovea::kMiddle && history[0] == kFlowHistory) {
-      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->saliencyPipeline);
-      m->vk.CmdDispatch(cb, (fovea::kCellsX + 7) / 8, (fovea::kCellsY + 7) / 8, 1);
-      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-    }
     n->turn = 1 - turn, n->lastFrame = f->frame, n->lastAt = t, n->lastCrop = crop.offset, n->lastRecord = rec;
     if (!run) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 2 + (uint32_t)k);
   }

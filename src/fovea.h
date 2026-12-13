@@ -72,12 +72,12 @@ inline double span(const Axis &ax, double r) {
 }
 
 /* what the user chose (the settings' `foveated*` lines) */
-enum Follow { kHead = 0, kMotion = 1, kMiddle = 2, kDepth = 3 };
-const char *const kFollowNames[] = {"head", "motion", "middle", "depth"};
+enum Follow { kHead, kMiddle, kDepth };
+const char *const kFollowNames[] = {"head", "middle", "depth"};
 
 struct Options {
-  bool on = false;
-  Follow follow = kMotion;   /* the game layer's default; the viewer starts with kDepth */
+  bool on = true;
+  Follow follow = kDepth;
   bool overlay = false;
   int size = 1;              /* 0 small · 1 medium · 2 large */
   float contour = 0.5f;      /* the contour's density: 0.25..0.9 */
@@ -86,7 +86,7 @@ struct Options {
   float distanceCm = 0.0f;   /* fixed distance; 0: the camera's, or 60 cm */
   /* for measuring only: the history starts again whenever the centre moves, as FoveatedDLSS5 does (viewer module) */
   bool resetOnMove = false;
-  bool faces = true;         /* (0.4.1) `foveated_faces`: a full-detail box on every face SpatialHub sees (see «faces» below); (0.5.11) on unless said otherwise */
+  static constexpr bool faces = true;
 
   bool depthSelective() const { return on && follow == kDepth; }
 };
@@ -98,16 +98,15 @@ inline bool parse(const std::string &k, const std::string &v, Options &o) {
     if (v == "depth") o.follow = kDepth;
     else if (v == "middle") o.follow = kMiddle;
     else if (v == "head") o.follow = kHead;
-    else o.follow = kMotion;
+    else o.follow = kDepth;
   } else if (k == "foveated_near") {
     // The host appends sections in priority order. Apply the prototype flag at its position in that stream.
     if (v == "1") o.follow = kDepth;
-    else if (v == "0" && o.follow == kDepth) o.follow = kMotion;
   } else if (k == "foveated_overlay") o.overlay = yes(v);
   else if (k == "foveated_size") o.size = v == "small" ? 0 : v == "large" ? 2 : 1;
   else if (k == "foveated_scale") o.scale = std::min(2.0f, std::max(0.5f, (float)std::atof(v.c_str())));
   else if (k == "foveated_reset_on_move") o.resetOnMove = yes(v);
-  else if (k == "foveated_faces") o.faces = yes(v);
+  else if (k == "foveated_faces") return true;  // Accepted in saved profiles.
   else if (k == "foveated_contour") o.contour = std::min(0.9f, std::max(0.25f, (float)std::atof(v.c_str())));
   else if (k == "foveated_panel_cm") {
     float w = 0, h = 0;
@@ -281,42 +280,10 @@ class HeadReader {
   double lookedAt_ = -10.0;
 };
 
-/* ---- where the picture moves (shaders/fov_saliency.comp): 32x18 cells, each its mean motion in parts of the picture ---- */
-constexpr int kCellsX = 32, kCellsY = 18;
-struct Cell {
-  float x, y, n, unused;
-};
-/* the point things move to against the camera's own motion (the cells' median), and how sure: 0 nothing moves on its own,
-   1 plenty does. `cells` may be a frame or two old and half written: it is only a hint */
-inline double movingPoint(const Cell *cells, double out[2]) {
-  float xs[kCellsX * kCellsY], ys[kCellsX * kCellsY];
-  int n = 0;
-  for (int i = 0; i < kCellsX * kCellsY; i++)
-    if (cells[i].n > 0.0f && std::isfinite(cells[i].x) && std::isfinite(cells[i].y)) xs[n] = cells[i].x, ys[n] = cells[i].y, n++;
-  if (n < kCellsX * kCellsY / 4) return 0.0;
-  std::nth_element(xs, xs + n / 2, xs + n), std::nth_element(ys, ys + n / 2, ys + n);
-  const double mx = xs[n / 2], my = ys[n / 2];
-  double sum = 0.0, sx = 0.0, sy = 0.0;
-  for (int j = 0; j < kCellsY; j++)
-    for (int i = 0; i < kCellsX; i++) {
-      const Cell &c = cells[j * kCellsX + i];
-      if (!(c.n > 0.0f) || !std::isfinite(c.x) || !std::isfinite(c.y)) continue;
-      /* what moves on its own, past a floor of about a pixel and a half a frame at 4K (the noise of the vectors) */
-      const double w = std::max(0.0, std::hypot((double)c.x - mx, (double)c.y - my) - 0.0004);
-      sum += w, sx += w * (i + 0.5) / kCellsX, sy += w * (j + 0.5) / kCellsY;
-    }
-  if (sum <= 0.0) return 0.0;
-  out[0] = sx / sum, out[1] = sy / sum;
-  /* sure when the moving part adds up to ten cells (a sixtieth of the picture) moving 1 % of it a frame */
-  return std::min(1.0, sum / 0.1);
-}
-
 /* ---- the centre, steered ---- */
 class Steer {
  public:
-  /* this frame's zones for a picture of this shape. Never null: without a head or motion, the middle. `cells`: where the
-     picture moves (null: not known) */
-  Zone update(const Options &o, uint32_t width, uint32_t height, const Cell *cells = nullptr) {
+  Zone update(const Options &o, uint32_t width, uint32_t height) {
     const double t = clockNow();
     const double dt = last_ > 0.0 ? std::min(0.1, std::max(0.0, t - last_)) : 0.0;
     last_ = t;
@@ -357,15 +324,7 @@ class Steer {
       tx = cx_, ty = cy_;   /* a head that was there a moment ago: held where it was for a second (a blink of the tracker) */
       kind = 0;
     } else {
-      /* no head (none asked for, or lost for a second): where the picture moves, smoothed over half a second, and the middle
-         when nothing moves on its own */
-      kind = 0;
-      double at[2] = {0.5, 0.5};
-      const double sure = o.follow != kMiddle && cells ? movingPoint(cells, at) : 0.0;
-      const double k = 1.0 - std::exp(-dt / 0.5);
-      mx_ += (0.5 + (at[0] - 0.5) * sure - mx_) * k, my_ += (0.5 + (at[1] - 0.5) * sure - my_) * k;
-      tx = mx_, ty = my_;
-      if (sure > 0.0) kind = 3;
+      kind = 0;  // Return smoothly to the center after losing the head.
     }
     tx = std::min(1.0, std::max(0.0, tx)), ty = std::min(1.0, std::max(0.0, ty));
     target[0] = tx, target[1] = ty;
@@ -399,7 +358,6 @@ class Steer {
     if (follow == kDepth) return "none";
     if (follow == kHead && kind == 1) return "position";
     if (follow == kHead && kind == 2) return "direction";
-    if (follow != kMiddle && kind == 3) return "motion";
     return "middle";
   }
   int kind = 0;            /* where this frame's centre came from: 0 the middle · 1 the head's place · 2 its direction · 3 motion */
@@ -410,7 +368,6 @@ class Steer {
 
  private:
   HeadReader reader_;
-  double mx_ = 0.5, my_ = 0.5;
   double cx_ = 0.5, cy_ = 0.5, last_ = -1.0, lostAt_ = -1.0, bucket_ = 0.0, awaySince_ = -1.0;
   double vx_ = 0.0, vy_ = 0.0, restX_ = 0.5, restY_ = 0.5;
   static constexpr double kFollow = 0.06;   /* the spring's time constant: 80 % of a step in 0.18 s */
