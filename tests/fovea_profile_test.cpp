@@ -29,6 +29,44 @@ std::string readFile(const std::string &path) {
   return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+#ifdef SHN_TEST_VIEWER
+// Supply completed depth probes in host memory. selectNear only inspects their pixels and metadata.
+static void checkDepthPasses() {
+  Module module;
+  std::array<uint8_t, nearfield::kBytes> red{};
+  for (int y = nearfield::kHeight / 3; y < 2 * nearfield::kHeight / 3; ++y)
+    for (int x = nearfield::kWidth / 3; x < nearfield::kWidth / 2; ++x)
+      red[y * nearfield::kWidth + x] = 240;
+  module.near.samples.mapped = red.data();
+  Shape shape{};
+  shape.extent = {1920, 1080};
+  shape.depthExtent = {518, 518};
+  ShvFrame frame{};
+  frame.depth.format = VK_FORMAT_R8_UNORM;
+  frame.depth.extent = shape.depthExtent;
+  frame.depth.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  Settings settings;
+  frame.content = SHV_CONTENT_GAME;
+  for (int count : {1, 2, 3}) {
+    settings.passes = count;
+    for (int bits = 0; bits < (1 << count); ++bits) {
+      for (int pass = 0; pass < count; ++pass) settings.later.area[pass] = (bits & (1 << pass)) != 0;
+      module.near.reset();
+      frame.frame = 1;
+      selectNear(&module, &frame, shape, shape.extent, settings, false);
+      module.near.sample.accept(red.data(), frame.frame++, now());
+      if (selectNear(&module, &frame, shape, shape.extent, settings, false))
+        throw std::runtime_error("A single unconfirmed depth probe compacted a pass");
+      module.near.sample.accept(red.data(), frame.frame++, now());
+      const bool compact = selectNear(&module, &frame, shape, shape.extent, settings, false);
+      if (compact != (bits != 0))
+        throw std::runtime_error("Wrong depth admission for passes=" + std::to_string(count) + " area bits=" + std::to_string(bits));
+    }
+  }
+  module.near.samples.mapped = nullptr;
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::fprintf(stderr, "Usage: %s STATE_DIR PROFILE.conf ...\n", argv[0]);
@@ -126,6 +164,9 @@ int main(int argc, char **argv) {
   }
 
 #ifdef SHN_TEST_VIEWER
+  const std::string faceShare = "/spatialhub-profile-faces-missing-" + std::to_string(getpid());
+  setenv("SPATIALHUB_FACESHARE", faceShare.c_str(), 1);
+  checkDepthPasses();
   check(enabled + contrastOn, "depth", true, true);
   const nearfield::History oldWarp{m.near.epoch, nearfield::Horizontal, {}};
   m.near.contrastReport.frame = 42;
