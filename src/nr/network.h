@@ -131,6 +131,7 @@ class Network {
    a model the user put in ~/.local/share/spatialhub/plugins/neural/models/<name>/ (with `manifest.json` and `model/`, as an
    extraction has them, and a `model.conf` that says how it was trained). Nothing is downloaded, and no name falls back to
    another model */
+std::string automaticModel();
 Where find(std::string *why, const std::string &model = std::string());
 
 /* (0.3.0) a model of the user's own may be used: its folder's `model.conf` (docs/MODELS.md) says it is for this network and

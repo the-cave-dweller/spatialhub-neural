@@ -1193,17 +1193,7 @@ void configure(void *self, const char *text) {
   /* the swap goes after every line, the panel's own line among them (it puts the edit on the right) */
   if (p->compareSwap) p->editRight = !p->editRight;
   if (p->cacheHigh <= p->cacheLow) p->cacheHigh = p->cacheLow + 0.01f;
-  /* (0.5.11) no `model` line: the Neural Re-Detailer where it is installed and fits this network (the factory model, whatever the user
-     extracted); else NVIDIA's own extraction when there is one, else `official` as before (the frames stay untouched and the log says
-     why). An `official` the settings name stays official, and any other name is taken as it is: no name falls back */
-  if (p->network && !modelGiven) {
-    if (nrnet::find(nullptr, "neural-re-detailer").model.empty()) {
-      /* not installed or not compatible: official stays (extracted or not) */
-    } else {
-      p->model = "neural-re-detailer";
-      if (modelBefore != p->model) p->log("model: no model line, the Neural Re-Detailer is the default model");
-    }
-  }
+  if (p->network && (!modelGiven || p->model == "auto")) p->model = nrnet::automaticModel();
   if (p->model != modelBefore || p->compareModel != compareBefore || p->modelOff.empty()) {
     /* (0.3.0) a model that is not installed, or not for this network, is said now and leaves the frames untouched: no name falls
        back to another model. Reading two manifests; the layer calls this only when the settings change */

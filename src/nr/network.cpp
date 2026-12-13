@@ -30,6 +30,7 @@
 namespace nrnet {
 
 namespace {
+std::string fileText(const std::string &path);
 double now() {
   timespec t{};
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -130,6 +131,29 @@ Where find(std::string *why, const std::string &model) {
     }
   }
   return w;
+}
+
+// An extraction may appear after the Re-Detailer has already been installed.
+std::string automaticModel() {
+  const Where official = find(nullptr, "official");
+  if (!official.model.empty()) {
+    try {
+      const auto manifest = json::parse(fileText(official.model + "/manifest.json"));
+      const auto &stages = manifest["stages"].array;
+      bool ready = !stages.empty();
+      for (const auto &stage : stages) {
+        const std::string name = stage["file"].str();
+        struct stat st{};
+        if (name.empty() || name.find('/') != std::string::npos || stage["packedByteLength"].integer() <= 0 ||
+            ::stat((official.model + "/model/" + name).c_str(), &st) || !S_ISREG(st.st_mode) ||
+            st.st_size != stage["packedByteLength"].integer()) { ready = false; break; }
+      }
+      if (ready) return "official";
+    } catch (const std::exception &) {
+      // An import in progress can have an incomplete manifest.
+    }
+  }
+  return "neural-re-detailer";
 }
 
 namespace {

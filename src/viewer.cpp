@@ -857,8 +857,7 @@ void configure(void *self, uint32_t content, const char *text) {
     }
   }
   if (s.cacheHigh <= s.cacheLow) s.cacheHigh = s.cacheLow + 0.01f;
-  /* (0.5.11) no `model` line: the Neural Re-Detailer where it is installed and fits; `official` named stays official */
-  if (!modelGiven && !nrnet::find(nullptr, "neural-re-detailer").model.empty()) s.model = "neural-re-detailer";
+  if (!modelGiven || s.model == "auto") s.model = nrnet::automaticModel();
   /* (0.5.6) the page's model: how it was trained, or why it cannot run. Read here, not at a frame */
   {
     std::string why;
