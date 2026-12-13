@@ -1,5 +1,5 @@
 /* Run tests/run_near_field_test.sh. Exercise the viewer shader's coordinate functions and its CPU selection. */
-#include "../src/near_field.h"
+#include "../src/near_contrast.h"
 
 #include <glm/glm.hpp>
 
@@ -18,6 +18,30 @@ struct {
 } p;
 #include "../shaders/nr_near.glsl"
 }  // namespace shader
+
+namespace edges {
+using namespace glm;
+constexpr ivec2 size{1280, 720}, cell{5, 9};
+enum Pattern { Flat, Ramp, Text, Chroma, DepthStep, Speck };
+Pattern pattern = Flat;
+uvec2 evidence[32];
+
+ivec2 local(vec2 uv) { return ivec2(uv * vec2(size)) - cell * 40; }
+vec3 contrastColor(vec2 uv) {
+  ivec2 xy = local(uv);
+  if (pattern == Ramp) return vec3(uv.x, uv.y, 0.5f);
+  if (pattern == Speck) return vec3(xy == ivec2(2, 3) ? 1.0f : 0.0f);
+  if (pattern == Chroma) return xy.x < 19 ? vec3(0.9f, 0, 0) : vec3(0, 0.9f * 0.2126f / 0.7152f, 0);
+  bool glyph = xy.y >= 6 && xy.y < 34 && xy.x >= 7 && xy.x < 33 &&
+               (xy.x < 10 || xy.x >= 29 || (xy.y >= 18 && xy.y < 21));
+  return vec3(pattern == Text && glyph ? 0.95f : 0.1f);
+}
+float contrastDepth(vec2 uv) {
+  if (pattern == Ramp) return 0.15f + 0.70f * uv.x;
+  return pattern == DepthStep && local(uv).x >= 19 ? 0.48f : 0.16f;
+}
+#include "../shaders/nr_contrast.glsl"
+}  // namespace edges
 
 namespace {
 using namespace nearfield;
@@ -83,6 +107,80 @@ void checkWarp(const Layout &field, const Layout &before, uint32_t width, uint32
   loadShader(before, before, width, height);
   for (int i = 0; i < int(previous.size()); ++i)
     check(glm::length(shader::nearToPicture(previous[i]) - source(i)) < 2e-6f, "history reprojects with its own warp");
+}
+
+void checkContrast() {
+  using edges::contrastBand;
+  const auto evidenceFor = [](edges::Pattern p) {
+    edges::pattern = p;
+    return edges::contrastEvidence(edges::cell, glm::vec2(edges::size));
+  };
+  for (auto quiet : {edges::Flat, edges::Ramp, edges::Speck})
+    check(evidenceFor(quiet) == glm::uvec2(0), "flat fields, smooth gradients and an isolated pixel add no cells");
+  for (auto color : {edges::Text, edges::Chroma}) {
+    auto hits = evidenceFor(color);
+    check(hits.x >= 2 && hits.y == 0, "high-contrast strokes and equal-luminance color edges with flat depth");
+  }
+  auto hits = evidenceFor(edges::DepthStep);
+  check(hits.y >= 2 && hits.x == 0, "spatial depth discontinuity with flat color");
+
+  for (const Axis axis : {Horizontal, Vertical}) {
+    const int cells = axis == Horizontal ? kCols : kRows, bands = axis == Horizontal ? kRows : kCols;
+    const uint32_t width = 1919, height = 1079, side = axis == Horizontal ? width : height;
+    Mask core;
+    core.row[7] = 7u << 6;
+    const double face[] = {0.8, 0.7, 0.03, 0.045};
+    protectBox(core, face);
+    Layout base = layout(core, width, height, axis), enhanced = base;
+    check(base.axis == axis, "both orientations of the base fixture fit");
+    ContrastFrame gpu{};
+    int added = 0;
+    for (int b = 0; b < bands; ++b) {
+      const uint32_t bits = base.bands().row[b];
+      for (auto &e : edges::evidence) e = {3, 4};
+      auto mask = contrastBand(bits, 0, cells, denseLimit(cells, side));
+      check((mask.x & bits) == bits && (bits & (mask.y | mask.z)) == 0, "near objects and faces have first priority");
+      const int extra = std::popcount(mask.x ^ bits);
+      check(extra <= cells / 8 && fits(std::popcount(mask.x), cells, side), "even a fully textured band stays within both budgets");
+      added += extra;
+      gpu.bands.row[b] = mask.x;
+      gpu.color.row[b] = mask.y;
+      gpu.depth.row[b] = mask.z;
+    }
+    (axis == Vertical ? enhanced.vertical : enhanced.horizontal) = gpu.bands;
+    checkWarp(enhanced, base, width, height);
+    loadShader(enhanced, base, width, height);
+    check(shader::nearDensity({0.8f, 0.7f}) == 1.0f, "an added contrast mask preserves the face density");
+    check(shader::nearDensity({7.5f / kCols, 7.5f / kRows}) == 1.0f, "near foreground retains full density with all cells competing");
+    const auto r = summarizeContrast(gpu, axis, 11);
+    int reported = 0;
+    for (int y = 0; y < kRows; ++y) {
+      uint32_t bits = r.addedRows.row[y];
+      reported += std::popcount(bits);
+      while (bits) {
+        const int x = std::countr_zero(bits);
+        check(shader::nearDensity({(x + 0.5f) / kCols, (y + 0.5f) / kRows}) > 0.99999f,
+              "each reported addition is fully dense at its source cell centre");
+        bits &= bits - 1;
+      }
+    }
+    check(r.frame == 11 && r.axis == axis && reported == added && r.added == added && added > 0, "completed-frame diagnostic mask counts each new cell once");
+    check(r.color == r.depth && r.color == r.candidates && r.candidates > r.added, "overlapping signals and budget rejections are counted separately");
+
+    for (uint32_t dimension : {65u, 80u, 97u, 277u, 1079u, 1920u, 3840u}) {
+      const int limit = denseLimit(cells, dimension);
+      const uint32_t full = (1u << limit) - 1u;
+      check(fits(limit, cells, dimension) && !fits(limit + 1, cells, dimension), "integer budget matches the rounded graph dimension");
+      check(contrastBand(full, 0, cells, limit).x == full, "a full band drops extra candidates and keeps the compact grid");
+    }
+  }
+  for (auto &e : edges::evidence) e = {0, 0};
+  edges::evidence[1] = {3, 0};
+  edges::evidence[2] = {3, 0};
+  edges::evidence[3] = {0, 8};
+  check(contrastBand(0, 1u << 2, 18, 2).x == ((1u << 2) | (1u << 3)), "strongest wins and a still-supported previous edge wins a close tie");
+  for (auto &e : edges::evidence) e = evidenceFor(edges::Flat);
+  check(contrastBand(0, ~0u, 18, 2).x == 0u, "a past edge cannot promote a cell in a flat current picture");
 }
 
 void run() {
@@ -165,5 +263,6 @@ void run() {
 
 int main() {
   run();
+  checkContrast();
   std::printf("Passed %d checks, %d forward/inverse pairs. Maximum UV round-trip error %.9g.\n", checks, pairs, maxError);
 }

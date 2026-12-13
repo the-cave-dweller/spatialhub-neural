@@ -65,7 +65,8 @@
 
 #include "compare.h"   /* (0.4.2) two models side by side */
 #include "fovea.h"                  /* (0.4.0) foveation steered by the head */
-#include "near_field.h"
+#include "near_contrast.h"
+#include "fov_contrast_viewer_spv.h"
 #include "passes.h"                 /* (0.4.7) where each pass runs while the area is on */
 #include "nr/network.h"
 #include "offload.h"   /* (0.5.0) the network on the other card */
@@ -140,7 +141,9 @@ struct Params {
   fovea::Params fov;                      /* (0.4.0) the foveation's warp, this frame's and the previous one's (src/fovea.h) */
   remote::Params remote;                  /* (0.5.0) the offload to the other card (src/remote.h) */
   nearfield::Mask nearRows, prevNearRows;
+  uint32_t contrastLimit;
 };
+static_assert(offsetof(Params, contrastLimit) == offsetof(Params, prevNearRows) + sizeof(nearfield::Mask));
 
 enum History { kNoHistory = 0, kFlowHistory = 1, kStillHistory = 2 };
 constexpr int kPasses = 3;   /* (0.3.1) the network at most this many times on one frame */
@@ -177,6 +180,7 @@ struct Settings {
   std::string compareModel, compareTraining, compareOff;
   bool compareSwap = false, compareCrop = true;   /* compareCrop: `compare_crop = 0` runs both on the whole grid (to measure) */
   fovea::Options fov{.follow = fovea::kDepth};
+  bool contrast = false;
   std::string aside;   /* the viewer's own line: why it stands aside; empty when it does not */
 };
 
@@ -209,11 +213,16 @@ struct NetSets {
   fovea::Zone lastZone;  /* (0.4.0) the warp the history was written with (off: none) */
   fovea::FaceHistory lastFaces;   /* (0.4.1) the faces' crops its tiles' history was written with */
   nearfield::History nearHistory;
+  bool contrastHistory = false;  // the final band mask is in this work's GPU ring at lastRecord
 };
 struct Work {
   Shape shape;
   Image in, out, motion, depth;
   Buffer params;
+  Buffer contrast;
+  VkDescriptorPool contrastPool = VK_NULL_HANDLE;
+  VkDescriptorSet contrastSet = VK_NULL_HANDLE;
+  bool contrastTried = false;
   std::vector<NetSets> netSets;
   uint64_t usedTick = 0;
   double usedAt = 0.0;
@@ -238,6 +247,8 @@ struct NearMode {
   fovea::FaceReader reader;
   fovea::Faces faces, previousFaces;
   const char *status = "off";
+  const char *contrastStatus = "waiting-depth";
+  nearfield::ContrastReport contrastReport;
 
   void reset() {
     ++epoch;
@@ -248,6 +259,8 @@ struct NearMode {
     applied = nearfield::Uniform;
     faces = previousFaces = {};
     status = "waiting-depth";
+    contrastStatus = "waiting-depth";
+    contrastReport = {};
     since = now();
   }
 };
@@ -303,6 +316,8 @@ struct Module {
     int passes = 1;
     double at = 0.0;   /* (0.5.6) when it was recorded */
     uint64_t nearEpoch = 0, sourceFrame = 0;
+    const nearfield::ContrastFrame *contrast = nullptr;
+    nearfield::Axis contrastAxis = nearfield::Uniform;
   } slots[kSlots];
   Buffer marks;        /* (0.5.6) per slot, the number of the last record of it the card has run (host-visible) */
   double lateWorst = 0.0, lateLast = 0.0;   /* (0.5.6) the longest a record waited to have run, since the start and in the last status */
@@ -313,6 +328,7 @@ struct Module {
   /* (0.4.0) foveation: the centre steered by the head, and what the last frame ran */
   fovea::Steer steer;
   NearMode near;
+  VkPipeline contrastPipeline = VK_NULL_HANDLE;
   fovea::Zone fovZone;
   cmp::Sides sides;                    /* (0.4.2) the compare's crops as the line goes, and the last frame's widths */
   uint32_t compareWidths[2] = {0, 0};
@@ -388,6 +404,8 @@ void freeBuffer(Module *m, Buffer *b) {
   *b = Buffer{};
 }
 void freeWork(Module *m, Work *w) {
+  if (w->contrastPool) m->vk.DestroyDescriptorPool(m->dev, w->contrastPool, nullptr);
+  freeBuffer(m, &w->contrast);
   for (NetSets &n : w->netSets) {
     if (n.pool) m->vk.DestroyDescriptorPool(m->dev, n.pool, nullptr);
     freeImage(m, &n.history[0]), freeImage(m, &n.history[1]);
@@ -738,6 +756,7 @@ void destroyModule(Module *m) {
   if (m->queries) m->vk.DestroyQueryPool(m->dev, m->queries, nullptr);
   freeImage(m, &m->near.probe);
   freeBuffer(m, &m->near.samples);
+  if (m->contrastPipeline) m->vk.DestroyPipeline(m->dev, m->contrastPipeline, nullptr);
   freeBuffer(m, &m->counters), freeBuffer(m, &m->countersHost), freeBuffer(m, &m->saliency), freeBuffer(m, &m->marks);
   for (VkPipeline pipeline : {m->prePipeline, m->blendPipeline, m->postPipeline, m->cachePipeline, m->blendCachePipeline, m->saliencyPipeline})
     if (pipeline) m->vk.DestroyPipeline(m->dev, pipeline, nullptr);
@@ -824,6 +843,7 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "compare_swap") s.compareSwap = yes(v);
     else if (k == "compare_crop") s.compareCrop = yes(v);
     else if (cmp::oldLookKey(k)) {}   /* (0.5.9) 0.4.2's look on the other side: both sides wear the page's now (compare.h) */
+    else if (k == "foveated_contrast") s.contrast = v == "1";
     else if (fovea::parse(k, v, s.fov)) {}
     else if (passes::parse(k, v, s.later)) {}
     else if (k == "aside") s.aside = v;
@@ -941,6 +961,35 @@ uint64_t doneThrough(const Module *m) {
   return lo;
 }
 
+// These resources are created only for an opted-in, running compact grid. Keep its descriptors immutable in flight.
+bool prepareContrast(Module *m, Work *w) {
+  if (w->contrastTried) return w->contrastSet != VK_NULL_HANDLE;
+  w->contrastTried = true;
+  if (!m->contrastPipeline) m->contrastPipeline = makePipeline(m, kFovContrastViewerSpv, sizeof kFovContrastViewerSpv);
+  if (!m->contrastPipeline || !makeBuffer(m, &w->contrast, kSlots * sizeof(nearfield::ContrastFrame),
+                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) return false;
+  const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = 1, pi.poolSizeCount = 4, pi.pPoolSizes = sizes;
+  if (m->vk.CreateDescriptorPool(m->dev, &pi, nullptr, &w->contrastPool) != VK_SUCCESS) return false;
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = w->contrastPool, ai.descriptorSetCount = 1, ai.pSetLayouts = &m->setLayout;
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  if (m->vk.AllocateDescriptorSets(m->dev, &ai, &set) != VK_SUCCESS) return false;
+  const VkDescriptorImageInfo color{m->sampler, w->in.view, VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorImageInfo depth{m->linearSampler, w->depth.view, VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorBufferInfo params{w->params.buffer, 0, sizeof(Params)}, output{w->contrast.buffer, 0, VK_WHOLE_SIZE};
+  const VkWriteDescriptorSet writes[] = {
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &color},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &params},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &output}};
+  m->vk.UpdateDescriptorSets(m->dev, 4, writes, 0, nullptr);
+  w->contrastSet = set;
+  return true;
+}
+
 bool prepareNearProbe(Module *m) {
   NearMode &n = m->near;
   if (n.samples.mapped) return true;
@@ -978,6 +1027,7 @@ void protectNearFaces(NearMode &n, nearfield::Mask &cells, double t) {
 
 bool selectNear(Module *m, const ShvFrame *f, const Shape &shape, VkExtent2D uniform, const Settings &s, bool comparing) {
   NearMode &n = m->near;
+  n.contrastStatus = "base-uniform";
   const double t = now();
   n.field = {};
   const VkFormat format = f->depth.format;
@@ -1240,6 +1290,8 @@ uint32_t record(void *self, const ShvFrame *f) {
   caching = caching && m->cachePipeline && m->blendCachePipeline && m->counters.buffer;
   Work *w = workFor(m, shape);
   if (!w) return SHV_RECORD_NOTHING;
+  const bool contrast = nearActive && s.contrast && prepareContrast(m, w);
+  if (s.contrast && nearActive) m->near.contrastStatus = contrast ? "on" : "unavailable";
   /* every pass's sets made first, then found: making one may move the others (a vector) */
   NetSets *sets[kPasses] = {};
   bool againstAll = comparing;
@@ -1423,8 +1475,19 @@ uint32_t record(void *self, const ShvFrame *f) {
     } else {
       n->lastFaces = fovea::FaceHistory{};
     }
-    const size_t paramBytes = nearActive ? sizeof params : offsetof(Params, remote) + sizeof(params.remote);
+    const bool previousContrast = nearActive && history[k] != kNoHistory && n->contrastHistory;
+    n->contrastHistory = contrast;
+    const int bands = axis == nearfield::Vertical ? nearfield::kCols : nearfield::kRows;
+    if (contrast) params.contrastLimit = nearfield::denseLimit(axis == nearfield::Vertical ? nearfield::kRows : nearfield::kCols,
+                                                               axis == nearfield::Vertical ? uniform.height : uniform.width);
+    const size_t paramBytes = contrast ? sizeof params : nearActive ? offsetof(Params, contrastLimit) : offsetof(Params, remote) + sizeof(params.remote);
     m->vk.CmdUpdateBuffer(cb, w->params.buffer, 0, paramBytes, &params);
+    if (previousContrast) {
+      // The CPU knows the base mask. The completed warp of the preceding submission is already on this queue.
+      sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCopy, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+      const VkBufferCopy prev{(n->lastRecord % kSlots) * sizeof(nearfield::ContrastFrame), offsetof(Params, prevNearRows), bands * sizeof(uint32_t)};
+      m->vk.CmdCopyBuffer(cb, w->contrast.buffer, w->params.buffer, 1, &prev);
+    }
     const uint32_t turn = n->turn;
     if (n->fresh) {
       fresh(m, cb, n->history[0].image), fresh(m, cb, n->history[1].image);
@@ -1432,6 +1495,18 @@ uint32_t record(void *self, const ShvFrame *f) {
       n->fresh = false;
     }
     sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, kReadWrite | VK_ACCESS_UNIFORM_READ_BIT);
+    if (contrast) {
+      m->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->contrastPipeline);
+      m->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0, 1, &w->contrastSet, 0, nullptr);
+      m->vk.CmdDispatch(cb, bands, 1, 1);
+      sync(m, cb, kCompute, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT, kCopy | VK_PIPELINE_STAGE_HOST_BIT,
+           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+      const VkBufferCopy current{slot * sizeof(nearfield::ContrastFrame), offsetof(Params, nearRows), bands * sizeof(uint32_t)};
+      m->vk.CmdCopyBuffer(cb, w->contrast.buffer, w->params.buffer, 1, &current);
+      sync(m, cb, kCopy, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_UNIFORM_READ_BIT);
+      m->slots[slot].contrast = static_cast<const nearfield::ContrastFrame *>(w->contrast.mapped) + slot;
+      m->slots[slot].contrastAxis = axis;
+    }
     if (k == 0 && !run) m->vk.CmdWriteTimestamp(cb, kDone, m->queries, slot * kStamps + 1);
     if (carry) {
       /* the last answer's edit, carried along the flow to this frame: the next frame's history too */
@@ -1548,6 +1623,16 @@ void writeStatus(Module *m, bool closing) {
           m->steer.sourceName(s.fov.follow),
           nearRequested ? 0L : m->steer.moves, m->fovHistoryKept, m->fovFresh);
   fprintf(out, "foveated_near = %s\n", nearRequested ? m->near.status : "off");
+  fprintf(out, "foveated_contrast = %s\n", nearRequested && s.contrast ? m->near.contrastStatus : "off");
+  if (nearRequested && s.contrast) {
+    const auto &r = m->near.contrastReport;
+    fprintf(out, "contrast_frame = %llu\ncontrast_axis = %s\ncontrast_candidates = %d\ncontrast_added = %d\ncontrast_limited = %d\n"
+                 "contrast_color_candidates = %d\ncontrast_depth_candidates = %d\n",
+            (unsigned long long)r.frame, nearfield::name(r.axis), r.candidates, r.added, r.candidates - r.added, r.color, r.depth);
+    fputs("contrast_added_rows =", out);
+    for (int y = 0; y < nearfield::kRows; ++y) fprintf(out, " %08x", r.addedRows.row[y]);
+    fputc('\n', out);
+  }
   if (nearRequested) {
     const NearMode &n = m->near;
     const bool applied = m->fovActive && std::strcmp(n.status, "on") == 0;
@@ -1591,6 +1676,8 @@ void tick(void *self, uint64_t presented) {
       if (s.nearEpoch == m->near.epoch && m->near.probing) {
         const auto *red = static_cast<const uint8_t *>(m->near.samples.mapped) + i * nearfield::kBytes;
         m->near.sample.accept(red, s.sourceFrame, s.at);
+        if (s.contrast && s.sourceFrame > m->near.contrastReport.frame)
+          m->near.contrastReport = nearfield::summarizeContrast(*s.contrast, s.contrastAxis, s.sourceFrame);
       }
       m->lateLast = std::max(m->lateLast, t - s.at), m->lateWorst = std::max(m->lateWorst, t - s.at);
       /* (0.3.1) the whole record · every pass from the first's start to the last's end (the stamps of passes that did not

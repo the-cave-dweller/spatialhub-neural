@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
   const std::string nearOn = "foveated_near = 1\n", nearOff = "foveated_near = 0\n";
   const auto follow = [](const std::string &mode) { return "foveated_follow = " + mode + "\n"; };
   int cases = 0;
-  const auto check = [&](const std::string &lines, const std::string &choice, bool on = true, bool faces = true) {
+  const auto check = [&](const std::string &lines, const std::string &choice, bool on = true, bool faces = true, bool contrast = false) {
     const fovea::Options &opt = configureProfile(m, lines);
     const std::string effective = !viewer && choice == "depth" ? "motion" : choice;
     const auto require = [&](bool ok, const std::string &expected) {
@@ -66,9 +66,13 @@ int main(int argc, char **argv) {
       if (!on) field("foveated", "off");
 #ifdef SHN_TEST_VIEWER
       const Settings &settings = m.settings[m.content];
+      require(settings.contrast == contrast, "the viewer contrast switch to match the profile");
       const bool awaitingDepth = on && effective == "depth" && settings.enabled && settings.aside.empty();
       field("foveated_near", awaitingDepth ? "waiting-depth" : "off");
+      field("foveated_contrast", awaitingDepth && contrast ? "waiting-depth" : "off");
       if (awaitingDepth) field("foveated", "waiting");
+#else
+      if (contrast) require(status.find("\nfoveated_contrast = ") == std::string::npos, "the game layer to ignore the contrast switch");
 #endif
     }
     ++cases;
@@ -87,6 +91,13 @@ int main(int argc, char **argv) {
   check(enabled + nearOn + "foveated = 0\n", "depth", false);
   check(enabled + "enabled = 0\n", "depth");
   check(enabled + "foveated_faces = 0\n", "depth", true, false);
+  const std::string contrastOn = "foveated_contrast = 1\n", contrastOff = "foveated_contrast = 0\n";
+  check(contrastOn, "depth", false, true, true);
+  check(enabled + contrastOn, "depth", true, true, true);
+  check(enabled + contrastOn + contrastOff, "depth");
+  check(enabled + contrastOff + contrastOn + "foveated_faces = 0\n", "depth", true, false, true);
+  check(enabled + contrastOn + follow("motion"), "motion", true, true, true);
+  check(enabled + contrastOn + "enabled = 0\n", "depth", true, true, true);
   check(enabled + "foveated_follow = head   # old profile\r\n", "head");
   check(enabled + follow("unknown"), "motion");
 
@@ -104,6 +115,12 @@ int main(int argc, char **argv) {
   }
 
 #ifdef SHN_TEST_VIEWER
+  check(enabled + contrastOn, "depth", true, true, true);
+  const nearfield::History oldWarp{m.near.epoch, nearfield::Horizontal, {}};
+  m.near.contrastReport.frame = 42;
+  check(enabled + contrastOff, "depth");
+  if (oldWarp.matches(m.near.epoch, nearfield::Horizontal) || m.near.contrastReport.frame != 0)
+    throw std::runtime_error("Disabling contrast retained a GPU mask or a diagnostic from the previous epoch");
   // Reload a page while its previous compact grid was in use.
   m.near.status = "on";
   m.fovActive = true;

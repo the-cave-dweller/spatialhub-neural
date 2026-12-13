@@ -2,6 +2,15 @@
 
 [Back to the README](../README.md) · the design and every measurement: [DESIGN.md](DESIGN.md)
 
+## 0.5.21 — Optional contrast experiment in the viewer
+
+An enabled depth-foveated profile can protect additional high-contrast color and depth edges with
+`foveated_contrast = 1`. The base grid reserves near objects, faces and the background sampling floor first.
+The viewer reports the candidates and additions per completed frame. In the Cyberpunk comparison, distant detail
+looked closer to uniform inference, foreground quality declined and enabling contrast cost frame rate. The option
+defaults to off and applies only to the viewer.
+[Configuration and counters](FEATURES.md#optional-contrast-experiment-0521)
+
 ## 0.5.19 — Depth-selective foveation in the viewer
 
 - Enabling foveation in the viewer now selects depth by default. Near surfaces and detected faces keep full

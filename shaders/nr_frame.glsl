@@ -98,6 +98,9 @@ layout(set = 0, binding = 2, std140) uniform Params {
 #ifdef SHN_VIEWER
   uvec4 nearRows[8];
   uvec4 prevNearRows[8];
+#ifdef SHN_CONTRAST
+  uint contrastLimit;
+#endif
 #endif
 } p;
 layout(set = 0, binding = 4) uniform sampler2D uMotion;         /* the game's motion vectors, at the colour's size (nearest) */

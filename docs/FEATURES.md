@@ -147,3 +147,33 @@ budgets were exceeded. With the overlay enabled, green marks full density and ye
 Run `tests/run_near_field_test.sh` with a C++20 compiler and GLM headers to check selection, coverage and the
 shader's forward, inverse and history coordinates on the CPU. With a CMake test build, `tests/run_fovea_profile_test.sh BUILD`
 checks the profiles and reported modes of both modules without opening a graphics device.
+
+##### Optional contrast experiment (0.5.21)
+
+Set `foveated_contrast = 1` in an enabled depth-foveated viewer section. Use `0` for the control with the same
+model, scene and settings. The default is 0. The game layer ignores this key.
+
+Once the base depth grid fits, one compute pass reads the captured color and left-eye depth supplied for the
+current frame, before the neural pass. It samples an 8 × 6 lattice per unprotected cell. At least two probes must
+find a sharp local RGB difference (0.24 in display code) or a spatial depth step (0.10 in normalized nearness).
+These cues can pick out text strokes, colored edges and depth boundaries. Thin strokes between probes can be missed,
+and high-contrast texture can also qualify. Source depth can have its own capture lag.
+
+Near objects and fresh faces reserve their cells first. Contrast can then add up to four cells per horizontal
+band or two per vertical band, only while the remaining background keeps at least 20% of its configured density.
+The base grid determines the axis and graph. The warp tapers between adjacent bands. Each frame uses its own
+combined mask for sampling and the preceding mask for valid history, including edit-cache reprojection.
+
+The viewer reports `foveated_contrast = on` when recording the pass. `base-uniform` and `waiting-depth` refer to
+the base depth selection. `unavailable` means the optional resources could not be created and base sampling continues.
+Counts come from the most recent completed contrast frame, identified by `contrast_frame` (0 until the first) and
+`contrast_axis`. `contrast_candidates` counts unique cells outside the base mask, `contrast_added` counts those
+admitted, and `contrast_limited` counts the rest. The color and depth candidate counts can overlap.
+`contrast_added_rows` contains 18 hexadecimal row masks in picture coordinates. With `foveated_overlay = 1` the
+tint shows the combined density. The command buffer applies the result directly and the CPU polls the existing
+completion marks for diagnostics.
+
+In the reported Cyberpunk 2077 sequence, a distant face and distant texture looked closer to uniform inference
+with contrast enabled, while the foreground looked worse. The added cells redistribute a fixed sample budget.
+The A/B measured 113–114 FPS with roughly 62–64 additional cells and 116.5–129.9 FPS with the option off.
+Unedited frames appeared in both arms and varied between runs. These observations apply to that sequence.

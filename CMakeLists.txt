@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spatialhub_neural VERSION 0.5.19 LANGUAGES CXX)
+project(spatialhub_neural VERSION 0.5.21 LANGUAGES CXX)
 
 # SpatialHub Neural: the plugin's two modules. `layer.so`, which SpatialHub's Vulkan layer loads inside a game
 # (include/spatialhub/neural_plugin.h), and `viewer.so`, which SpatialHub's viewer loads for the desktop, videos and any
@@ -60,6 +60,8 @@ shn_viewer_shader(nr_post_viewer shaders/nr_post.comp kNrPostViewerSpv)
 shn_viewer_shader(nr_cache_viewer shaders/nr_cache.comp kNrCacheViewerSpv)
 shn_viewer_shader(nr_blend_cache_viewer shaders/nr_blend.comp kNrBlendCacheViewerSpv -DSHN_CACHE=1)
 shn_viewer_shader(fov_saliency_viewer shaders/fov_saliency.comp kFovSaliencyViewerSpv)
+shn_viewer_shader(fov_contrast_viewer shaders/fov_contrast.comp kFovContrastViewerSpv)
+add_custom_command(OUTPUT ${GEN}/fov_contrast_viewer_spv.h APPEND DEPENDS ${CMAKE_SOURCE_DIR}/shaders/nr_contrast.glsl)
 shn_viewer_shader(nr_send_viewer shaders/nr_send.comp kNrSendViewerSpv)
 shn_viewer_shader(nr_cache_offload_viewer shaders/nr_cache.comp kNrCacheOffloadViewerSpv -DSHN_OFFLOAD=1)
 shn_viewer_shader(nr_pre_remote_viewer shaders/nr_pre.comp kNrPreRemoteViewerSpv -DSHN_REMOTE=1)
@@ -93,7 +95,7 @@ set_property(TARGET spatialhub_neural APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURC
 # both), with src/viewer.cpp in place of src/plugin.cpp. Its own copy of everything: the two modules never share a process.
 add_library(spatialhub_neural_viewer SHARED src/viewer.cpp src/remote.cpp src/nr/nr_host.cpp src/nr/network.cpp ${NR_SOURCES}
             ${GEN}/nr_pre_viewer_spv.h ${GEN}/nr_blend_viewer_spv.h ${GEN}/nr_post_viewer_spv.h
-            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h ${GEN}/fov_saliency_viewer_spv.h
+            ${GEN}/nr_cache_viewer_spv.h ${GEN}/nr_blend_cache_viewer_spv.h ${GEN}/fov_saliency_viewer_spv.h ${GEN}/fov_contrast_viewer_spv.h
             ${GEN}/nr_send_viewer_spv.h ${GEN}/nr_cache_offload_viewer_spv.h ${GEN}/nr_pre_remote_viewer_spv.h
             ${GEN}/nr_blend_remote_viewer_spv.h ${GEN}/nr_choose_viewer_spv.h ${GEN}/nr_fetch_viewer_spv.h)
 target_include_directories(spatialhub_neural_viewer PRIVATE src/nr src include ${NR}/src ${GEN} ${Vulkan_INCLUDE_DIRS})

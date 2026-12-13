@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 32) in;
+#define SHN_CONTRAST 1
+#include "nr_frame.glsl"
+
+struct ContrastFrame {
+  uint bands[32];
+  uint color[32];
+  uint depth[32];
+};
+layout(std430, set = 0, binding = 13) writeonly buffer Contrast { ContrastFrame result[]; };
+shared uvec2 evidence[32];
+
+vec3 contrastColor(vec2 uv) { return proxyOf(finiteNonnegative3(textureLod(uColor, uv, 0).rgb)); }
+float contrastDepth(vec2 uv) { return textureLod(uDepth, uv, 0).r; }
+#include "nr_contrast.glsl"
+
+void main() {
+  int band = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationIndex);
+  bool vertical = p.fovOn == 3u;
+  int cells = vertical ? 18 : 32;
+  uint base = p.nearRows[band / 4][band % 4];
+  evidence[i] = uvec2(0u);
+  if (i < cells && (base & (1u << i)) == 0u)
+    evidence[i] = contrastEvidence(vertical ? ivec2(band, i) : ivec2(i, band), vec2(p.size));
+  barrier();
+  if (i == 0) {
+    uint previous = p.fovPrevOn == p.fovOn ? p.prevNearRows[band / 4][band % 4] : 0u;
+    uvec3 masks = contrastBand(base, previous, cells, int(p.contrastLimit));
+    result[p.cacheSlot].bands[band] = masks.x;
+    result[p.cacheSlot].color[band] = masks.y;
+    result[p.cacheSlot].depth[band] = masks.z;
+  }
+}
