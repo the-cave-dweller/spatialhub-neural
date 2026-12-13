@@ -280,6 +280,7 @@ struct Plugin {
   double droppedLast = 0.0;     /* the part of the picture the last cache pass dropped */
   /* the network again on its own answer, up to three times, each pass at a size and a strength of its own (0: the first's) */
   int passes = 1;
+  float passFeedback = 1.0f;
   float passScale[kPasses] = {0, 0, 0}, passIntensity[kPasses] = {1, 1, 1};
   /* a later pass may have a look of its own (passN_preset, passN_style, passN_local_tone…); what it does not say is the
      first pass's. kAsFirst: not said */
@@ -1089,6 +1090,7 @@ void configure(void *self, const char *text) {
   p->modelInterval = 1, p->cacheLow = 0.03f, p->cacheHigh = 0.10f, p->cacheDropLimit = 0.20f;
   p->forceRun = true;   /* whatever changed, the next frame is the network's own */
   p->passes = 1;
+  p->passFeedback = 1.0f;
   for (int k = 0; k < kPasses; k++) {
     p->passScale[k] = 0.0f, p->passIntensity[k] = 1.0f, p->passStyle[k] = -1;
     p->passBase[k] = p->passTone[k] = p->passStructure[k] = p->passSkin[k] = Plugin::kAsFirst;
@@ -1179,7 +1181,8 @@ void configure(void *self, const char *text) {
       else if (what == "local_tone") p->passTone[n] = number(v, 0.0f, 4.0f);
       else if (what == "local_structure") p->passStructure[n] = number(v, 0.0f, 4.0f);
       else if (what == "skin_structure") p->passSkin[n] = number(v, -1.0f, 4.0f);
-    } else if (k == "pass2_scale") p->passScale[1] = number(v, 0.0f, 1.0f);
+    } else if (k == "pass_feedback") p->passFeedback = number(v, 0.0f, 1.0f);
+    else if (k == "pass2_scale") p->passScale[1] = number(v, 0.0f, 1.0f);
     else if (k == "pass3_scale") p->passScale[2] = number(v, 0.0f, 1.0f);
     else if (k == "pass2_intensity") p->passIntensity[1] = number(v, 0.0f, 4.0f);
     else if (k == "pass3_intensity") p->passIntensity[2] = number(v, 0.0f, 4.0f);
@@ -2070,6 +2073,7 @@ uint32_t record(void *self, const ShnFrame *f) {
            first frame, and the same noise each time keeps what the network invents still */
         params.seed = (p->history && (s.hasMotion || guidedStill)) || p->movingNoise ? (uint32_t)(hold * kPasses + (uint64_t)k) : (uint32_t)k;
         const auto own = [&](float mine, float first) { return k > 0 && mine != Plugin::kAsFirst ? mine : first; };
+        params.remote.retainPassInput = k + 1 < passes ? 1.0f - p->passFeedback : 0.0f;
         params.intensity = own(p->passBase[k], p->intensity) * (k > 0 ? p->passIntensity[k] : 1.0f);
         params.localTone = own(p->passTone[k], p->localTone), params.localStructure = own(p->passStructure[k], p->localStructure);
         params.skinStructure = own(p->passSkin[k], p->skinStructure);

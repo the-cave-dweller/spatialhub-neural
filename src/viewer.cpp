@@ -167,6 +167,7 @@ struct Settings {
      (0: the first's) and a strength multiplier; its own look where it says one (passN_preset, passN_style, passN_local_tone…),
      else the first pass's. kAsFirst: not said */
   int passes = 1;
+  float passFeedback = 1.0f;
   float passScale[kPasses] = {0, 0, 0}, passIntensity[kPasses] = {1, 1, 1};
   static constexpr float kAsFirst = -100.0f;
   float passBase[kPasses] = {kAsFirst, kAsFirst, kAsFirst}, passTone[kPasses] = {kAsFirst, kAsFirst, kAsFirst},
@@ -849,6 +850,7 @@ void configure(void *self, uint32_t content, const char *text) {
     else if (k == "aside") s.aside = v;
     /* (0.3.1) the passes, with the layer module's keys, ranges and meaning (plugin.cpp) */
     else if (k == "passes") s.passes = std::max(1, std::min(kPasses, std::atoi(v.c_str())));
+    else if (k == "pass_feedback") s.passFeedback = number(v, 0.0f, 1.0f);
     else if (k == "pass2_scale") s.passScale[1] = number(v, 0.0f, 1.0f);
     else if (k == "pass3_scale") s.passScale[2] = number(v, 0.0f, 1.0f);
     else if (k == "pass2_intensity") s.passIntensity[1] = number(v, 0.0f, 4.0f);
@@ -1431,6 +1433,7 @@ uint32_t record(void *self, const ShvFrame *f) {
     params.seed = history[k] != kNoHistory || s.movingNoise ? (uint32_t)rec + 0x9E3779B9u * (uint32_t)k : (uint32_t)k;
     /* the first pass's look, or a later one's own where it says one; a later pass's intensity times its multiplier */
     const auto own = [&](float mine, float first) { return k > 0 && mine != Settings::kAsFirst ? mine : first; };
+    params.remote.retainPassInput = k + 1 < passes ? 1.0f - s.passFeedback : 0.0f;
     params.intensity = own(s.passBase[k], s.intensity) * (k > 0 ? s.passIntensity[k] : 1.0f);
     params.localTone = own(s.passTone[k], s.localTone), params.localStructure = own(s.passStructure[k], s.localStructure);
     params.skinStructure = own(s.passSkin[k], s.skinStructure);

@@ -252,6 +252,12 @@ float guidedGain(vec2 here) {
 }
 #endif
 
+vec3 passOutput(vec3 processed, vec3 inputColor) {
+  if (p.retainPassInput >= 1.0) return inputColor;
+  if (p.retainPassInput <= 0.0) return processed;
+  return mix(processed, inputColor, p.retainPassInput);
+}
+
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(xy, p.size))) return;
@@ -282,7 +288,7 @@ void main() {
   if (p.displayReferred > 0.5) white = 1.0;
 #endif
   if (keep <= 0.0) {
-    imageStore(uOut, xy, p.fovOverlay != 0u ? vec4(fovTint(here, raw.rgb, white), raw.a) : raw);
+    imageStore(uOut, xy, p.fovOverlay != 0u ? vec4(passOutput(fovTint(here, raw.rgb, white), raw.rgb), raw.a) : raw);
     return;
   }
   vec3 scene = finiteNonnegative3(raw.rgb);
@@ -290,7 +296,7 @@ void main() {
   if ((p.guided & 2u) != 0u) {
     vec3 lit = scene * mix(1.0, guidedGain(here), keep);
     if (p.fovOverlay != 0u && p.fovOn != 0u) lit = fovTint(here, lit, white);
-    imageStore(uOut, xy, vec4(lit, raw.a));
+    imageStore(uOut, xy, vec4(passOutput(lit, raw.rgb), raw.a));
     return;
   }
 #endif
@@ -323,7 +329,7 @@ void main() {
   if (p.displayReferred > 0.5) {
     vec3 shown = keep < 1.0 ? mix(raw.rgb, published, keep) : published;
     if (p.fovOverlay != 0u && p.fovOn != 0u) shown = fovTint(here, shown, 1.0);
-    imageStore(uOut, xy, vec4(shown, 1.0));
+    imageStore(uOut, xy, vec4(passOutput(shown, raw.rgb), 1.0));
     return;
   }
 #endif
@@ -337,5 +343,5 @@ void main() {
   vec3 result = max((luminanceOnly + (upgraded - luminanceOnly) * p.colorStrength) * paper, vec3(0.0));
   if (keep < 1.0) result = mix(raw.rgb, result, keep);
   if (p.fovOverlay != 0u && p.fovOn != 0u) result = fovTint(here, result, white);
-  imageStore(uOut, xy, vec4(result, raw.a));
+  imageStore(uOut, xy, vec4(passOutput(result, raw.rgb), raw.a));
 }

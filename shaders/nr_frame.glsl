@@ -94,7 +94,7 @@ layout(set = 0, binding = 2, std140) uniform Params {
   uint remoteProxyStride;
   uint guided;       /* (0.5.11) Ray Reconstruction's input: 1 the history stays where the pixel is (no game vectors), 2 the edit
                         goes on as a smooth gain (nr_blend.comp, nr_post.comp) */
-  uint remotePad1;
+  float retainPassInput;
 #ifdef SHN_VIEWER
   uvec4 nearRows[8];
   uvec4 prevNearRows[8];

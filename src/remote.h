@@ -71,7 +71,8 @@ struct Params {
   uint32_t resultHeads = 0, proxyStride = 0;
   /* (0.5.11) not the offload's: Ray Reconstruction's input in this hold (plugin.cpp, kGuided*; shaders/nr_frame.glsl). Here
      because these words were free at the end of the block both modules share */
-  uint32_t guided = 0, pad1 = 0;
+  uint32_t guided = 0;
+  float retainPassInput = 0.0f;   /* shared shader parameter for an intermediate pass */
 };
 inline Params paramsFor(const Layout &l, uint32_t seq, uint32_t lag) {
   Params p;
