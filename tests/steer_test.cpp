@@ -87,8 +87,11 @@ int main() {
   for (int k = 0; k < 240; k++) {
     w.put(15.0, 0.0, false);
     std::this_thread::sleep_for(std::chrono::microseconds(16667));
-    steer.update(o, 3840, 2160);
+    z = steer.update(o, 3840, 2160);
   }
+  check(steer.kind == 0 && std::string(steer.sourceName(o.follow)) == "middle" &&
+        std::fabs(z.x.c - 0.5) < 0.005 && std::fabs(z.y.c - 0.5) < 0.005,
+        "after losing the face the area returns to the middle");
   for (int k = 0; k < 120; k++) frame(15.0, 0.0);
   check(steer.distanceSteps == steps, "a head lost for four seconds and found again builds no new grid (new steps)", (double)(steer.distanceSteps - steps));
   check(std::fabs(steer.centred.x.b - width) < 1e-6, "the grid's zones keep their size through the loss");

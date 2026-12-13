@@ -41,16 +41,17 @@ int main(int argc, char **argv) {
   const std::string nearOn = "foveated_near = 1\n", nearOff = "foveated_near = 0\n";
   const auto follow = [](const std::string &mode) { return "foveated_follow = " + mode + "\n"; };
   int cases = 0;
-  const auto check = [&](const std::string &lines, const std::string &choice, bool on = true, bool faces = true, bool contrast = false) {
+  const auto check = [&](const std::string &lines, const std::string &choice, bool on = true, bool contrast = false) {
     const fovea::Options &opt = configureProfile(m, lines);
-    const std::string effective = !viewer && choice == "depth" ? "motion" : choice;
+    const bool depthChoice = choice == "depth" || choice == "motion";
+    const std::string effective = depthChoice ? (viewer ? "depth" : "middle") : choice;
     const auto require = [&](bool ok, const std::string &expected) {
       if (!ok) throw std::runtime_error("Expected " + expected + " with settings:\n" + lines);
     };
-    require(opt.on == on && opt.faces == faces, "the foveation and face switches to match the profile");
+    require(opt.on == on && opt.faces, "the selected area switch and automatic face protection");
     require(opt.depthSelective() == (on && effective == "depth"), "the effective depth selection");
     require(fovea::kFollowNames[opt.follow] == effective, "follow = " + effective);
-    // An old head sample can still be present at reload. Then supply a motion sample.
+    // A direction or obsolete motion sample may still be stored when the user switches modes.
     for (int sample : {2, 3}) {
       m.steer.kind = sample;
       writeStatus(&m, true);
@@ -61,7 +62,6 @@ int main(int argc, char **argv) {
       field("foveated_follow", effective);
       if (effective == "depth") field("foveated_head", "none");
       else if (sample == 2 && effective == "head") field("foveated_head", "direction");
-      else if (sample == 3 && effective != "middle") field("foveated_head", "motion");
       else field("foveated_head", "middle");
       if (!on) field("foveated", "off");
 #ifdef SHN_TEST_VIEWER
@@ -78,10 +78,21 @@ int main(int argc, char **argv) {
     ++cases;
   };
 
-  check("", "depth", false);
+  const auto firstArea = [&]() {
+#ifdef SHN_TEST_VIEWER
+    return m.settings[m.content].later.area[0];
+#else
+    return m.later.area[0];
+#endif
+  };
+  configureProfile(m, "enabled = 1");
+  if (!firstArea()) throw std::runtime_error("A new first pass must use the area");
+  configureProfile(m, "enabled = 1\npass1_coverage = whole\n");
+  if (firstArea()) throw std::runtime_error("An explicit whole-frame first pass was ignored");
+  check("", "depth");
   check(enabled, "depth");
-  check("foveated_follow = depth\n", "depth", false);
-  check(nearOn, "depth", false);
+  check("foveated_follow = depth\n", "depth");
+  check(nearOn, "depth");
   check(enabled + nearOn, "depth");
   check(enabled + nearOff, "motion");
   check(enabled + follow("middle") + nearOn, "depth");
@@ -90,14 +101,14 @@ int main(int argc, char **argv) {
   check(enabled + nearOn + follow("motion"), "motion");
   check(enabled + nearOn + "foveated = 0\n", "depth", false);
   check(enabled + "enabled = 0\n", "depth");
-  check(enabled + "foveated_faces = 0\n", "depth", true, false);
+  check(enabled + "foveated_faces = 0\n", "depth");
   const std::string contrastOn = "foveated_contrast = 1\n", contrastOff = "foveated_contrast = 0\n";
-  check(contrastOn, "depth", false, true, true);
-  check(enabled + contrastOn, "depth", true, true, true);
+  check(contrastOn, "depth", true, true);
+  check(enabled + contrastOn, "depth", true, true);
   check(enabled + contrastOn + contrastOff, "depth");
-  check(enabled + contrastOff + contrastOn + "foveated_faces = 0\n", "depth", true, false, true);
-  check(enabled + contrastOn + follow("motion"), "motion", true, true, true);
-  check(enabled + contrastOn + "enabled = 0\n", "depth", true, true, true);
+  check(enabled + contrastOff + contrastOn + "foveated_faces = 0\n", "depth", true, true);
+  check(enabled + contrastOn + follow("motion"), "motion", true, true);
+  check(enabled + contrastOn + "enabled = 0\n", "depth", true, true);
   check(enabled + "foveated_follow = head   # old profile\r\n", "head");
   check(enabled + follow("unknown"), "motion");
 
@@ -115,7 +126,7 @@ int main(int argc, char **argv) {
   }
 
 #ifdef SHN_TEST_VIEWER
-  check(enabled + contrastOn, "depth", true, true, true);
+  check(enabled + contrastOn, "depth", true, true);
   const nearfield::History oldWarp{m.near.epoch, nearfield::Horizontal, {}};
   m.near.contrastReport.frame = 42;
   check(enabled + contrastOff, "depth");
