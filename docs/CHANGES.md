@@ -12,6 +12,21 @@
   0.245 stops to none, and the gain's change from frame to frame from 0.49 stops to 0.05. It holds with wrong vectors too.
 - On Ray Reconstruction's input the network runs on the game's card on every frame (no edit cache, no other card).
 
+## 0.5.27 — The automatic model prefers the complete official one
+
+With no model chosen, the game and the viewer use the complete official model when its extraction is installed, and pick it up
+when it appears later; until then they use Neural Re-Detailer. A partial extraction is skipped, and an explicit choice is kept.
+
+## 0.5.25 — Depth and faces without motion steering
+
+The first pass in the viewer uses depth and face coverage by default on conventional displays; faces are protected
+automatically and profiles that followed the motion move to depth. Ultrawide displays keep head tracking.
+
+## 0.5.23 — Blend between passes
+
+With two or three passes, each intermediate pass is blended with its own input before the next one. SpatialHub's
+«Pass feedback» sets how much of the result the next pass receives, in the game and in the viewer.
+
 ## 0.5.21 — Optional contrast experiment in the viewer
 
 An enabled depth-foveated profile can protect additional high-contrast color and depth edges with
