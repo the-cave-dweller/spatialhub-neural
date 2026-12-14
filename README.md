@@ -117,7 +117,8 @@ Requirements:
 
 - **SpatialHub 2.7.5 or newer**, and **3.0** for everything in 0.5.x. Its Vulkan layer carries the plugin hook
   (interface version 1). Passes in the viewer need 2.7.7, *Detail where you look* 2.7.9, faces and comparing models
-  2.7.17, per-pass coverage 2.7.23, and the first-run picker and the DLL from Downloads 3.0.
+  2.7.17, per-pass coverage 2.7.23, and the first-run picker and the DLL from Downloads 3.0. 0.5.29 is released with
+  SpatialHub 3.5, and its Ray Reconstruction fix needs SpatialHub 3.1.2 or newer.
 - **An NVIDIA RTX 40 series card or newer.** The network's kernels need `VK_NV_cuda_kernel_launch`, cooperative
   matrices and FP8. On any other card, the plugin leaves frames untouched and says why.
 - **An x86_64 Linux computer** and **a model** (see [Models](#models)).
@@ -134,19 +135,19 @@ curl -fsSL https://raw.githubusercontent.com/the-cave-dweller/spatialhub-neural/
 The installer downloads the latest [release](https://github.com/the-cave-dweller/spatialhub-neural/releases), checks
 its SHA-256, puts the plugin in `~/.local/share/spatialhub/plugins/neural/` and looks for a model.
 
-**From the release tarball.** Download `spatialhub-neural-0.5.10-x86_64.tar.zst` and its `.sha256` from the
+**From the release tarball.** Download `spatialhub-neural-0.5.29-x86_64.tar.zst` and its `.sha256` from the
 [release page](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest), then:
 
 ```sh
-sha256sum -c spatialhub-neural-0.5.10-x86_64.tar.zst.sha256
-tar -xf spatialhub-neural-0.5.10-x86_64.tar.zst
-sh spatialhub-neural-0.5.10/install.sh
+sha256sum -c spatialhub-neural-0.5.29-x86_64.tar.zst.sha256
+tar -xf spatialhub-neural-0.5.29-x86_64.tar.zst
+sh spatialhub-neural-0.5.29/install.sh
 ```
 
 **Direct downloads.** The [latest release](https://github.com/the-cave-dweller/spatialhub-neural/releases/latest)
-has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.10:
-[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.10/spatialhub-neural-0.5.10-x86_64.tar.zst),
-[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.10/spatialhub-neural-0.5.10-x86_64.tar.zst.sha256)).
+has `spatialhub-neural-<version>-x86_64.tar.zst` and its `.sha256` (0.5.29:
+[tarball](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.29/spatialhub-neural-0.5.29-x86_64.tar.zst),
+[checksum](https://github.com/the-cave-dweller/spatialhub-neural/releases/download/v0.5.29/spatialhub-neural-0.5.29-x86_64.tar.zst.sha256)).
 The same tarball works on every distribution SpatialHub supports (Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44
 and 45, openSUSE Tumbleweed): it is built against the oldest glibc among them and installs into your home folder.
 It needs SpatialHub 3.0 or newer: [its README](https://github.com/the-cave-dweller/SpatialHub#install).
